@@ -53,11 +53,8 @@ namespace Game {
 			// cursor keeps a sequential phase's place from one call to the next.
 			std::optional<GambitCast> Choose(const Phase& phase, uint8_t& cursor) const;
 
-			// The cast's range at the AI's rank (edge to edge).
+			// The cast's range at the AI's rank (edge to edge). A pursuit walks to it (AI::Pursue).
 			float Range(const GambitCast& cast) const;
-
-			// How near (centre to centre) the agent must come to be in the cast's reach.
-			float ReachDistance(const GambitCast& cast) const;
 
 		private:
 			// tooFar keeps the first gambit refused only for its range, for when nothing else goes.

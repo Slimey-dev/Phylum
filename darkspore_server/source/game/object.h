@@ -5,6 +5,7 @@
 // Include
 #include "aggrolist.h"
 #include "aibrain.h"
+#include "pursuit.h"
 #include "effectlist.h"
 #include "noun.h"
 #include "attributes.h"
@@ -35,8 +36,11 @@ namespace Game {
 		HitOutcome outcome = HitOutcome::Hit;
 	};
 
-	// The client's combat flag for a hit: Critical, Dodge, Resist or Immune.
-	CombatEventFlags CombatFlagsFor(const DamageResult& result);
+	// The client's combat flags for a hit: Dodge, Resist or Immune, or for one that landed as the native
+	// event builder sets them (0x9e4d90): Damage when it did any, KillingBlow when it left the target
+	// at 0 health, and Critical. The client's kill handling (0x4e2cc6, a teammate's hero died) needs
+	// KillingBlow.
+	CombatEventFlags CombatFlagsFor(const DamageResult& result, bool killed);
 
 	class Object;
 
@@ -296,8 +300,9 @@ namespace Game {
 			// The idle behavior (follow the owner) while no ability of the agent runs: combatIdle in
 			// combat, passiveIdle out of it (0xa21c10, 0xa214d0).
 			void RunIdle(const AIDefinition& definition);
-			// Walks to within distance of the cast's target.
-			void Pursue(const GambitCast& cast, float distance);
+			// Walks up to the cast's target until it is in reach (Pursuit): a mob straight at it (slot 0),
+			// a hero's summon to its slot around it (slots -1.5 to 1.5, about two footprints apart).
+			void Pursue(const GambitCast& cast, float range, float slot);
 
 			// What every NPC did before gambits ran: the first-aggro cast at the first player in
 			// aggro range, and turning to face them.
@@ -348,9 +353,8 @@ namespace Game {
 			uint64_t mNextThink = 0;
 			uint64_t mLastThink = 0;
 
-			// The target the last pursuit walked to, and where it stood then.
-			glm::vec3 mPursuedAt {};
-			uint32_t mPursuedId = 0;
+			// The pursuit under way: its target, its slot and when it was last sent.
+			Pursuit mPursuit;
 
 			// OverrideFirstAggro's ability, and SetAggroDelegate's object.
 			uint32_t mFirstAggroOverride = 0;
@@ -411,6 +415,8 @@ namespace Game {
 				UpdateAgentBlackboardData		= 1 << 6,
 				UpdateInteractableData			= 1 << 7,
 				UpdateLocomotion				= 1 << 8,
+				// Never sent to a client: an agent whose noun has no network component (LevelExitPoint).
+				ServerOnly						= 1 << 9,
 
 				UpdateFlags = UpdateCombatant | UpdateAttributes | UpdateLootData | UpdateAgentBlackboardData | UpdateInteractableData | UpdateLocomotion
 			};
@@ -493,6 +499,8 @@ namespace Game {
 
 			const glm::quat& GetOrientation() const;
 			void SetOrientation(const glm::quat& orientation);
+			// Turned where the clients turn it themselves (a walker faces its way): no ObjectUpdate.
+			void SetOrientationSimulated(const glm::quat& orientation);
 
 			const glm::vec3& GetLinearVelocity() const;
 			void SetLinearVelocity(const glm::vec3& velocity);
@@ -506,6 +514,9 @@ namespace Game {
 			void SetExtent(const glm::vec3& extent);
 
 			float GetFootprintRadius() const;
+			// The footprint radius of a creature of this noun at scale 1, before one is made (the
+			// director's spawn picks its navmesh layer with it).
+			static float GetNounFootprintRadius(const Noun& noun);
 
 			// Its element from its class, numbered as the scripts' nDamageTypes. 0 without a class.
 			uint32_t GetCreatureType() const;
@@ -516,6 +527,14 @@ namespace Game {
 
 			float GetCurrentSpeed() const;
 			float GetModifiedMovementSpeed() const;
+			// The speed it walks at now, as the client's mover has it (0x9e6640 from 0x9e49d0): the
+			// modified movement speed, never below 0.
+			float GetWalkSpeed() const;
+			// It has a speed to walk at, in or out of combat. Without one the client never walks it.
+			bool HasWalkSpeed() const;
+			// An NPC whose walks the server follows and streams to the clients as the retail server did
+			// (Instance::MoveObject, docs/sync.md): not a hero (IsHero), not a projectile, moved by pathfinding.
+			bool IsNpcWalker() const;
 			
 			// Physics
 			std::vector<ObjectPtr> GetCollidingObjectsWith(const CollisionVolume& collisionVolume, const std::vector<NounType>& types) const;
@@ -605,6 +624,8 @@ namespace Game {
 
 			bool HasCollision() const;
 			void SetHasCollision(bool collision);
+			// The last graphics state sent (Instance::SendObjectGfxState).
+			uint32_t GetGraphicsState() const { return mGraphicsState; }
 
 			bool IsVisible() const;
 			void SetVisible(bool visible);
@@ -619,6 +640,9 @@ namespace Game {
 			bool IsMarkedForDeletion() const;
 			// The clients have been sent its ObjectCreate.
 			bool IsCreated() const { return mFlags & Flags::Created; }
+			// Kept off every client (Flags::ServerOnly).
+			bool IsServerOnly() const { return mFlags & Flags::ServerOnly; }
+			void MarkServerOnly() { SetFlags(GetFlags() | Flags::ServerOnly); }
 			void MarkForDeletion();
 
 			// Combatant functions

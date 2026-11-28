@@ -95,7 +95,7 @@ Bound means the modifier blocks actions, not only movement.
   - `NearbyDeath` goes to every object within 20 m of a death, the dead one too, before its modifiers end: GUID 1 the one that died, Float 2 how far each was. The radius is a guess: 20 m is the distance `modifier_arborealmight` checks.
   - `Dodged` goes to the one who dodged: GUID 1 itself, GUID 2 the attacker (the ghost sentinel's Ghostform drains the attacker). A dodged hit raises no damage events.
 - `CrystalBonus` (GUID 1 the catalyst modifier, Float 2 its bonus) waits for catalyst effects, which the server does not start yet. The other events (`NearbyDamage`, `StartedNewAction`, `ModifierInstanceAdded` and so on) do not reach scripts yet.
-- Passive modifiers are not started for heroes and mobs.
+- Passive modifiers (`PassiveModifiers`) start when an object is first sent, and when a hero is deployed; a reserve hero's do not run. At a level's start the whole squad is sent in reserve, and the deploy that follows (the swap to the middle hero) starts the deployed hero's passive, once. Wraith's Crushing Dread used to start at its create and end at that swap in the same update, and its Deactivate failed on what its Tick, one update later, stores.
 - `Default` deactivation keeps a modifier through death until its time is up or its object is destroyed.
 - Overdrive and the NPC affix asset are always 0.
 - Attribute numbers from 74 upwards have not been confirmed on the wire.

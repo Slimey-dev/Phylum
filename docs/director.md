@@ -5,8 +5,8 @@ each group is. The code is `director.h` (the rules) and `level.h` (the marker an
 they read). Every function is deterministic given a `DirectorRandom`, so tests script the rolls with
 `ScriptedDirectorRandom`; the server uses `DefaultDirectorRandom` (`utils::random`).
 
-Nothing calls the director yet. The pieces below are built and tested; wiring them into a level is
-the next step.
+The server runs it on every level (see "How the server runs it"), and the level's hordes and boss
+fight with it (see "Hordes and the boss").
 
 ## Where the rules come from
 
@@ -146,21 +146,215 @@ These have no client code behind them. Each constant is named in `director.cpp`.
   (levelConfig when it gives no minions, or on a repeat visit) through `ChooseLevelPool` and
   `AllocateSections`, with the chain level as the difficulty. The level pool's three minions and three
   specials also go to the chain vote's six enemy slots, which the client preloads; an empty slot is 0,
-  not the hash of an empty name, since the client's preload does not check that a noun exists.
-- **The points.** `Instance::BuildDirectorSpawner` runs once per game. It takes every markerset of
+  not the hash of an empty name (0x449090 skips an id its table 0x9c5ff0 does not hold, but loads the
+  rest unchecked, 0x503e80 -> 0x4f4140). The vote before a run's first level comes before
+  `LoadLevel`, so it carries `ChainVoteData`'s own defaults, which are 1-1's: its usual pool, and in
+  the boss slot (record +0x29) 1-1's captain, ZelemSpecialHaster_Captain. The captain is no marker's
+  noun, so nothing else preloads it. The pool `LoadLevel` picks reaches only the vote at the level's
+  end.
+- **The points.** `Instance::ChooseMarkersets` runs once per game. It takes every markerset of
   group "none" and one of each other group by weight, as 0x9d6340 does but with the server's own roll
-  (the client's seed is not followed yet). Wanderer markers become wander points; the Spike markers of
-  one markerset become one spike set, in the section most of them name.
+  (the client's seed is not followed yet); the obelisks are those of the chosen "obelisks" markerset.
+  `Instance::BuildDirectorSpawner` then makes the wander points from the Wanderer markers and one spike
+  set from the Spike markers of each markerset, in the section most of them name, leaving out the spike
+  points inside a horde or boss trigger's area.
 - **When they fire (`DirectorSpawner`, approximate).** Four times a second, `Instance::UpdateDirector`
   passes the living heroes' positions. A wander point is hit when a hero comes within 25 m of it, but
   not if a hero was already that close when the level started, so nothing spawns on the players. A hit
   rolls `RollWanderHit`; a point that spawns, or has had five hits, is done. A spike set fires once,
   the first time a hero comes within 25 m of one of its points: `SpikeHistory` picks Hard, Medium or
   Skip, `SpikeBudget` gives the budget and `BuildMixedGroup` the group, spread over the set's points.
-  "Doing well" is the heroes having half their health or more. Creatures are set within 2 m of their
-  point: the client scatters by up to 10 m and projects onto the navmesh, which the server has not got.
+  "Doing well" is the heroes having half their health or more. On a level with a navmesh a creature
+  is placed as the client's SpawnCreature does (0x9fb180, `ScatterSpawn`): up to 8 tries of the
+  point moved by up to 10 m along +x and +y, put on the creature's navmesh layer and kept when it is
+  reachable from the point (the client's physics check for a blocked spot is left out). Without a
+  mesh creatures are set within 2 m of their point.
 - **Spawning.** Through `Instance::SpawnCreature`, so a creature reaches the client on the next tick.
   `DIRECTOR_SPAWNS` in config.xml (true by default) turns the director's spawns off.
+- **Kill percent.** Each wander and spike spawn is added to `Instance::GetKillTally()`, which
+  `nGameDirector.GetKillPercent` reads for DefeatAllMonsters (docs/objectives.md). Horde and boss
+  spawns must not be added: the client leaves them out (0x9fadc0).
+- **The boss and the level's end.** The director's boss fields (director+0x14 mBossId, +0x10
+  mbBossComplete) are `BossState`. The boss fight's end calls `Instance::OnBossDefeated` (below, "How
+  the boss fight runs"); a boss a script names with `nGameDirector.SetBossId` ends it by its death; and
+  `Instance::OnBossDead` marks it directly. Then the flag sets, DirectorState takes it to every client
+  (whose RETURN TO SHIP is then ready) and the level's exit opens (docs/objectives.md). Nothing spawns,
+  and no horde runs, once the level is won or lost.
+
+## Hordes and the boss
+
+The code is `levelencounters.h` (joining the pieces to the world), `leveltriggers.h` (the level's
+trigger volumes), `levelevents.h` (named events and their listeners), `hordeencounter.h` (one horde's
+waves), `directorstate.h` (message 0x8B), `directortuning.h` and `captainaffixes.h`. All but
+`LevelEncounters` and `CaptainAffixes` are pure and unit-tested. `DIRECTOR_ENCOUNTERS` in config.xml
+(true by default) turns hordes, doors, gates and the boss fight off; `DIRECTOR_STATE` (true), set
+false, stops the hordes' and the fight's DirectorState updates after the level's start (the boss's
+death still goes, since RETURN TO SHIP waits for it). Both are there in case the client misbehaves.
+With `DIRECTOR_ENCOUNTERS` off no boss dies, so the level can only end with `TEST_EXIT_OPEN` on
+(docs/objectives.md).
+`DIRECTOR_FORCE_MARKERSETS` takes the named markersets instead of the roll for their group, for
+testing: `zelems_1_Ai_Horde_1.Markerset` gives 1-1 its first horde, which 5 runs in 9 do not have.
+
+### What 1-1 has
+
+The level's group "Horde" holds `Ai_Horde_1` (weight 2), `Ai_Horde_2` (2) and `Ai_Horde_4` (5, an empty
+file), so a run has at most one ordinary horde. The boss arena is in `zelems_1_design_spawners`, which
+always loads.
+
+- **Horde 1**: a 15 m sphere at (592, 11) for the first player in (activation 2), once only; three
+  spawners, three gates and three doors.
+- **Horde 2**: a 60 × 40 × 20 box at (-534, 561) that needs every player inside (activation 3).
+- **The boss arena**: `SpawnPoint_DirectorBoss` at (948, 674), a 60 m sphere, activation 2, 2 s dwell,
+  once only, event `boss triggered`, no native callback, and the Lua callback
+  `nTutorial_SoloSupportUnlock.main`. Four arena spawners listen for `boss triggered`.
+- **The 1-1 boss is the level's captain**, `ZelemSpecialHaster_Captain`, "Illust the Accelerator"
+  (mNPCType 7, npcRank 3, challenge 75, affixes Swift and Aura Swift), not ZelemBoss, which is 2-4's.
+
+### Ported from the client
+
+| Code | Client | What it does |
+| --- | --- | --- |
+| `LevelTriggers` | 0xa16130, 0xa161d0 | Activation types: 0 any object, 1 a player, 2 the first player in and the last one out, 3 every player in (the client keeps one inside flag per player slot) |
+| | 0xa16810, 0xa168a0, 0xa16260, 0xa163b0 | A dwell starts a timer instead of entering; an exit fires only if the dwell had run out |
+| `LevelTriggers::Fire` | 0xa15fb0 | Once only; with a named event a native callback must take the fire for the event to be raised; the Lua callback after either |
+| `LevelTriggerArea` | 0xa16f40 | Centred on the marker plus the offset; a box's sizes are full sizes, halved for the physics box |
+| `SpawnTriggerReach`, `InSpawnTriggerArea` | 0x9fae10, 0x9fd490 | Spike points inside a horde or boss trigger's area are dropped at load: 1-1's SpikeA3 for Horde 1, one point of SpikeC for Horde 2 |
+| `BuildHordeGroup` | 0x9fdd50 (0x9fe270 type 7) | A horde's group (below) |
+| `PickBoss` | 0x9fd260 (0x9fe270 type 8) | The levelConfig and planetConfig boss lists in range, shuffled, the first |
+| `PickCaptain` | 0x9fcb60 list kind 7 | The levelConfig captains in range |
+| `DirectorTuning` | 0xf72660 | HordeDifficultyWave: 4 waves at difficulty 1 to 4, 5 from 5, 6 from 37, 7 from 61. The export calls the table DamagePercentIncrease |
+| `LevelEncounters` door callbacks | 0xa64990, 0xa649c0, 0xa648d0 | OpenDoor and CloseDoor set mbHasCollision and the graphics state "door opened" / "door closed" |
+| gate callbacks | 0xa64ae0, 0xa64aa0, 0xa1cb20, 0xa1c670 | A gate's box volume exists from "horde triggered" to "horde complete"; whatever enters it gets modifier HordeGateTeleporter with the destination marker's x, y, z as float properties |
+| `nGameDirector.ActivateHordeSpawn` | 0xa05920, 0xa16730 | The trigger handle's owner starts its encounter (the client's own, 0xa23560, is a stub) |
+| `CaptainAffixes::StartCaptain` | 0x9fe7d0, 0xa175f0, 0xa17560 | A class with elite affixes spawns as a captain: CaptainCreate.NPCAffix's modifier on it |
+| `DirectorStateFields` | 0x538ee0, 0xa1d800 | Message 0x8B (below) |
+| `GetNPCRank` | 0xa02340 | The class's npcRank, 1 to 3 (the +1 while an ability runs is not ported) |
+
+**The horde group (0x9fdd50).** The client never calls it; only the server did. Rolls, in order: a
+Unit for the neighbour section (under 0.5 the one below, else the one above; A's below is C and C's
+above is A, but the level, 3, goes up to 4, which is no section), Below(3) for the section whose
+specials it uses, a Unit for the specials cap, then one unused Unit per pass.
+
+- Specials cap: under 0.2 by difficulty (2 below 9, 3 below 21, 4 below 33, then no cap), under 0.25
+  two, under 0.6 one, otherwise none and the specials are emptied.
+- Specials come first while the cap allows; after three the level's specials are used.
+- Minions come from the section while fewer than 7, from the neighbour and the section together while
+  fewer than 13, then from the level. A list with no types falls back on the level's horde-legal
+  minions, and with none of those on all of the level's (0x9fdcc0).
+- Only hordeLegal types join. A neighbour past the sections reads the level's asset lists
+  (levelConfig, planetConfig and an element config). Phylum keeps only the pool's own six nouns from
+  them, since the client preloads only those, and leaves the element config out.
+- The tuning comes from the same prop file: 0.35, 0.05, 0.2, 9, 21, 33, 3, 7 and 13 at
+  0x14cb104-0x14cb124.
+
+### How a horde runs
+
+1. **Load.** `BuildDirectorSpawner` hands the chosen markersets to `LevelEncounters`: each horde or
+   boss marker's spawnTrigger becomes a level trigger, every eventListenerDef a listener of its
+   markerset, the doors are made (networked objects, collision off, their defaultGfxState "default
+   opened" sent as SetObjectGfxState once the client has them) and the spike points inside a trigger's
+   area are dropped.
+2. **Trigger.** Every 50 ms the living, deployed heroes (and, near an open gate, creatures) are tested
+   against the triggers. Horde 1's native callback `HordeTrigger_OnEnterPlayer` starts its encounter
+   and takes the fire, so `horde triggered` is raised in its markerset: the doors close, the gates open
+   and the spawners register (`HordeSpawner_Register`, INFERRED to add the spawner to the encounter whose
+   event it heard).
+3. **Waves.** `HordeDifficultyWave`, or the trigger's waveOverride. For each wave one group of
+   `BuildHordeGroup` with the trigger's challengeOverride, else 55, is spread over the registered
+   spawners, 2 m around each and not put on the mesh as the director's spawns are (PLAN stage 2). The
+   next wave comes when every creature of the last is dead or gone.
+   Every new creature gets 5 threat from each hero (Spawn Aggro, 0x9febc0) once the client knows it, if
+   its brain runs (AI_MOBS). Horde and boss creatures are not added to the kill tally, so
+   DefeatAllMonsters does not count them (the client leaves them out, 0x9fadc0).
+4. **End.** When the last wave is gone: "Horde defeated!", the trigger's deathEvent `horde complete`
+   (doors open, gates off).
+
+ClientEvent HordeIncoming ("Horde incoming!", 0x1d42121d) shows for the first and the last wave;
+HordeDefeated (0x8047eaf4) at the end.
+
+### How the boss fight runs
+
+1. The hero arrives through the BossSecurityTeleporter. After 2 s in the 60 m sphere the trigger fires:
+   `boss triggered` registers the four arena spawners and `nTutorial_SoloSupportUnlock.main(handle,
+   hero)` runs on a thread of its own.
+2. The tutorial job waits 6 s and unlocks the next squad ability for every player who has not beaten
+   the level (logged only: unlocks are not kept yet), waits 9 s more and calls
+   `nGameDirector.ActivateHordeSpawn(handle)`: 15 s in all, 2 s when every player has beaten the level.
+3. That starts the boss encounter: the leader is `FinalEncounterNoun` (below), DirectorState
+   mbBossHorde is set, and the waves run as a horde's.
+4. A captain comes with the last wave at the boss marker; a planet boss with the first. Once the client
+   has it, a captain gets CaptainCreateModifier, which calls `nGameObject.MakeElite` (the class's elite
+   affixes, Swift_NPCAffixModifier and Aura_Swift_NPCAffixModifier for Illust) and requests
+   CaptainModifier (more health, damage and crowd control resistance). DirectorState then gets
+   mbCaptainSpawned (mbBossSpawned for a boss) and mBossId.
+5. When the leader is dead and its wave is gone: "Horde defeated!" and `Instance::OnBossDefeated`.
+   That marks the boss dead in `BossState` (the level's end, docs/objectives.md), which sets
+   DirectorState mbBossComplete (`IsBossDead`, the client's RETURN TO SHIP 2 s later) and opens the
+   arena's LevelExitPoint: its BeamOut takes the heroes out and calls LevelComplete. RETURN TO SHIP
+   beams the player's hero out where it stands, the same way (docs/objectives.md). The leader goes
+   into `BossState` only then, so its death alone, with its wave still fighting, does not end the
+   level. A boss a script named with `nGameDirector.SetBossId` that still lives (Scaldron's second
+   stage) ends it instead, by its own death (INFERRED).
+
+**Which leader (INFERRED).** Every Zelem levelConfig lists only a captain, and the planet's boss list
+gives ZelemBoss to all of them, so the data alone cannot choose. The walkthrough darkspin documented
+ends 1-1 with "Illust the Accelerator, Swift Aura, Swift", and the rosters put the planet bosses at
+the fourth level of each planet. So a difficulty divisible by 4 gets the planet boss (0x9fd260) and
+every other level its captain; when the one it should be has nothing in range the other is taken.
+
+### DirectorState (0x8B)
+
+The client reads it at 0x538ee0 through its reflection reader 0xa1d800: one u8 mask, then each field
+whose bit is set, in field order, little-endian. A field that is not sent keeps its value.
+
+| Bit | Field | Bytes | Director | Client readers |
+| --- | --- | --- | --- | --- |
+| 0 | mbBossSpawned | 1 | +0x0d | HUD parameter and telemetry (0x4e64d0) |
+| 1 | mbBossHorde | 1 | +0x0e | Beam-out HUD 2 s after mbBossComplete instead of 11 s (0x4e2740) |
+| 2 | mbCaptainSpawned | 1 | +0x0f | HUD parameter (0x4e64d0) |
+| 3 | mbBossComplete | 1 | +0x10 | IsBossDead (0xa05850) and the beam-out HUD (0x4e2740) |
+| 4 | mbHordeSpawned | 1 | +0x48c | IsHordeActive (0xa05ab0) |
+| 5 | mBossId | 4 | +0x14 | A tObjID, mapped to the client's own object (0x538d50); unknown ids become 0 |
+| 6 | mActiveHordeWaves | 4 | +0x47c | HUD parameter read as a float (0x4e64d0) |
+
+The server sends all of it at the level's start, and all of it again after any change (the form the
+level start has always sent; sending only the changed fields would do the same). One tracker
+(`DirectorStateTracker`, in `LevelEncounters`) holds it and `Instance::UpdateEncounters` is its one
+sender after the start, for the hordes, the boss fight and the boss's death alike. mBossId is set only
+after the leader's ObjectCreate went out (or by `nGameDirector.SetBossId`). mbBossComplete comes from
+`Instance::OnBossDead`, with `LEVEL_END` on or off: it is what readies the client's RETURN TO SHIP
+button, the way out of both the level's end and the old stand-in. With `DIRECTOR_STATE` off only that
+change still goes, as boss complete and the boss id. The old debug reply to a client 0x8B is gone.
+It goes reliable and ordered (`RakNet::StateReliability`, server.h), as the leader's ObjectCreate, the
+doors' collision update and their SetObjectGfxState do: each goes once, so a lost mbBossComplete left
+RETURN TO SHIP unoffered and a lost door update kept the heroes in the horde. On one ordered channel
+mBossId always reaches the client after the object it names (0x538d50 maps an unknown id to 0).
+
+### Approximate and INFERRED
+
+- What `HordeSpawner_Register` did (server only, not in the exe).
+- The budget 55: the first of the director ints the client loads and never reads (0x14cb000).
+- One group per wave spread over the spawners, as a spike set's is, not one group per spawner.
+- 2 s from a banner to its creatures, and the next wave as soon as the last is gone (the walkthrough).
+- Banners only for the first and last wave: the walkthrough shows two in the arena where the data gives
+  four waves.
+- When the leader comes, and which of mbCaptainSpawned and mbBossSpawned a captain sets.
+- mbBossHorde for the 1-1 arena, from the 2 s beam-out the walkthrough shows.
+- mActiveHordeWaves is the number of encounters with a wave running.
+- A once-only trigger is spent when it fires as 0xa15fb0 says (a native callback that declines leaves
+  it armed).
+- Activation 3 counts the players with a living hero in the world.
+- Doors are made at the level's start, open; darkspin made them when a horde started. The server does
+  not stop walkers at a closed door; the client stops heroes.
+- That SetObjectGfxState (0xA6) is what 0xa1fec0 sends: its 16 bytes {id, state, time} match.
+- MakeElite applies the class's elite affixes. The client's is a stub, and CaptainCreateModifier is
+  the only caller in 1-1.
+- `nPlayer.HasBeatenThisLevel` is the chain level's completed flag; the client tests the player's
+  progress (player + 0x125c) against the difficulty.
+- The shipped `Condition_BossDead` always says no; the engine answers BossDead from `BossState`
+  (`EngineConditions`), as `nGameDirector.IsBossDead` does.
+- The boss fight's end is the boss's death for the level's end (`OnBossDefeated`), not the leader's
+  own death.
 
 ## Level data
 
@@ -172,8 +366,11 @@ These have no client code behind them. Each constant is named in `director.cpp`.
   weight. An entry's own `<group>` and `<weight>` come first, then the ones after the markers in the
   markerset file, then "" and 1. The client loads every markerset of group "none" and one of each
   other group, chosen by weight (0x9d6340). The level still loads every markerset it lists.
-- `LevelConfig::GetMinions`, `GetSpecials` and `GetAgents` give the lists the director takes as
-  `DirectorClassEntry`.
+- `LevelConfig::GetMinions`, `GetSpecials`, `GetAgents`, `GetBosses` and `GetCaptains` give the lists
+  the director takes as `DirectorClassEntry`. The level's planetConfig (Zelem.LevelConfig) is read too,
+  from `levelconfig/0x4119DB14.LevelConfig.xml` when it is filed under its hash.
+- `Marker::GetSpawnTrigger` (spawnTrigger: the volume, deathEvent, challengeOverride, waveOverride),
+  `GetEventListeners` (eventListenerDef) and `GetDefaultGfxState` read the rest of a horde's markers.
 
 ## Data it depends on
 
@@ -190,23 +387,33 @@ These have no client code behind them. Each constant is named in `director.cpp`.
 - **Markerset groups.** Choosing markersets by group needs the group and weight of each level
   entry, from the data repair or the markerset files.
 - **SectionConfig.** Misparsed in the export, which is why `DefaultSectionBuckets` exists.
+- **Hash-named nouns.** The export files 195 nouns and 185 NPC classes under the hash of their name
+  (`noun/0xFC016279.Noun.xml` is ZelemSpecialHaster_Captain). The noun database gives such a noun the
+  name of the class it names when that name hashes to the file's hash (183 of them), and finds a class
+  by the hash of the name a noun gives it. That brings in the captains and the tier 2 and 3 enemies.
 
 ## Not built yet
 
-- **The client's own scheduler parts:** its spawn records (0x9fb420), its seeded markerset choice
-  (0x9d6340, so the server and client pick the same variants), and dropping spike sets inside a horde
-  or boss trigger (0x9fd490).
-- **Tier 2 and 3 enemies:** their nouns are filed under their hashes (0xXXXXXXXX.Noun.xml), so the
-  noun database does not find them by name, and a level past difficulty 24 has no minions.
-- **The repeat-visit pool** (0x9fc150), which mixes in the planet and element configs.
-- **Hordes:** the horde group (0x9fdd50), waves (DirectorTuning HordeDifficultyWave, 4 at difficulty
-  1), HordeTrigger and survivor hordes.
-- **The boss** (0x9fe270 type 8, 0x9fd260) and DirectorTrigger_SpawnBoss.
-- **Captains and elites:** SpawnCreature (0x9fe7d0) with its elite rolls (EliteNPCGlobals), the
-  captain and elite affixes, and nGameObject.MakeElite, a stub in the client.
+- **The client's own scheduler parts:** its spawn records (0x9fb420) and its seeded markerset choice
+  (0x9d6340, so the server and client pick the same variants; the client may show another horde's
+  scenery than the one the server runs).
+- **The repeat-visit pool** (0x9fc150), which mixes in the planet and element configs, and the element
+  configs in the horde group's asset lists.
+- **Survivor hordes** (DirectorTrigger_SpawnSurvivorHorde, 0x9faeb0): none in 1-1.
+- **Elites:** SpawnCreature's elite rolls (0x9fe7d0, EliteNPCGlobals) and EliteCreate. Captains are
+  built (above).
 - The other group types of 0x9fe270 (one special, minions only, level specials, one agent,
-  victims) and the spawn scatter (0x9fb180).
-- **DirectorState** (message 0x8B), which drives the horde and boss HUD.
-- **Pre-aggro hiding:** enemies whose AI starts in nBehavior_Invisible stay hidden until first aggro.
-- **Orbs** dropped on death (0x9ce140, 0x9fb360).
+  victims), ActivateMinionSpawn and ActivateLieutenantSpawn, and the spawn scatter (0x9fb180) for the
+  hordes' and the boss arena's waves: `LevelEncounters::SpawnWave` spawns them itself, 2 m around each
+  spawner with no mesh, while the director's wander and spike spawns go through
+  `DirectorSpawner::Place` (ScatterSpawn on the mesh; PLAN stage 2).
+- Ability unlocks: the server unlocks every ability from the start, `nPlayer.UnlockNextAbility` only
+  logs, and 1-1's unlock zone (TriggerZone.Noun-3, a plain triggerComponent marker running
+  nTutorial_RandomUnlock) is not read (PLAN, the 1-1 play test).
+- A late joiner gets no ObjectCreate for the doors, nor for anything else already created
+  (`Instance::SendObjectCreate` returns for anything Created; PLAN stage 2a); a per-client create must
+  also send each door's collision and graphics state as a horde left them.
+- **Orbs** dropped on death (0x9ce140, 0x9fb360), resurrect orbs among them (0x9faf90).
+- **A way out of a stuck boss fight:** the fight waits for its leader's death, so a leader the heroes
+  cannot see or reach holds the level up (PLAN, the captain play-test).
 - **Difficulty scaling** of enemy health and damage (0x9e2d20) and of spike budgets.

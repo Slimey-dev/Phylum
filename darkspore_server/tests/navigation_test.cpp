@@ -1,0 +1,329 @@
+#include <doctest/doctest.h>
+
+#include "game/navigation.h"
+#include "game/walktimer.h"
+#include "navmesh_builder.h"
+
+#include <cmath>
+#include <set>
+#include <utility>
+#include <vector>
+
+using Game::NavMesh;
+using Game::WalkPlan;
+using Game::WalkRoute;
+using Game::WalkTimer;
+using namespace NavMeshBuilder;
+
+namespace {
+	// 7 x 7 cells of 2 m with a 3 x 3 block missing from the middle: x and y from 4 to 10 are a wall.
+	const std::set<std::pair<int, int>> wall = {
+		{ 2, 2 }, { 3, 2 }, { 4, 2 }, { 2, 3 }, { 3, 3 }, { 4, 3 }, { 2, 4 }, { 3, 4 }, { 4, 4 } };
+
+	// Layer 0 (radius 1): the field around the wall. Layer 1 (radius 2): two islands 100 m apart.
+	NavMesh WallMesh() {
+		TestLayer islands = Grid(2, 2, {}, 2.f, { 0, 0 }, 0.f, 2.f);
+		const TestLayer far = Grid(2, 2, {}, 2.f, { 100, 0 }, 0.f, 2.f);
+		const int shift = static_cast<int>(islands.polygons.size());
+		for (TestPolygon polygon : far.polygons) {
+			for (int& neighbour : polygon.neighbours) {
+				neighbour = neighbour < 0 ? -1 : neighbour + shift;
+			}
+			islands.polygons.push_back(polygon);
+		}
+		const auto bytes = BuildMesh({ Grid(7, 7, wall), islands });
+		NavMesh mesh;
+		REQUIRE(mesh.Parse(bytes.data(), bytes.size()));
+		return mesh;
+	}
+
+	bool OnMesh(const NavMesh& mesh, const glm::vec3& point, uint32_t layer = 0) {
+		return mesh.Locate(point, layer, 0.02f).has_value();
+	}
+
+	bool InWall(const glm::vec3& point) {
+		return point.x > 4.01f && point.x < 9.99f && point.y > 4.01f && point.y < 9.99f;
+	}
+
+	float Sideways(const glm::vec3& a, const glm::vec3& b) {
+		return glm::length(glm::vec2(a.x - b.x, a.y - b.y));
+	}
+
+	// Distance from a point to the segment a-b, sideways.
+	float ToSegment(const glm::vec3& point, const glm::vec3& a, const glm::vec3& b) {
+		const glm::vec2 p(point), s(a), e(b);
+		const glm::vec2 leg = e - s;
+		const float length = glm::dot(leg, leg);
+		const float t = length > 0 ? std::clamp(glm::dot(p - s, leg) / length, 0.f, 1.f) : 0.f;
+		return glm::length(p - (s + leg * t));
+	}
+}
+
+TEST_CASE("a walk around a wall follows the mesh's corners, and the walker never enters the wall") {
+	const auto mesh = WallMesh();
+	const glm::vec3 from(1, 7, 0), goal(13, 7, 0);
+
+	const WalkPlan plan = Game::PlanWalk(&mesh, 0.9f, from, goal, 0.f);
+	CHECK(plan.route == WalkRoute::Mesh);
+	CHECK(plan.layer == 0);
+	REQUIRE(plan.points.size() > 2);
+	CHECK(plan.points.front() == from);
+	CHECK(Sideways(plan.points.back(), goal) < 0.01f);
+	// Around the wall: longer than the 12 m straight line. The test mesh gives every link the same
+	// cost, so the search takes a corridor of fewest cells, not the shortest (16.3 m against 14.5).
+	const float length = NavMesh::PathLength(plan.points);
+	CHECK(length > 14.f);
+	CHECK(length < 17.f);
+
+	WalkTimer walk;
+	walk.Start(plan.points);
+	int steps = 0;
+	while (walk.IsWalking() && steps < 200) {
+		walk.Advance(0.05f, 4.f);
+		const auto at = walk.GetPosition();
+		REQUIRE_FALSE(InWall(at));
+		REQUIRE(OnMesh(mesh, at));
+		// The partial goal the clients walk to is on the mesh too, never across the wall.
+		const auto ahead = walk.GetPointAhead(Game::LookaheadDistance(4.f));
+		REQUIRE(OnMesh(mesh, ahead));
+		REQUIRE_FALSE(InWall(ahead));
+		++steps;
+	}
+	CHECK_FALSE(walk.IsWalking());
+	CHECK(Sideways(walk.GetPosition(), goal) < 0.01f);
+	// The path's length at 4 m a second, in 50 ms steps.
+	CHECK(steps == static_cast<int>(std::ceil(length / 0.2f - 0.001f)));
+}
+
+TEST_CASE("the lookahead is measured along the next two corners, each leg from its own start") {
+	// 0x9e9770: the first leg longer than the distance holds the point, that far from the leg's start.
+	WalkTimer walk;
+	walk.Start({ { 0, 0, 0 }, { 10, 0, 0 }, { 10, 10, 0 }, { 0, 10, 0 } });
+	CHECK(walk.GetDistanceLeft() == doctest::Approx(30.f));
+
+	walk.Advance(5.f, 1.f);
+	CHECK(walk.GetPointAhead(3.f) == glm::vec3(8, 0, 0));
+
+	// 2 m before the corner: past it, 3 m along the next leg, not across the corner.
+	walk.Advance(3.f, 1.f);
+	CHECK(walk.GetPosition() == glm::vec3(8, 0, 0));
+	const auto pastCorner = walk.GetPointAhead(3.f);
+	CHECK(pastCorner.x == doctest::Approx(10.f));
+	CHECK(pastCorner.y == doctest::Approx(3.f));
+
+	// On the corner it heads up the next leg.
+	walk.Advance(2.f, 1.f);
+	CHECK(walk.GetHeading().y > 0.99f);
+	CHECK(walk.GetPointAhead(3.f).y == doctest::Approx(3.f));
+
+	// Two short legs ahead: the second corner, never further.
+	WalkTimer zigzag;
+	zigzag.Start({ { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 5, 1, 0 } });
+	CHECK(zigzag.GetPointAhead(3.f) == glm::vec3(1, 1, 0));
+
+	// The last leg: the end.
+	walk.Advance(18.f, 1.f);
+	CHECK(walk.GetPointAhead(3.f) == glm::vec3(0, 10, 0));
+}
+
+TEST_CASE("a path walk is timed along its corners and faces its leg") {
+	WalkTimer walk;
+	walk.Start({ { 0, 0, 0 }, { 4, 0, 0 }, { 4, 3, 2 } });
+	CHECK(walk.GetDistanceLeft() == doctest::Approx(7.f));
+	CHECK(walk.GetHeading().x > 0.99f);
+
+	walk.Advance(1.f, 5.f);
+	const auto at = walk.GetPosition();
+	CHECK(at.x == doctest::Approx(4.f));
+	CHECK(at.y == doctest::Approx(1.f));
+	CHECK(at.z == doctest::Approx(2.f / 3.f));
+	CHECK(walk.GetHeading().y > 0.99f);
+
+	walk.Advance(1.f, 5.f);
+	CHECK_FALSE(walk.IsWalking());
+	CHECK(walk.GetPosition() == glm::vec3(4, 3, 2));
+	CHECK(walk.GetHeading() == glm::vec3(0.f));
+
+	// A path of one point is no walk; an empty one is none either.
+	walk.Start({ { 2, 2, 0 } });
+	CHECK_FALSE(walk.IsWalking());
+	CHECK(walk.GetEnd() == glm::vec3(2, 2, 0));
+}
+
+TEST_CASE("without a mesh, or with the walker off it, a walk is the straight line, never standing still") {
+	const auto mesh = WallMesh();
+	const glm::vec3 from(1, 7, 0), goal(13, 7, 0);
+
+	SUBCASE("no mesh") {
+		const auto plan = Game::PlanWalk(nullptr, 0.9f, from, goal, 3.f);
+		CHECK(plan.route == WalkRoute::NoMesh);
+		REQUIRE(plan.points.size() == 2);
+		CHECK(plan.points[0] == from);
+		CHECK(plan.points[1] == Game::StopShort(from, goal, 3.f));
+
+		NavMesh empty;
+		CHECK(Game::PlanWalk(&empty, 0.9f, from, goal, 0.f).route == WalkRoute::NoMesh);
+	}
+	SUBCASE("the walker is further than 10 m from the mesh") {
+		const glm::vec3 away(-30, 7, 0);
+		const auto plan = Game::PlanWalk(&mesh, 0.9f, away, goal, 0.f);
+		CHECK(plan.route == WalkRoute::OffMesh);
+		REQUIRE(plan.points.size() == 2);
+		CHECK(plan.points[1] == goal);
+	}
+}
+
+TEST_CASE("a goal further than 10 m from the walker's island ends at the island's closest spot") {
+	// The straight line went over the void between the islands (or through a wall), where no client's
+	// mover goes.
+	const auto mesh = WallMesh();
+	SUBCASE("on another island") {
+		const auto plan = Game::PlanWalk(&mesh, 1.5f, { 1, 1, 0 }, { 101, 1, 0 }, 0.f);
+		CHECK(plan.layer == 1);
+		CHECK(plan.route == WalkRoute::Mesh);
+		CHECK(plan.goalOffMesh > 90.f);
+		REQUIRE(plan.points.size() >= 2);
+		CHECK(plan.points.back().x == doctest::Approx(4.f));
+		CHECK(plan.points.back().y == doctest::Approx(1.f));
+		for (const auto& point : plan.points) {
+			CHECK(OnMesh(mesh, point, 1));
+		}
+	}
+	SUBCASE("far out in the void") {
+		const auto plan = Game::PlanWalk(&mesh, 0.9f, { 1, 7, 0 }, { 1, 40, 0 }, 0.f);
+		CHECK(plan.route == WalkRoute::Mesh);
+		CHECK(plan.goalOffMesh == doctest::Approx(26.f));
+		CHECK(plan.points.back().y == doctest::Approx(14.f));
+		for (const auto& point : plan.points) {
+			CHECK(OnMesh(mesh, point));
+		}
+	}
+}
+
+TEST_CASE("a goal off the mesh ends at the closest spot the walker can reach") {
+	const auto mesh = WallMesh();
+	// In the wall: the walk ends on its nearest edge, 2 m out.
+	const auto plan = Game::PlanWalk(&mesh, 0.9f, { 1, 7, 0 }, { 6, 7, 0 }, 0.f);
+	CHECK(plan.route == WalkRoute::Mesh);
+	CHECK(plan.goalOffMesh == doctest::Approx(2.f));
+	CHECK(plan.points.back().x == doctest::Approx(4.f));
+	CHECK(plan.points.back().y == doctest::Approx(7.f));
+
+	// A walker beside the mesh steps onto it first.
+	const auto stepOn = Game::PlanWalk(&mesh, 0.9f, { -2, 1, 0 }, { 3, 1, 0 }, 0.f);
+	CHECK(stepOn.route == WalkRoute::Mesh);
+	REQUIRE(stepOn.points.size() >= 3);
+	CHECK(stepOn.points[0] == glm::vec3(-2, 1, 0));
+	CHECK(stepOn.points[1].x == doctest::Approx(0.f));
+}
+
+TEST_CASE("a path walk stops short where it first comes within the stop distance") {
+	const auto mesh = WallMesh();
+	const glm::vec3 goal(13, 7, 0);
+	const auto plan = Game::PlanWalk(&mesh, 0.9f, { 1, 7, 0 }, goal, 5.f);
+	CHECK(plan.route == WalkRoute::Mesh);
+	CHECK(glm::distance(plan.points.back(), goal) == doctest::Approx(5.f).epsilon(0.001));
+	for (const auto& point : plan.points) {
+		CHECK(OnMesh(mesh, point));
+	}
+
+	// On a bend it stops on the first leg once the goal is in reach across the corner.
+	std::vector<glm::vec3> path { { 0, 0, 0 }, { 10, 0, 0 }, { 10, 10, 0 } };
+	Game::StopShortOnPath(path, { 10, 10, 0 }, 10.5f);
+	REQUIRE(path.size() == 2);
+	CHECK(glm::distance(path[1], glm::vec3(10, 10, 0)) == doctest::Approx(10.5f));
+	CHECK(path[1].y == doctest::Approx(0.f));
+
+	// On two points it is StopShort, and within the distance already it stays put.
+	std::vector<glm::vec3> line { { 0, 0, 0 }, { 10, 0, 0 } };
+	Game::StopShortOnPath(line, { 10, 0, 0 }, 3.f);
+	CHECK(line.back() == Game::StopShort({ 0, 0, 0 }, { 10, 0, 0 }, 3.f));
+	std::vector<glm::vec3> near { { 1, 1, 0 }, { 2, 1, 0 } };
+	Game::StopShortOnPath(near, { 2, 1, 0 }, 3.f);
+	REQUIRE(near.size() == 1);
+	CHECK(near[0] == glm::vec3(1, 1, 0));
+}
+
+TEST_CASE("a path walk keeps the walker's height above the mesh") {
+	const auto mesh = WallMesh();
+	// The mesh is at z 0; a creature standing 0.4 below it keeps that.
+	const auto plan = Game::PlanWalk(&mesh, 0.9f, { 1, 7, -0.4f }, { 13, 7, -0.4f }, 0.f);
+	for (const auto& point : plan.points) {
+		CHECK(point.z == doctest::Approx(-0.4f));
+	}
+}
+
+TEST_CASE("the nLocomotion queries answer on the mesh, and as before without one") {
+	const auto mesh = WallMesh();
+	const glm::vec3 agent(1, 7, 0);
+
+	SUBCASE("closest position") {
+		const auto inWall = Game::ClosestPosition(&mesh, 0, { 5, 6, 0 });
+		REQUIRE(inWall);
+		CHECK(inWall->x == doctest::Approx(4.f));
+		CHECK(inWall->y == doctest::Approx(6.f));
+		// Far off still finds the mesh, as the client looks at any distance.
+		CHECK(Game::ClosestPosition(&mesh, 0, { 300, 7, 0 }).has_value());
+		CHECK_FALSE(Game::ClosestPosition(nullptr, 0, { 7, 7, 0 }).has_value());
+	}
+	SUBCASE("reachable") {
+		CHECK(Game::IsPositionReachable(&mesh, 0, agent, { 13, 13, 0 }));
+		CHECK_FALSE(Game::IsPositionReachable(&mesh, 0, agent, { 7, 7, 0 }));
+		CHECK_FALSE(Game::IsPositionReachable(&mesh, 1, { 1, 1, 0 }, { 101, 1, 0 }));
+		CHECK(Game::IsPositionReachable(nullptr, 0, agent, { 7, 7, 0 }));
+	}
+	SUBCASE("closest reachable position") {
+		const auto across = Game::ClosestReachablePosition(&mesh, 1, { 1, 1, 0 }, { 101, 1, 0 });
+		CHECK(across.x == doctest::Approx(4.f));
+		CHECK(Game::ClosestReachablePosition(&mesh, 0, { -50, 7, 0 }, { 3, 3, 0 }) == glm::vec3(-50, 7, 0));
+		CHECK(Game::ClosestReachablePosition(nullptr, 0, agent, { 7, 7, 0 }) == glm::vec3(7, 7, 0));
+	}
+	SUBCASE("ball roll") {
+		const auto blocked = Game::BallRollPosition(&mesh, 0, agent, { 13, 7, 0 });
+		CHECK(blocked.x == doctest::Approx(4.f));
+		CHECK(Game::BallRollPosition(&mesh, 0, agent, { 3, 1, 0 }) == glm::vec3(3, 1, 0));
+		CHECK(Game::BallRollPosition(nullptr, 0, agent, { 13, 7, 0 }) == glm::vec3(13, 7, 0));
+	}
+	SUBCASE("walking distance") {
+		const float around = Game::WalkingDistance(&mesh, 0, agent, { 13, 7, 0 });
+		CHECK(around > 14.f);
+		CHECK(around < 17.f);
+		CHECK(Game::WalkingDistance(&mesh, 1, { 1, 1, 0 }, { 101, 1, 0 }) == -1.f);
+		CHECK(Game::WalkingDistance(nullptr, 0, agent, { 13, 7, 0 }) == doctest::Approx(12.f));
+	}
+}
+
+TEST_CASE("a director spawn lands on the mesh within the scatter, or on its point") {
+	const auto mesh = WallMesh();
+	std::vector<float> draws;
+	size_t next = 0;
+	const auto unit = [&] { return next < draws.size() ? draws[next++] : 0.5f; };
+
+	// The first try lands in the wall, at 6, 7, and is put on its nearest edge, which is reachable.
+	draws = { 0.5f, 0.5f };
+	const auto edge = Game::ScatterSpawn(mesh, 0, { 1, 2, 0 }, Game::spawnScatter, unit);
+	CHECK(next == 2);
+	CHECK(OnMesh(mesh, edge));
+	CHECK(edge.x == doctest::Approx(4.f));
+	CHECK(edge.y == doctest::Approx(7.f));
+
+	// x first, then y, each 0..scatter along +x and +y.
+	next = 0;
+	draws = { 0.1f, 0.0f };
+	const auto open = Game::ScatterSpawn(mesh, 0, { 0.5f, 0.5f, 0 }, Game::spawnScatter, unit);
+	CHECK(open.x == doctest::Approx(1.5f));
+	CHECK(open.y == doctest::Approx(0.5f));
+
+	// A point off the mesh reaches no try: after eight tries (two draws each) it stays where it is.
+	next = 0;
+	draws.assign(16, 0.f);
+	const auto stays = Game::ScatterSpawn(mesh, 0, { -40, -40, 0 }, Game::spawnScatter, unit);
+	CHECK(next == 16);
+	CHECK(stays == glm::vec3(-40, -40, 0));
+
+	// A try that lands on another island is not reachable from the point.
+	next = 0;
+	draws = { 1.f, 0.f };
+	const auto island = Game::ScatterSpawn(mesh, 1, { 1, 1, 0 }, 99.f, unit);
+	CHECK(island.x < 10.f);
+}

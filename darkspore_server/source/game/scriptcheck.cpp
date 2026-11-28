@@ -78,6 +78,8 @@ namespace Game {
 				function object:ScaleCooldown() end
 				function object:IsPlayerControlled() return team == 1 end
 				function object:SetAnimationState() calls.animation = calls.animation + 1 end
+				-- nAbility.PlayAnimationSequence's gated animation (luafunctions.cpp)
+				function object:PlayCastAnimation() calls.animation = calls.animation + 1 end
 				function object:TakeDamage()
 					calls.damage = calls.damage + 1
 					return true, 9, false

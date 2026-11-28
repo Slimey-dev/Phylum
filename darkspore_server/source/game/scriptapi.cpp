@@ -1,9 +1,11 @@
 
 // Include
+#include "captainaffixes.h"
 #include "conditionregistry.h"
 #include "difficultytuning.h"
 #include "magicnumbers.h"
 #include "instance.h"
+#include "levelencounters.h"
 #include "lua.h"
 #include "modifiersystem.h"
 #include "object.h"
@@ -14,6 +16,8 @@
 #include "utils/casepath.h"
 #include "utils/functions.h"
 
+#include <algorithm>
+#include <cmath>
 #include <format>
 #include <fstream>
 #include <memory>
@@ -153,7 +157,9 @@ namespace {
 			return (rank and rank >= 1) and rank or 1
 		end
 
-		function nAbility.BeginCast(ability, object, target, cursorPosition, rank)
+		-- request: a player's request this cast answers (Instance::UseAbility), or nil. Its step is the one
+		-- the client predicted and its sync gates the hero's animation (game/heroaction.h).
+		function nAbility.BeginCast(ability, object, target, cursorPosition, rank, request)
 			nextInstanceId = nextInstanceId + 1
 			local id = object:GetId()
 			-- Where the caster stands decides where shots start. Never lets the trace break a cast.
@@ -170,7 +176,10 @@ namespace {
 			local objectSteps = sequenceSteps[id] or {}
 			sequenceSteps[id] = objectSteps
 			local step = 0
-			if steps > 0 then
+			if request and request.step then
+				-- The client predicted this one (0x4d5a90 plays GetWarmupData_New at the userData it sent).
+				step = request.step
+			elseif steps > 0 then
 				step = (objectSteps[ability] or 0) % steps
 				objectSteps[ability] = (step + 1) % steps
 			end
@@ -182,7 +191,11 @@ namespace {
 				rank = ScriptRankOf(rank),
 				sequenceIndex = step,
 				instanceId = nextInstanceId,
-				startTime = nGameSimulator.GetGameTime()
+				startTime = nGameSimulator.GetGameTime(),
+				-- The request's sync byte (native instance+0x138): the gate of its animation, and the
+				-- release sent when the cast lets go of the hero (Lua::ReturnThreadToPool, ReleaseAgent).
+				requestSync = request and request.sync or nil,
+				requestObject = request and id or nil
 			}
 		end
 
@@ -202,9 +215,9 @@ namespace {
 		-- "return self:tick()", handing over to their template's tick, and would
 		-- call themselves forever if ability.tick were replaced by the wrapper.
 		local function castingTick(tick)
-			return function(self, object, target, cursorPosition, rank)
+			return function(self, object, target, cursorPosition, rank, request)
 				if object then
-					nAbility.BeginCast(self, object, target, cursorPosition, rank)
+					nAbility.BeginCast(self, object, target, cursorPosition, rank, request)
 					WatchCastEnd(currentCast(), object:GetId())
 					-- The cast's Activate step runs first, in the same cast: scripts keep what their
 					-- tick needs there (soulravager_active counts its shots). As modifiers do, a
@@ -346,6 +359,59 @@ namespace {
 			return type(range) == "number" and range or 0
 		end
 
+		-- The animationSequence as global.lua's GetAnimSequenceType and GetNumAnims give it to the engine
+		-- (0x9dda70, 0x9dd8e0): no sequence is Sequence (0) with one entry.
+		function AbilityApi.Sequence(ability)
+			local sequence = ability.animationSequence
+			if type(sequence) ~= "table" then
+				return 0, 1
+			end
+			return tonumber(sequence.selectionMethod) or 0, #sequence
+		end
+
+		-- A step's first hit and its release, in seconds before attack speed, for the reply sent before
+		-- the cast runs. The release as global.lua's GetTimeToReleaseLua gives it (the ability's own
+		-- GetTimeToRelease(agentId, ability, step), the step's release, else timetorelease), which native
+		-- 0x9e0ae0 commits at (0x9de410). The hit as template_ability_melee's GetTimeToHit reads it (the
+		-- step's hit, else timetohit; a list of hits starts with the first, which pays a manual cooldown).
+		function AbilityApi.StepTiming(ability, step, rank, agentId)
+			local function first(value)
+				if type(value) == "table" then
+					value = value[1]
+				end
+				return type(value) == "number" and value or 0
+			end
+			local entry
+			local sequence = ability.animationSequence
+			if type(sequence) == "table" then
+				-- nAbilityAnimationSelection.Rank (GlobalDefinitions.lua)
+				if sequence.selectionMethod == 2 then
+					entry = sequence[rank]
+				else
+					entry = sequence[step + 1]
+				end
+			end
+			local hit, release = 0, 0
+			if type(entry) == "table" then
+				hit, release = first(entry.hit), first(entry.release)
+			else
+				hit = first(ability.timetohit)
+				local timetorelease = ability.timetorelease
+				if type(timetorelease) == "table" then
+					timetorelease = GetRankedValueHelper(timetorelease, rank)
+				end
+				release = first(timetorelease)
+			end
+			if type(ability.GetTimeToRelease) == "function" then
+				-- Some read the agent (Gravity Storm its ChannelTimeDecrease); none needs a running cast.
+				local ok, own = pcall(ability.GetTimeToRelease, agentId, ability, step)
+				if ok and type(own) == "number" then
+					release = own
+				end
+			end
+			return hit, release
+		end
+
 		function nAbility.GetAbilityAttributeValue(agentId, abilityId)
 			local agent = agentId and agentId ~= kObjIDNone and nObjectManager.GetObject(agentId) or nil
 			return agent and agent:GetAbilityAttributeValue(abilityId) or 0
@@ -361,11 +427,13 @@ namespace {
 			return step and step.release or 0
 		end
 	)lua" R"lua(
+		-- As native 0xa66a50: the step's animation, gated with the request's sync byte so that the
+		-- hero's own client keeps the one it predicted (0x53a1f0), at the basic's attack-speed rate.
 		function nAbility.PlayAnimationSequence()
 			local cast = currentCast()
 			local step = cast.ability.animationSequence[cast.sequenceIndex + 1]
 			if step then
-				cast.object:SetAnimationState(step.animationstate)
+				cast.object:PlayCastAnimation(step.animationstate, cast.ability.id or 0, cast.requestSync or 0)
 			end
 		end
 
@@ -545,6 +613,13 @@ namespace {
 			local id = agentOf(cast)
 			if id and boundBy[id] == cast then
 				boundBy[id] = nil
+			end
+			-- A cast that has its agent lets go of the player's hero (0xa65360 sends the type-4 release
+			-- with the request's sync, instance+0x138). It has it from the start when the definition's
+			-- +0x5a is set, which docs/events.md reads as requiresAgent (INFERRED).
+			if cast and cast.requestSync and not cast.released and cast.ability and cast.ability.requiresAgent then
+				cast.released = true
+				ReleaseHeroRequest(cast.requestObject, cast.requestSync, "ReleaseAgent")
 			end
 		end
 
@@ -964,10 +1039,6 @@ namespace {
 			return get(id) ~= nil
 		end
 
-		nGameDirector = nGameDirector or {}
-		function nGameDirector.IsHordeActive()
-			return false
-		end
 	)lua";
 
 	// The game's scripts pass positions as x, y, z. Server functions take and return a vec3.
@@ -1087,11 +1158,12 @@ namespace {
 		end
 
 		-- A modifier the engine puts on an agent itself, outside any cast. Returns its id or 0.
-		local function RequestByEngine(agent, guid, rank)
+		local function RequestByEngine(agent, guid, rank, ...)
 			-- A request keeps its cast context per coroutine, so it needs one. A plain one,
 			-- not the object's own thread, so nothing that cancels the object's cast reaches it.
+			local properties = { ... }
 			local request = coroutine.create(function()
-				return nModifier.RequestModifier(agent, agent, guid, nil, rank)
+				return nModifier.RequestModifier(agent, agent, guid, nil, rank, unpack(properties))
 			end)
 			local ok, id = coroutine.resume(request)
 			CastContext.Forget(request)
@@ -1112,6 +1184,18 @@ namespace {
 			end
 			local id = RequestByEngine(agent, guid, 1)
 			ScriptTrace("PASSIVE agent=" .. agent .. " guid=" .. guid .. " id=" .. id)
+			return id
+		end
+
+		-- A modifier the engine puts on an agent with float properties (RequestEngineModifier in
+		-- enginemodifier.h): a horde gate's destination, a captain's CaptainCreateModifier.
+		function ModifierApi.Request(agent, guid, rank, ...)
+			if not nModifier.registered[guid] then
+				ScriptTrace("ENGINE-MODIFIER agent=" .. agent .. " guid=" .. guid .. " skipped=unregistered")
+				return 0
+			end
+			local id = RequestByEngine(agent, guid, rank, ...)
+			ScriptTrace("ENGINE-MODIFIER agent=" .. agent .. " guid=" .. guid .. " id=" .. id)
 			return id
 		end
 
@@ -1689,9 +1773,13 @@ namespace {
 		-- comes within distance of its goal (true), or the object is gone or the timeout runs out
 		-- (false). The server places the object at once, so it waits on what the client still walks.
 		-- The fraction and the give-up flag are left out: a counted walk always gets closer.
+		-- It always waits an update first, as the client's does (0xa08d40 ends in lua_yield, 0x8f3fe0, and
+		-- tests at the resume, 0xa08610), also for an object that is gone or already there: Repair's and
+		-- ConsumeCorpse's loops have no other wait, and spun the server with a removed agent.
 		function nThread.WaitForNearGoal(id, distance, fraction, timeout, giveUpIfNotCloser)
 			distance = math.max(tonumber(distance) or 0, 0)
 			timeout = tonumber(timeout) or -1
+			nThread.Sleep(0)
 			while true do
 				local object = get(id)
 				if not object then
@@ -1724,7 +1812,7 @@ namespace {
 			return Game.GetRecentDamage(id, tonumber(cap) or 0, tonumber(seconds) or 0)
 		end
 
-		-- The server has no navigation mesh yet, so there is nothing to walk through.
+		-- The server's navigation mesh has no moving obstacles yet, so there is nothing to cut out.
 		function nGameObject.SetNavCollision(id, collides)
 		end
 
@@ -1769,35 +1857,68 @@ namespace {
 			return true, to.x + dx / length * reach, to.y + dy / length * reach, to.z
 		end
 
-		-- Whether an agent can get to a point (Chrono Blink, Blitz's strike, fleeing). Approximate:
-		-- the server has no navigation mesh yet, so every point counts as reachable.
+		-- The navigation queries ask the level's navmesh (Game.Nav*, game/navigation.h), as the client
+		-- asks its copy. Without a mesh each gives what it gave before there was one: every point is
+		-- reachable and is its own closest spot.
+
+		-- Whether an agent can get to a point (Chrono Blink, Blitz's strike, fleeing): on the mesh
+		-- within 0.01 and on the agent's island (0xa0a450).
 		function nLocomotion.IsPositionReachable(agentId, x, y, z)
-			return get(agentId) ~= nil
+			local agent = get(agentId)
+			if not agent then
+				return false
+			end
+			return Game.NavIsPositionReachable(agent:GetId(), tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0)
 		end
 		nLocomotion.IsPositionReachableExact = nLocomotion.IsPositionReachable
 
 		-- FindBallRollPosition(agent, x, y, z): found, x, y, z. The client rolls along its navigation
-		-- mesh toward the point to the last spot it reaches; with no mesh that is the point itself.
+		-- mesh toward the point to the last spot it reaches (0xa0a600).
 		function nLocomotion.FindBallRollPosition(agentId, x, y, z)
-			if not get(agentId) then
+			local agent = get(agentId)
+			if not agent then
 				return false, 0, 0, 0
 			end
-			return true, tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0
+			local rx, ry, rz = Game.NavBallRollPosition(agent:GetId(), tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0)
+			return true, rx, ry, rz
 		end
 
 		-- The closest walkable point to a point, as three numbers (global.lua's random point, the
-		-- Lightning Tempest, charges, flee). With no navigation mesh that is the point itself.
+		-- Lightning Tempest, charges, flee): on the mesh's second to last layer (0xa0a2c0). The client
+		-- raises an error when there is none; here, as with no mesh, the point is its own.
 		function nLocomotion.GetClosestPositionFromPoint(x, y, z)
-			return tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0
+			local _, cx, cy, cz = Game.NavClosestPosition(0, tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0)
+			return cx, cy, cz
 		end
 
+		-- The same on the agent's own layer (0xa0a1f0; global.lua's random point near an agent, so
+		-- wander goals land on the mesh). With no such agent the client asks layer 0.
 		function nLocomotion.GetClosestPosition(agentId, x, y, z)
-			return nLocomotion.GetClosestPositionFromPoint(x, y, z)
+			local agent = get(agentId)
+			local _, cx, cy, cz = Game.NavClosestPosition(agent and agent:GetId() or 0xFFFFFFFF, tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0)
+			return cx, cy, cz
 		end
 
 		-- The closest point the agent can walk to (the Beast's OwnerUnreachable condition): three
-		-- numbers, the point itself while there is no navigation mesh.
-		nLocomotion.GetClosestReachablePosition = nLocomotion.GetClosestPosition
+		-- numbers, on the agent's island (0xa0a540).
+		function nLocomotion.GetClosestReachablePosition(agentId, x, y, z)
+			local agent = get(agentId)
+			x, y, z = tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0
+			if not agent then
+				return x, y, z
+			end
+			return Game.NavClosestReachablePosition(agent:GetId(), x, y, z)
+		end
+
+		-- WalkingDistance(agent, x, y, z): how far the agent walks to the point on the mesh, -1 when it
+		-- cannot or it is past 150 (0xa0a970); 0 with no agent.
+		function nLocomotion.WalkingDistance(agentId, x, y, z)
+			local agent = get(agentId)
+			if not agent then
+				return 0
+			end
+			return Game.NavWalkingDistance(agent:GetId(), tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0)
+		end
 	)lua";
 }
 
@@ -1971,6 +2092,61 @@ namespace Game {
 			return data.get_type() == sol::type::table ? data : sol::make_object(L, sol::lua_nil);
 		};
 
+		// The director's Lua functions (registered by 0xa05af0) for the level's hordes and boss fight
+		// (LevelEncounters). The boss's state (IsBossDead, SetBossId) and kill percent are the level's
+		// end's, in levelscriptapi.cpp.
+		sol::table director = mState["nGameDirector"].get_or_create<sol::table>();
+		const auto encounters = [this] { return GetGame().GetEncounters(); };
+		director["ActivateHordeSpawn"] = [encounters](sol::object handle, sol::variadic_args) {
+			// 0xa05920 reads the trigger's handle and never the hero after it.
+			if (auto* levelEncounters = encounters(); levelEncounters && handle.is<double>()) {
+				levelEncounters->ActivateHordeSpawn(static_cast<uint32_t>(std::lround(handle.as<double>())));
+			}
+		};
+		director["IsHordeActive"] = [encounters] {
+			const auto* levelEncounters = encounters();
+			return levelEncounters && levelEncounters->IsHordeActive();
+		};
+
+		sol::table players = mState["nPlayer"].get_or_create<sol::table>();
+		// INFERRED: the client tests the player's progress against the difficulty (player + 0x125c,
+		// 0xa15fb0); the server keeps that as the chain level's completed flag.
+		players["HasBeatenThisLevel"] = [this](sol::object) {
+			return GetGame().GetChainData().IsCompleted();
+		};
+		// Squad abilities unlock through the account, which the server does not keep yet.
+		players["UnlockNextAbility"] = [this](sol::object player) {
+			Trace("UNLOCK next ability player=" + std::to_string(player.is<uint32_t>() ? player.as<uint32_t>() : 0) + " skipped=not kept yet");
+		};
+
+		// Graphics states by object id (the obelisks' InteractWithObelisk and InteractHealthObelisk set
+		// them). Bound here rather than forwarded in Lua, so the ability check stubs it as an engine
+		// function. Their interactable uses are in levelscriptapi.cpp.
+		const auto objectOf = [this, idOf](sol::object id) {
+			return GetGame().GetObjectManager().Get(idOf(id));
+		};
+		gameObject["SetGraphicsState"] = [this, objectOf](sol::object id, sol::object state) {
+			const auto object = objectOf(id);
+			const uint32_t value = state.is<uint32_t>() ? state.as<uint32_t>() : 0;
+			if (object && value != 0) {
+				GetGame().SendObjectGfxState(object, value);
+			}
+		};
+		// CaptainModifier heals its captain to its raised maximum.
+		gameObject["FullHealObject"] = [objectOf](sol::object id) {
+			if (const auto object = objectOf(id)) {
+				object->SetHealth(object->GetMaxHealth());
+			}
+		};
+
+		gameObject["MakeElite"] = [this, idOf](sol::object agentId) {
+			const auto object = GetGame().GetObjectManager().Get(idOf(agentId));
+			if (object) {
+				const auto difficulty = std::max<int32_t>(static_cast<int32_t>(GetGame().GetChainData().GetLevelIndex()), 1);
+				CaptainAffixes(*this).MakeElite(*object, difficulty);
+			}
+		};
+
 		sol::table simulator = mState.create_named_table("nGameSimulator");
 		simulator["GetGameTime"] = [this]() {
 			return GetGame().GetTime() / 1000.0;
@@ -2033,6 +2209,11 @@ namespace Game {
 				thread->mCastContext = sol::main_table(context);
 				mRunningCasts.Add(agent, thread);
 			}
+		};
+
+		// nAbility.ReleaseAgent of a player's request cast: the type-4 release (Instance::ReleaseHeroRequest).
+		mState["ReleaseHeroRequest"] = [this](uint32_t objectId, uint8_t sync, sol::optional<std::string> cause) {
+			mGame.ReleaseHeroRequest(objectId, sync, cause.value_or("script"));
 		};
 
 		mState["ScriptTrace"] = [this](const std::string& line) {
@@ -2120,6 +2301,7 @@ namespace Game {
 		LoadBuffer(objectApi);
 		LoadBuffer(modifierApi);
 		LoadBuffer(vectorApi);
+		RegisterLevelScriptApi();
 		LoadBuffer(watchApi);
 	}
 }

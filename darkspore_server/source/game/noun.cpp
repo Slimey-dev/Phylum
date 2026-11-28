@@ -2,6 +2,7 @@
 // Include
 #include "noun.h"
 #include "config.h"
+#include "hashednames.h"
 
 #include "utils/functions.h"
 #include "utils/log.h"
@@ -803,7 +804,7 @@ namespace Game {
 
 			auto nonPlayerClassName = utils::xml_get_text_node(node, "npcClassData");
 			if (!nonPlayerClassName.empty()) {
-				mNpcClassData = database.GetNonPlayerClass(utils::hash_id(nonPlayerClassName));
+				mNpcClassData = database.FindNonPlayerClass(nonPlayerClassName);
 			}
 
 			auto playerClassName = utils::xml_get_text_node(node, "playerClassData");
@@ -821,7 +822,9 @@ namespace Game {
 				mCharacterAnimation = database.GetCharacterAnimation(utils::hash_id(characterAnimationName));
 			}
 
-			mAssetId = utils::xml_get_text_node<uint64_t>(node, "assetId");
+			// Written in hex (recap_parser, serverdata_fix.py). The squad HUD draws no portrait for a hero
+			// sent with asset 0 (it skips SetCreatureImage, 0x41f950), and every hero went out with 0.
+			mAssetId = utils::parse_hex_id(utils::xml_get_text_node(node, "assetId"));
 			mTeam = utils::xml_get_text_node<uint8_t>(node, "spawnTeamId");
 			ReadListNode(node, "eliteAssetIds", mEliteAssetIds);
 
@@ -1028,6 +1031,16 @@ namespace Game {
 		return nullptr;
 	}
 
+	std::shared_ptr<NonPlayerClass> NounDatabase::FindNonPlayerClass(const std::string& name) const {
+		if (auto found = GetNonPlayerClass(utils::hash_id(name))) {
+			return found;
+		}
+		if (auto it = mHashedNonPlayerClasses.find(utils::hash_id(std::string(NameWithoutType(name)))); it != mHashedNonPlayerClasses.end()) {
+			return it->second;
+		}
+		return nullptr;
+	}
+
 	std::shared_ptr<NpcAffix> NounDatabase::GetNpcAffix(uint32_t id) const {
 		if (auto it = mNpcAffixes.find(id); it != mNpcAffixes.end()) {
 			return it->second;
@@ -1083,7 +1096,12 @@ namespace Game {
 						auto noun = std::make_shared<Noun>();
 						noun->Read(rootNode);
 
+						// A noun filed under its hash is known to the client and the data by its name,
+						// which its NPC class gives (ZelemSpecialHaster_Captain, the 1-1 boss).
 						auto name = path.stem().string();
+						if (const auto realName = HashedNounName(name, utils::xml_get_text_node(rootNode, "npcClassData"))) {
+							name = *realName;
+						}
 						noun->mId = utils::hash_id(name);
 						noun->mName = name;
 
@@ -1130,6 +1148,9 @@ namespace Game {
 						data->mPath = name;
 
 						mNonPlayerClasses.try_emplace(data->mId, data);
+						if (const auto hash = HashOfFileStem(name)) {
+							mHashedNonPlayerClasses.try_emplace(*hash, data);
+						}
 					}
 				} else {
 					std::cout << "NounDatabase: Could not load '" << path << "'." << std::endl;

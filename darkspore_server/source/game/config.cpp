@@ -82,6 +82,20 @@ namespace Game {
 				mConfig[CONFIG_AI_MOBS] = value;
 			} else if (name == "DIRECTOR_SPAWNS") {
 				mConfig[CONFIG_DIRECTOR_SPAWNS] = value;
+			} else if (name == "LEVEL_OBJECTIVES") {
+				mConfig[CONFIG_LEVEL_OBJECTIVES] = value;
+			} else if (name == "LEVEL_END") {
+				mConfig[CONFIG_LEVEL_END] = value;
+			} else if (name == "SQUAD_DEATH") {
+				mConfig[CONFIG_SQUAD_DEATH] = value;
+			} else if (name == "TEST_EXIT_OPEN") {
+				mConfig[CONFIG_TEST_EXIT_OPEN] = value;
+			} else if (name == "DIRECTOR_ENCOUNTERS") {
+				mConfig[CONFIG_DIRECTOR_ENCOUNTERS] = value;
+			} else if (name == "DIRECTOR_STATE") {
+				mConfig[CONFIG_DIRECTOR_STATE] = value;
+			} else if (name == "DIRECTOR_FORCE_MARKERSETS") {
+				mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = value;
 			} else if (name == "TEMPLATE_CREATURE_PARTS_PATH") {
 				mConfig[CONFIG_TEMPLATE_CREATURE_PARTS_PATH] = value;
 			} else {
@@ -112,6 +126,13 @@ namespace Game {
 		mConfig[CONFIG_TEST_ENEMIES_AT_SPAWN] = "0";
 		mConfig[CONFIG_AI_MOBS] = "false";
 		mConfig[CONFIG_DIRECTOR_SPAWNS] = "true";
+		mConfig[CONFIG_LEVEL_OBJECTIVES] = "true";
+		mConfig[CONFIG_LEVEL_END] = "true";
+		mConfig[CONFIG_SQUAD_DEATH] = "true";
+		mConfig[CONFIG_TEST_EXIT_OPEN] = "false";
+		mConfig[CONFIG_DIRECTOR_ENCOUNTERS] = "true";
+		mConfig[CONFIG_DIRECTOR_STATE] = "true";
+		mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = "";
 
 		pugi::xml_document document;
 		if (auto parse_result = document.load_file(path.c_str())) {
@@ -192,6 +213,13 @@ namespace Game {
 				case CONFIG_TEST_ENEMIES_AT_SPAWN: return "TEST_ENEMIES_AT_SPAWN";
 				case CONFIG_AI_MOBS: return "AI_MOBS";
 				case CONFIG_DIRECTOR_SPAWNS: return "DIRECTOR_SPAWNS";
+				case CONFIG_LEVEL_OBJECTIVES: return "LEVEL_OBJECTIVES";
+				case CONFIG_LEVEL_END: return "LEVEL_END";
+				case CONFIG_SQUAD_DEATH: return "SQUAD_DEATH";
+				case CONFIG_TEST_EXIT_OPEN: return "TEST_EXIT_OPEN";
+				case CONFIG_DIRECTOR_ENCOUNTERS: return "DIRECTOR_ENCOUNTERS";
+				case CONFIG_DIRECTOR_STATE: return "DIRECTOR_STATE";
+				case CONFIG_DIRECTOR_FORCE_MARKERSETS: return "DIRECTOR_FORCE_MARKERSETS";
 				default: return "UNKNOWN";
 			}
 		};

@@ -186,12 +186,23 @@ TEST_CASE("the first aggro casts firstAggroAbility, or firstAggroAbility2 on a s
 	const auto hybrid = Hybrid();
 	CHECK(Game::FirstAggroAbilityFor(hybrid, false, 0) == firstAggroAnim);
 	CHECK(Game::FirstAggroAbilityFor(hybrid, true, 0) == firstAggroFaceTarget);
-	CHECK(Game::FirstAlertAbilityFor(hybrid, 0) == firstAggroAnim);
 
 	// OverrideFirstAggro wins for both.
 	constexpr uint32_t shadowTeleportExit = 0x1234;
 	CHECK(Game::FirstAggroAbilityFor(hybrid, true, shadowTeleportExit) == shadowTeleportExit);
-	CHECK(Game::FirstAlertAbilityFor(hybrid, shadowTeleportExit) == shadowTeleportExit);
+	CHECK(Game::FirstAlertAbilityFor(hybrid, true, shadowTeleportExit) == shadowTeleportExit);
+	CHECK(Game::FirstAlertAbilityFor(hybrid, false, shadowTeleportExit) == shadowTeleportExit);
+}
+
+TEST_CASE("an alert beams in only a hidden start; a visible one turns to face, as at its first aggro") {
+	auto hybrid = Hybrid();
+	CHECK(Game::FirstAlertAbilityFor(hybrid, false, 0) == firstAggroAnim);
+	// A Wander start the hero has watched walk about: no beam-in.
+	CHECK(Game::FirstAlertAbilityFor(hybrid, true, 0) == firstAggroFaceTarget);
+	// No firstAggroAbility2: nothing, as for the first aggro.
+	hybrid.secondaryFirstAggroAbility = 0;
+	CHECK(Game::FirstAlertAbilityFor(hybrid, true, 0) == 0);
+	CHECK(Game::FirstAggroAbilityFor(hybrid, true, 0) == 0);
 }
 
 TEST_CASE("an NPC perceives out to the larger of its aggro and alert ranges, 20 without a class") {

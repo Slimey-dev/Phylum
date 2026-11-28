@@ -143,43 +143,6 @@ namespace RakNet {
 		return "unknown packet type";
 	}
 
-	// cAIDirector
-	void cAIDirector::WriteTo(BitStream& stream) const {
-		constexpr auto size = bytes_to_bits(0x4D0);
-
-		auto writeOffset = ReallocateStream(stream, size);
-
-		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x00D));
-		Write<bool>(stream, mbBossSpawned);
-		Write<bool>(stream, mbBossHorde);
-		Write<bool>(stream, mbCaptainSpawned);
-		Write<bool>(stream, mbBossComplete);
-
-		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x014));
-		Write<tObjID>(stream, mBossId);
-
-		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x47C));
-		Write<int32_t>(stream, mActiveHordeWaves);
-
-		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x48C));
-		Write<bool>(stream, mbHordeSpawned);
-
-		stream.SetWriteOffset(writeOffset + size);
-	}
-
-	void cAIDirector::WriteReflection(BitStream& stream) const {
-		reflection_serializer<7> reflector(stream);
-		reflector.begin();
-		reflector.write<0>(mbBossSpawned);
-		reflector.write<1>(mbBossHorde);
-		reflector.write<2>(mbCaptainSpawned);
-		reflector.write<3>(mbBossComplete);
-		reflector.write<4>(mbHordeSpawned);
-		reflector.write<5>(mBossId);
-		reflector.write<6>(mActiveHordeWaves);
-		reflector.end();
-	}
-
 	// labsCharacter
 	/*
 		memory layout (hex)
@@ -1071,7 +1034,10 @@ namespace RakNet {
 		mEnemyNouns[4] = utils::hash_id("ZelemBasicFlyingMelee.Noun");
 		mEnemyNouns[5] = utils::hash_id("NomadSnipe.Noun");
 
-		mLevelNouns[0] = utils::hash_id("ZelemBoss.Noun");
+		// The boss slot: 1-1's final fight is led by its captain, not ZelemBoss (the 2-4 boss), and the
+		// captain is no marker's noun, so only this preload loads it (0x449090 -> 0x503e80). An id the
+		// client does not know is skipped there (0x9c5ff0 gives 0).
+		mLevelNouns[0] = utils::hash_id("ZelemSpecialHaster_Captain.Noun");
 		mLevelNouns[1] = utils::hash_id("NomadSpacetimeAgent.Noun");
 	}
 
@@ -1179,6 +1145,11 @@ namespace RakNet {
 		}
 	}
 
+	void ChainVoteData::SetLevelResults(const std::array<PlanetData, 4>& results) {
+		mChainSummary = results;
+		mHasLevelResults = true;
+	}
+
 	void ChainVoteData::WriteTo(RakNet::BitStream& stream) const {
 		// This data is set directly into the state machine?
 
@@ -1262,13 +1233,17 @@ namespace RakNet {
 			for (int i = 0; i < 4; ++i) {
 				Write<uint32_t>(stream, 40 + i * 40);
 			}
-#if 0
-			stream.SetWriteOffset(writeOffset + bytes_to_bits(0x76));
-			for (const auto& data : mChainSummary) {
-				data.WriteTo(stream);
-			}
-#else
-			for (int i = 0; i < 4; ++i) {
+			if (mHasLevelResults) {
+				// 0x19 bytes per player: kills, an unknown u32, damage dealt, damage taken, healing done,
+				// healing received, the player index. The index stays the slot's, as the made-up numbers
+				// below have always sent it (what 0xFF would do there is not known).
+				for (int i = 0; i < 4; ++i) {
+					auto result = mChainSummary[i];
+					result.playerIndex = static_cast<uint8_t>(i);
+					stream.SetWriteOffset(writeOffset + bytes_to_bits((i * 0x19) + 0x76));
+					result.WriteTo(stream);
+				}
+			} else for (int i = 0; i < 4; ++i) {
 				stream.SetWriteOffset(writeOffset + bytes_to_bits((i * 0x19) + 0x76));
 				Write<uint32_t>(stream, 10 + i * 10); // pve kills
 				Write<uint32_t>(stream, 5); // unknown
@@ -1281,7 +1256,6 @@ namespace RakNet {
 
 				Write<uint8_t>(stream, i);
 			}
-#endif
 		}
 
 		stream.SetWriteOffset(writeOffset + bytes_to_bits(0xD9));
@@ -1335,34 +1309,5 @@ namespace RakNet {
 		Write<uint32_t>(stream, 60);
 
 		stream.SetWriteOffset(writeOffset + size);
-	}
-
-	// Objective
-	void Objective::WriteTo(RakNet::BitStream& stream) const {
-		constexpr size_t maxDescriptionLength = 0x30;
-		constexpr size_t objectiveSize = sizeof(uint32_t) + sizeof(uint32_t) + maxDescriptionLength;
-
-		const auto writeOffset = ReallocateStream(stream, objectiveSize);
-
-		stream.SetWriteOffset(writeOffset);
-		Write<uint32_t>(stream, id);
-		Write<uint32_t>(stream, value);
-
-		auto writeDebugData = [](auto& stream, size_t length) {
-			constexpr std::array<uint8_t, 8> bytes { 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF };
-			constexpr size_t bytesMask = bytes.size() - 1;
-			for (size_t i = 0; i < length; ++i) {
-				Write<uint8_t>(stream, bytes[i & bytesMask]);
-			}
-		};
-		writeDebugData(stream, 0x40);
-		/*
-		size_t length = std::min<size_t>(maxDescriptionLength, description.length());
-		size_t padding = maxDescriptionLength - length;
-
-		for (size_t i = 0; i < length; ++i) { Write<char>(stream, description[i]); }
-		for (size_t i = 0; i < padding; ++i) { Write<char>(stream, 0x00); }
-		*/
-		stream.SetWriteOffset(writeOffset + objectiveSize);
 	}
 }

@@ -91,6 +91,16 @@ Still approximate:
   where scripts take off the stat changes they made, and its thread goes back to the pool. Before
   this, a cancel stopped the thread without ending the cast, so those changes stuck. A change a
   script undoes later in its own tick, rather than in Deactivate, still stays when the cast is cut.
+- A caster's casts end when it is removed from the world, before its modifiers, while it can still
+  be found, as the client's removal ends the agent's ability instances (0x9d1b30 -> 0x9dea80). A
+  death leaves them running (see `Instance::OnObjectDeath`), but the body's removal does not. In the
+  1-1 play test a Zelem repair bot killed mid-repair, whose body went at once, kept its Repair cast,
+  which then looped with no agent and froze the server.
+- A script thread that runs 50,000,000 instructions in one go without waiting is stopped with
+  "ran 50000000 instructions without waiting" (traced as `ERROR call` or `ERROR resume`): its cast
+  ends and its thread goes back to the pool. Threads run on the game thread, so one that never
+  waits stops every update and packet for every player. A count hook on the thread does it, armed
+  for each run (`LuaThread::watch`); it fires again at once if the script's own pcall catches it.
 - Each ability walks its own `animationSequence`, step by step for each object. Before this the step
   was shared by all of an object's abilities and ran past a shorter sequence.
 - `nGameObject.GetObjectAngleRad(id, otherId)` (client 0xa0da40) is the turn from the object's facing
@@ -211,15 +221,25 @@ Approximate:
   when the object is gone or the timeout (seconds, none when below 0) runs out. The server places a
   walking object on its goal at once, so `Locomotion` counts down the ground distance the client
   still walks, at the object's move speed. The fraction and the give-up flag are not used.
+  Like the client's (it ends in `lua_yield`, 0x8f3fe0, and tests at the resume, 0xa08610), it always
+  waits one update before its first test, also for an object that is gone or already there. Repair
+  (`ability_repair.lua`) and ConsumeCorpse loop on it with no other wait: one whose caster was
+  removed spun inside one resume and froze the whole server.
 - `nGameObject.GetRecentDamage(id, cap, seconds, includeAll)` (client 0xa03460, 0xa22cc0) adds up
   the damage the object took in the last seconds and stops at the cap. Like the client, the server
   keeps the last 1024 hits of the game (`RecentDamage`). The client leaves out some marked hits
   unless includeAll is true; what marks them is not known, so every hit counts.
+- `nLocomotion.MoveToPointExact(id, x, y, z)` answers whether the script controls the agent, as the
+  client does (0xa09dc0 pushes its control check 0x9ffa90): true once the walk is given, false for
+  an object that is gone, cannot walk or was given a bad point. Agent control is not shared out on
+  the server. Fear's `GoToPoint` (`template_modifier_fear.lua`) waits for the walk only on true. On
+  nothing it planned a new walk every update: a feared mob stood at its first point, and each
+  corpse Death's Embrace feared planned about 40 walks a server tick for 5 s.
 - `nLocomotion.FindGoodMeleePosition(agent, target)` gives true and the spot touching the target on
   the agent's side (the two body radii apart). Approximate: the client picks it on its navigation
   mesh, away from other creatures.
 - `nGameObject.GetModifiedMoveSpeed(id)` is the move speed with modifiers, in or out of combat.
-- With no terrain, navigation mesh or physics on the server yet: `nLocomotion.GetTerrainHeight`
+- With no terrain, moving navmesh obstacles or physics on the server yet: `nLocomotion.GetTerrainHeight`
   gives the point's own height, `nGameObject.SetNavCollision` does nothing, `nPhysics.IsDynamic`
   is false (creatures have no moving physics body in the client either), and `AddPhysicsForObject`,
   `RemovePhysicsForObject` and `SetObjectAsCollidable` do nothing.

@@ -8,6 +8,7 @@
 #include "lobarc.h"
 #include "projectilepasslist.h"
 #include "projectilesweep.h"
+#include "walksends.h"
 #include "walktimer.h"
 
 #include <glm/glm.hpp>
@@ -229,15 +230,58 @@ namespace Game {
 				float minJumpHeight, float maxJumpHeight, float rangeToHitMaxJumpHeight, bool param_9);
 			bool IsJumping() const;
 
-			// The server puts a walking object on its goal at once while the client walks it there.
-			// This times the client's walk from where the object stood, at its move speed.
+			// Times a walk the server does not follow, from where the object stood: a player's hero,
+			// whose client walks it and reports where it is.
 			void StartWalk(const glm::vec3& from, const glm::vec3& to, float speed);
-			// The same, but the server moves the object along the walk each update instead of placing
-			// it on the goal: for a hero's charge, whose hits and end depend on where it is on the way.
-			void StartTrackedWalk(const glm::vec3& from, const glm::vec3& to, float speed);
-			// Forgets the walk without moving the object: it was put somewhere else (a teleport).
+			// A walk the server follows: each update moves the object on along it by the real time since
+			// the last, at the speed it has then, as the client walks it (0x9ea1a0; the speed is read every
+			// frame, 0x9e6640). For an NPC's every walk and a hero's charge, whose hits and end depend on
+			// where it is on the way. Something with no speed at all stays where it is. One started in the
+			// air waits for the landing.
+			void StartTrackedWalk(const glm::vec3& from, const glm::vec3& to);
+			// The same along a path of corners (PlanWalk): path[0] where the walker is, the last point
+			// where it stops. goal and stop are what it was planned toward, for IsWalkingTo.
+			void StartTrackedWalk(std::vector<glm::vec3> path, const glm::vec3& goal, float stop);
+			// A tracked walk toward this goal and stop distance is under way, so planning it again would
+			// find the same corners.
+			bool IsWalkingTo(const glm::vec3& goal, float stop) const;
+			const glm::vec3& GetWalkGoal() const;
+			float GetWalkStop() const;
+			const std::vector<glm::vec3>& GetWalkPath() const;
+			// A walk after an object that moved: the goal follows the object, and the command stays as
+			// sent (Instance::UpdateWalkers re-plans the walk).
+			void KeepAfterTarget(const glm::vec3& position);
+			// Whether a walk after a moving object is due to be planned again, and starts the next wait.
+			bool TakeReplan(uint64_t nowMs);
+			// Forgets the walk without moving the object: it stays where the walk had it, or was put
+			// somewhere else (a teleport).
 			void EndWalk();
 			float GetWalkDistanceLeft() const;
+			// A walk is under way.
+			bool IsWalking() const;
+			// Where the walk ends (or ended).
+			const glm::vec3& GetWalkEnd() const;
+			// The partial goal the retail server streamed for its walkers (0x9e9770): the point 0.75 s at
+			// the walker's speed ahead of where it is now, along its walk, at most the walk's end.
+			glm::vec3 GetPointAhead() const;
+			// Moves a tracked walk on to now (the real time since it last moved), so a redirect, a turn or
+			// a stop between two updates starts or ends it where the walker is now. Lua threads run
+			// between the 50 ms updates, and each of their redirects lost up to 50 ms of walk.
+			void CatchUpWalk();
+			// The speed a walk moves on at now: the walker's, or none while it is held (Immobilized).
+			float GetWalkSpeedNow() const;
+			// Where a walk asked for now starts: where a jump in flight lands, else where the object is.
+			glm::vec3 GetWalkStart() const;
+			// Whether a jump or slide came down since the last call.
+			bool TakeLanding();
+
+			// What the clients were last told about this walker (NPCs only, see Instance::MoveObject).
+			WalkSends& GetSends();
+			// What an ObjectPlayerMove of this locomotion tells the clients, for the send policy.
+			MoveCommand GetCommand() const;
+			// Whether a POS line is due for this walker's trace (every 250 ms of a walk, and once when it
+			// has ended), and marks it done.
+			bool TakePositionTrace(uint64_t nowMs, bool walking);
 
 			void WriteTo(RakNet::BitStream& stream) const;
 			void WriteReflection(RakNet::BitStream& stream) const;
@@ -253,6 +297,8 @@ namespace Game {
 
 			// Goal and partial goal at the object's position, so a stop stays where it is.
 			void HoldPosition();
+			// Moves the walk on by the real time since it last moved (fallbackSeconds the first time).
+			void AdvanceWalk(float fallbackSeconds);
 			std::vector<SweepHit> SweepCreatures(const glm::vec3& from, const glm::vec3& to);
 			void SteerToTarget();
 			void FlyLob(float deltaTime);
@@ -302,8 +348,18 @@ namespace Game {
 			std::optional<JumpArc> mJumpArc;
 			float mJumpSeconds = 0;
 			WalkTimer mWalk;
+			WalkSends mSends;
+			// The real time the walk last moved on (utils::get_milliseconds).
+			uint64_t mWalkClockMs = 0;
+			uint64_t mPositionTraceMs = 0;
+			uint64_t mReplanMs = 0;
+			// What the tracked walk was planned toward.
+			glm::vec3 mWalkGoal {};
+			float mWalkStop = 0;
+			bool mPositionTraceEnded = true;
 			bool mWalkTracked = false;
 			bool mTeleport = false;
+			bool mLanded = false;
 
 			std::deque<SweepHit> mPendingHits;
 			std::unordered_set<uint32_t> mHitIds;

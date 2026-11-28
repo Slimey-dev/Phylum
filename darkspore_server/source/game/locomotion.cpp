@@ -6,11 +6,14 @@
 #include "instance.h"
 
 #include "actionevents.h"
+#include "facing.h"
 
 #include "raknet/types.h"
 #include "utils/functions.h"
 
 #include <algorithm>
+#include <cmath>
+#include <utility>
 
 // internal floats
 constexpr size_t TEST_VALUE = 0x37800000U;
@@ -170,12 +173,16 @@ namespace Game {
 			mObject->SetPositionSimulated(mJumpArc->GetPositionAt(mJumpSeconds));
 			if (mJumpArc->IsFinished(mJumpSeconds)) {
 				mJumpArc.reset();
+				mLanded = true;
+				// A walk asked for in the air starts here, from now.
+				mWalkClockMs = utils::get_milliseconds();
 			}
 		}
-		mWalk.Advance(deltaTime);
-		if (mWalkTracked) {
-			mObject->SetPositionSimulated(mWalk.GetPosition());
-			mWalkTracked = mWalk.IsWalking();
+		// No walk moves while a jump flies: the client plays the jump and walks nothing until it is over
+		// (0x9ea1a0 -> 0x9e9a30), and a walk started in the air dragged the creature along the ground
+		// under its jump, back to its target.
+		if (!mJumpArc) {
+			AdvanceWalk(deltaTime);
 		}
 
 		switch (mObject->GetMovementType()) {
@@ -401,6 +408,50 @@ LAB_009ef634:
 		*/
 	}
 
+	void Locomotion::AdvanceWalk(float fallbackSeconds) {
+		// By the real time since the walk last moved on: a script that starts a walk between two updates
+		// only walked from then, not for the whole update before it.
+		const auto now = utils::get_milliseconds();
+		const float walkSeconds = mWalkClockMs != 0 ? static_cast<float>(now - mWalkClockMs) / 1000.f : fallbackSeconds;
+		mWalkClockMs = now;
+		mWalk.Advance(walkSeconds, GetWalkSpeedNow());
+		if (mWalkTracked) {
+			const auto position = mWalk.GetPosition();
+			// A walker faces its way unless its move faces something else (0x9e6400: target object,
+			// target position or facing; otherwise the mover's own heading): toward its next corner,
+			// or on the step that ended the walk, toward the end.
+			if (!(mGoalFlags & (0x004 | 0x040 | 0x100))) {
+				const auto heading = mWalk.IsWalking() ? mWalk.GetHeading() : mWalk.GetEnd() - mObject->GetPosition();
+				if (const auto orientation = OrientationFromDirection(heading)) {
+					mObject->SetOrientationSimulated(*orientation);
+				}
+			}
+			mObject->SetPositionSimulated(position);
+			mWalkTracked = mWalk.IsWalking();
+		}
+	}
+
+	void Locomotion::CatchUpWalk() {
+		if (mWalkTracked && !mJumpArc && mWalkClockMs != 0) {
+			AdvanceWalk(0.f);
+		}
+	}
+
+	float Locomotion::GetWalkSpeedNow() const {
+		// The client freezes the mover of a creature whose Immobilized (attribute 15) is above 0 and only
+		// turns it (0x9ea1a0: 0x9e4a90, then 0x9f8f70 -> Mover::FreezeTranslation 0xa5d540), but for a
+		// jump, which no walk moves during anyway. Stuns, roots, cages, sleep and a pet's spawn cast set it.
+		return mObject->IsImmobilized() ? 0.f : mObject->GetWalkSpeed();
+	}
+
+	glm::vec3 Locomotion::GetWalkStart() const {
+		return mJumpArc ? mJumpArc->GetDestination() : mObject->GetPosition();
+	}
+
+	bool Locomotion::TakeLanding() {
+		return std::exchange(mLanded, false);
+	}
+
 	ProjectileParameters& Locomotion::GetProjectileParameters() {
 		mObject->SetFlags(mObject->GetFlags() | Object::Flags::UpdateLocomotion);
 		mDataBits.set(LocomotionDataBits::ProjectileParameters);
@@ -520,8 +571,8 @@ LAB_009ef634:
 		// set data
 		mGoalFlags = 0x001;
 		mGoalPosition = position;
-		// MoveObject places the object at the partial goal; a script's move goes all the way there.
-		// A player's move sets its own partial goal right after (ActionCommand handler).
+		// A walk goes to the partial goal (an NPC's stops short of it by the stop distance, see
+		// Instance::MoveObject). A player's move sets its own partial goal right after (ActionCommand handler).
 		mPartialGoalPosition = position;
 		mAllowedStopDistance = 0;
 		mDesiredStopDistance = 0;
@@ -591,6 +642,9 @@ LAB_009ef634:
 	}
 
 	void Locomotion::SetFacing(const glm::vec3& facingPosition) {
+		// A turn ends a walk where the walker is now (Instance::MoveWalker), not where the last update left it.
+		CatchUpWalk();
+
 		// reset data
 		mTargetId = 0;
 		mAllowedStopDistance = 0;
@@ -609,6 +663,8 @@ LAB_009ef634:
 	}
 	
 	void Locomotion::Stop() {
+		// A walk cut short stops where the walker is now, not where the last update left it.
+		CatchUpWalk();
 		// A jump cut short comes down where it was, not in mid-air. The client plays the jump on to
 		// its end, so this stop has to move the client's object (a teleport, see IsTeleport).
 		const bool jumpCutShort = mJumpArc.has_value();
@@ -616,9 +672,10 @@ LAB_009ef634:
 			mObject->SetPositionSimulated(mJumpArc->GetGroundAt(mJumpSeconds));
 		}
 		mJumpArc.reset();
-		// A walk cut short stops where the client has it by now, not at the goal the server already
-		// stands on: stopped there, the client jumped ahead (2.5 units as a pet left its follow).
-		if (mWalk.IsWalking()) {
+		// A walk cut short stops where the walker is by now. An NPC's walk already has it there; for an
+		// untracked one the server stood on the goal, and stopped there the client jumped ahead (2.5
+		// units as a pet left its follow). One asked for in the air never started: it stops on the jump.
+		if (mWalk.IsWalking() && !jumpCutShort) {
 			mObject->SetPositionSimulated(mWalk.GetPosition());
 		}
 		mWalk.Clear();
@@ -697,6 +754,7 @@ LAB_009ef634:
 		if (!object) {
 			return;
 		}
+		CatchUpWalk();
 
 		// reset data
 		mTargetPosition = glm::zero<glm::vec3>();
@@ -711,6 +769,10 @@ LAB_009ef634:
 		auto radius = mObject->GetFootprintRadius();
 		mAllowedStopDistance = radius;
 		mDesiredStopDistance = radius;
+
+		// Sent as any turn (template_ability_projectile turns its shooter this way); unsent, mobs shot
+		// while they faced their walk.
+		mObject->SetFlags(mObject->GetFlags() | Object::Flags::UpdateLocomotion);
 	}
 	
 	void Locomotion::MoveToPointWhileFacingTarget(const glm::vec3& position, const ObjectPtr& object) {
@@ -736,6 +798,8 @@ LAB_009ef634:
 	}
 	
 	void Locomotion::ApplyExternalVelocity(const glm::vec3& velocity) {
+		CatchUpWalk();
+
 		// reset data
 		mTargetId = 0;
 		mFacing = glm::zero<glm::vec3>();
@@ -778,12 +842,15 @@ LAB_009ef634:
 
 		mTargetId = object->GetId();
 		mGoalFlags |= 0x100;
-		// A move in progress already stands at its partial goal (MoveObject puts it there), so this
-		// only matters for something that never moved, whose partial goal was 0,0,0.
-		mPartialGoalPosition = mObject->GetPosition();
+		// A walk under way goes on where it goes, now facing the object. Something that stands keeps
+		// standing: one that never moved had its partial goal at 0,0,0.
+		if (!mWalk.IsWalking()) {
+			mPartialGoalPosition = mObject->GetPosition();
+		}
 	}
 
 	const JumpArc* Locomotion::SlideToPoint(const glm::vec3& position, float speed) {
+		CatchUpWalk();
 		const auto delta = position - mObject->GetPosition();
 		return Jump(delta, glm::length(delta), speed, delta, 0.f, 0.f, 0.f, false);
 	}
@@ -793,11 +860,15 @@ LAB_009ef634:
 		const glm::vec3& direction, float distance, float speed, const glm::vec3& facing,
 		float minJumpHeight, float maxJumpHeight, float rangeToHitMaxJumpHeight, bool param_9
 	) {
+		// From where a walk under way has it now, as for a turn or a stop.
+		CatchUpWalk();
 		mJumpArc = JumpArc::Build(mObject->GetPosition(), direction, distance, speed, minJumpHeight, maxJumpHeight, rangeToHitMaxJumpHeight);
 		mJumpSeconds = 0;
 		if (!mJumpArc) {
 			return nullptr;
 		}
+		// The jump replaces the walk (ObjectJump), which would otherwise drag the object back onto its line.
+		EndWalk();
 
 		const glm::vec3 flatFacing(facing.x, facing.y, 0.f);
 		if (glm::length(flatFacing) > 0.0001f) {
@@ -814,6 +885,7 @@ LAB_009ef634:
 	void Locomotion::StartWalk(const glm::vec3& from, const glm::vec3& to, float speed) {
 		mWalk.Start(from, to, speed);
 		mWalkTracked = false;
+		mWalkClockMs = utils::get_milliseconds();
 	}
 
 	void Locomotion::EndWalk() {
@@ -821,15 +893,109 @@ LAB_009ef634:
 		mWalkTracked = false;
 	}
 
-	void Locomotion::StartTrackedWalk(const glm::vec3& from, const glm::vec3& to, float speed) {
-		mWalk.Start(from, to, speed);
+	void Locomotion::StartTrackedWalk(const glm::vec3& from, const glm::vec3& to) {
+		StartTrackedWalk(std::vector<glm::vec3> { from, to }, to, 0.f);
+	}
+
+	void Locomotion::StartTrackedWalk(std::vector<glm::vec3> path, const glm::vec3& goal, float stop) {
+		// Something with no speed at all never walks on the client (0x9e49d0 gives it 0; the
+		// VerdanthBasicRanged plant has both speeds at 0): it stays where it is. It used to be put on the
+		// walk's end, beside its target, with nothing sent.
+		if (path.empty() || !mObject->HasWalkSpeed()) {
+			path = { GetWalkStart() };
+		}
+		// Timed whatever its speed now, so one held to 0 (rooted) waits where it is as on the client.
+		mWalk.Start(std::move(path));
+		mWalkGoal = goal;
+		mWalkStop = stop;
 		mWalkTracked = mWalk.IsWalking();
-		// An untimed walk (no speed) counts as there at once.
-		mObject->SetPositionSimulated(mWalkTracked ? mWalk.GetPosition() : to);
+		mWalkClockMs = utils::get_milliseconds();
+		mPositionTraceMs = 0;
+		// In the air it goes on with its jump; the walk waits for the landing (Update).
+		if (!mJumpArc) {
+			mObject->SetPositionSimulated(mWalkTracked ? mWalk.GetPosition() : mWalk.GetEnd());
+		}
+	}
+
+	bool Locomotion::IsWalkingTo(const glm::vec3& goal, float stop) const {
+		// Within this the same goal: a pursuit resends after the target moved 0.75 units.
+		constexpr float sameGoal = 0.05f;
+		return mWalkTracked && mWalk.IsWalking() && std::abs(mWalkStop - stop) < 0.001f &&
+			glm::length(glm::vec2(goal.x - mWalkGoal.x, goal.y - mWalkGoal.y)) < sameGoal && std::abs(goal.z - mWalkGoal.z) < 1.f;
+	}
+
+	const glm::vec3& Locomotion::GetWalkGoal() const {
+		return mWalkGoal;
+	}
+
+	float Locomotion::GetWalkStop() const {
+		return mWalkStop;
+	}
+
+	const std::vector<glm::vec3>& Locomotion::GetWalkPath() const {
+		return mWalk.GetPath();
+	}
+
+	void Locomotion::KeepAfterTarget(const glm::vec3& position) {
+		// The command stays as it was sent; only the goal it walks to moves with the object.
+		mGoalPosition = position;
+		if (!(mGoalFlags & FollowGoalFlags)) {
+			mPartialGoalPosition = position;
+		}
+	}
+
+	bool Locomotion::TakeReplan(uint64_t nowMs) {
+		// The retail mover's re-plan timer (0x9ea1a0, +0x1a4 = rand * 0.1 + 0.2 seconds).
+		if (nowMs < mReplanMs) {
+			return false;
+		}
+		mReplanMs = nowMs + 200 + utils::random::get<uint64_t>(0, 100);
+		return true;
 	}
 
 	float Locomotion::GetWalkDistanceLeft() const {
 		return mWalk.GetDistanceLeft();
+	}
+
+	bool Locomotion::IsWalking() const {
+		return mWalk.IsWalking();
+	}
+
+	const glm::vec3& Locomotion::GetWalkEnd() const {
+		return mWalk.GetEnd();
+	}
+
+	glm::vec3 Locomotion::GetPointAhead() const {
+		// Held, the point is where it stands: the retail server's mover was frozen too.
+		return mWalk.GetPointAhead(LookaheadDistance(GetWalkSpeedNow()));
+	}
+
+	WalkSends& Locomotion::GetSends() {
+		return mSends;
+	}
+
+	MoveCommand Locomotion::GetCommand() const {
+		return {
+			.flags = mGoalFlags,
+			.targetId = mTargetId,
+			.stopDistance = mDesiredStopDistance,
+			.facing = mFacing,
+			.targetPosition = mTargetPosition
+		};
+	}
+
+	bool Locomotion::TakePositionTrace(uint64_t nowMs, bool walking) {
+		// Every 250 ms, as often as the clients get a partial goal at most.
+		constexpr uint64_t traceMilliseconds = 250;
+		if (!walking) {
+			return !std::exchange(mPositionTraceEnded, true);
+		}
+		mPositionTraceEnded = false;
+		if (mPositionTraceMs != 0 && nowMs < mPositionTraceMs + traceMilliseconds) {
+			return false;
+		}
+		mPositionTraceMs = nowMs;
+		return true;
 	}
 
 	void Locomotion::WriteTo(RakNet::BitStream& stream) const {

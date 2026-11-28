@@ -113,6 +113,8 @@ namespace Game {
 			void SetSquad(const SporeNet::SquadPtr& squad);
 
 			const Character& GetCharacter(uint32_t index) const;
+			// Its hero object is made here. Also for the self-check, whose user has no creatures.
+			void SetCharacter(Character&& character, uint32_t index);
 
 			uint32_t GetOpenCatalystSlot() const;
 			Catalyst GetCatalyst(uint32_t index) const;
@@ -127,8 +129,6 @@ namespace Game {
 
 		private:
 			bool NeedUpdate() const;
-
-			void SetCharacter(Character&& character, uint32_t index);
 
 			void UpdateCatalystBonuses();
 

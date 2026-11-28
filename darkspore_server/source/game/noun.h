@@ -192,6 +192,9 @@ namespace Game {
 			const std::shared_ptr<NpcAffix>& GetChild() const;
 			const std::shared_ptr<NpcAffix>& GetParent() const;
 
+			// The modifier the affix puts on its NPC (CaptainCreate.NPCAffix: CaptainCreateModifier).
+			const std::string& GetModifier() const { return mModifier; }
+
 		private:
 			std::shared_ptr<NpcAffix> mChild;
 			std::shared_ptr<NpcAffix> mParent;
@@ -210,6 +213,11 @@ namespace Game {
 	class EliteAffix {
 		public:
 			void Read(pugi::xml_node node);
+
+			const std::shared_ptr<NpcAffix>& GetNpcAffix() const { return mNpcAffix; }
+
+			// Whether the affix applies at this difficulty (the class's eliteAffix range).
+			bool AppliesAt(int32_t difficulty) const { return mMinDifficulty <= difficulty && difficulty <= mMaxDifficulty; }
 
 		private:
 			std::shared_ptr<NpcAffix> mNpcAffix;
@@ -313,6 +321,13 @@ namespace Game {
 
 			// Its element, numbered as the scripts' nDamageTypes (Technology 0 ... Supernatural 4).
 			uint32_t GetCreatureType() const { return mCreatureType; }
+
+			// npcRank (1-1's minions 1, its captain 3).
+			int32_t GetNpcRank() const { return mNpcRank; }
+
+			// The class's eliteAffix list. A class with at least one is spawned as a captain
+			// (0x9fe7d0 tests its count, NonPlayerClass + 0x74).
+			const std::vector<EliteAffix>& GetEliteAffixes() const { return mEliteAffixes; }
 
 		private:
 			std::shared_ptr<ClassAttributes> mAttributes;
@@ -721,6 +736,9 @@ namespace Game {
 
 			NounPtr Get(uint32_t id) const;
 			std::shared_ptr<NonPlayerClass> GetNonPlayerClass(uint32_t id) const;
+			// By the name a noun gives it, also when the file is filed under the name's hash
+			// (nonplayerclass/0xFC016279.NonPlayerClass.xml is ZelemSpecialHaster_Captain.NonPlayerClass).
+			std::shared_ptr<NonPlayerClass> FindNonPlayerClass(const std::string& name) const;
 			std::shared_ptr<PlayerClass> GetPlayerClass(uint32_t id) const;
 			std::shared_ptr<NpcAffix> GetNpcAffix(uint32_t id) const;
 			std::shared_ptr<ClassAttributes> GetClassAttributes(uint32_t id) const;
@@ -741,6 +759,8 @@ namespace Game {
 		private:
 			std::unordered_map<uint32_t, NounPtr> mNouns;
 			std::unordered_map<uint32_t, std::shared_ptr<NonPlayerClass>> mNonPlayerClasses;
+			// The classes filed under the hash of their name, by that hash.
+			std::unordered_map<uint32_t, std::shared_ptr<NonPlayerClass>> mHashedNonPlayerClasses;
 			std::unordered_map<uint32_t, std::shared_ptr<PlayerClass>> mPlayerClasses;
 			std::unordered_map<uint32_t, std::shared_ptr<NpcAffix>> mNpcAffixes;
 			std::unordered_map<uint32_t, std::shared_ptr<ClassAttributes>> mClassAttributes;

@@ -424,22 +424,6 @@ namespace RakNet {
 			The same goes for the variable names, they are stupid, they will change later on.
 	*/
 
-	// cAIDirector
-	struct cAIDirector {
-		tObjID mBossId = 0;
-
-		int32_t mActiveHordeWaves = 0;
-
-		bool mbBossSpawned = false;
-		bool mbBossHorde = false;
-		bool mbCaptainSpawned = false;
-		bool mbBossComplete = false;
-		bool mbHordeSpawned = false;
-
-		void WriteTo(BitStream& stream) const;
-		void WriteReflection(BitStream& stream) const;
-	};
-
 	// labsCrystal
 	struct labsCrystal {
 		enum Type {
@@ -781,6 +765,11 @@ namespace RakNet {
 			void SetEnemyNoun(std::string_view nounStr, uint32_t index);
 			void SetEnemyNounId(uint32_t noun, uint32_t index);
 
+			// The finished level's results per player (kills, damage, healing), shown by the vote's
+			// end-of-level panel from record +0x4d+0x29 (0x440280 -> 0x43e9a0). Without them the old
+			// made-up numbers go out.
+			void SetLevelResults(const std::array<PlanetData, 4>& results);
+
 			void WriteTo(RakNet::BitStream& stream) const;
 
 		private:
@@ -801,6 +790,7 @@ namespace RakNet {
 			uint8_t mProgression = 0;
 
 			bool mCompletedLevel = false;
+			bool mHasLevelResults = false;
 	};
 
 	// GameStateData
@@ -809,18 +799,6 @@ namespace RakNet {
 
 		uint32_t state;
 		Blaze::GameType type;
-	};
-
-	// Objective
-	struct Objective {
-		std::string description;
-
-		uint32_t id = 0;
-		uint32_t value = 0;
-
-		ObjectiveMedal medal = ObjectiveMedal::InProgress;
-
-		void WriteTo(RakNet::BitStream& stream) const;
 	};
 
 	// ActionCommand
@@ -875,14 +853,6 @@ namespace RakNet {
 		};
 	};
 #pragma pack(pop)
-
-	// AbilityCommandResponse
-	struct AbilityCommandResponse {
-		uint64_t cooldown;
-		uint64_t timeImmobilized;
-		uint32_t abilityId;
-		uint32_t userData;
-	};
 
 	// CombatData
 	struct CombatData {

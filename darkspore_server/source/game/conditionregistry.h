@@ -4,6 +4,7 @@
 
 // Include
 #include "aiproperty.h"
+#include "engineconditions.h"
 #include "lua.h"
 
 #include <glm/glm.hpp>
@@ -40,6 +41,10 @@ namespace Game {
 
 			void Register(const std::string& name, sol::table condition);
 			bool Contains(uint32_t conditionId) const;
+
+			// A condition the engine answers instead of the shipped script (EngineConditions). It wins
+			// over a registered script of the same name.
+			void Override(const std::string& name, EngineConditions::Condition condition);
 			size_t Size() const;
 
 			ConditionResult Evaluate(uint32_t conditionId, const AIProperties& properties, uint32_t agentId);
@@ -64,6 +69,7 @@ namespace Game {
 
 		private:
 			std::unordered_map<uint32_t, Entry> mConditions;
+			EngineConditions mOverrides;
 			std::unordered_set<uint32_t> mReported;
 			std::vector<Scope> mScopes;
 			TraceFn mTrace;

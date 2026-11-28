@@ -57,7 +57,11 @@ namespace Game {
 	}
 
 	bool ConditionRegistry::Contains(uint32_t conditionId) const {
-		return mConditions.contains(conditionId);
+		return mConditions.contains(conditionId) || mOverrides.Contains(conditionId);
+	}
+
+	void ConditionRegistry::Override(const std::string& name, EngineConditions::Condition condition) {
+		mOverrides.Set(utils::hash_id(name), std::move(condition));
 	}
 
 	size_t ConditionRegistry::Size() const {
@@ -65,6 +69,10 @@ namespace Game {
 	}
 
 	ConditionResult ConditionRegistry::Evaluate(uint32_t conditionId, const AIProperties& properties, uint32_t agentId) {
+		if (const auto engine = mOverrides.Evaluate(conditionId, agentId)) {
+			return { .passed = *engine };
+		}
+
 		const auto it = mConditions.find(conditionId);
 		if (it == mConditions.end()) {
 			return { .passed = true };

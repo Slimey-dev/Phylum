@@ -44,7 +44,8 @@ no client code reads, so the period is a judgement call. A mob's first think is 
    combat when it has a best target and `HasAggroed` (0x9e3c70). The blackboard's `mTarget` and
    `mbInCombat` follow, and the change is sent at once (AgentBlackboardUpdate 0x99), before any
    turn, walk or cast this think makes. The clients use it for head look-at (0x509a90) and for
-   CombatSpeed versus NonCombatSpeed (0x9e49d0).
+   CombatSpeed versus NonCombatSpeed (0x9e49d0); the server walks the mob at the same speed, read
+   again on every update (docs/sync.md, "NPC movement now").
 5. **The tree** (`ChooseNode`), the first child that wants the agent:
 
 | Child | Client | Brain |
@@ -54,7 +55,7 @@ no client code reads, so the period is a judgement call. A mob's first think is 
 | First aggro | server-only | Stimulus 0x20: cast firstAggroAbility, or firstAggroAbility2 on a secondary start |
 | First alert | server-only | Stimulus 0x200, once `HasAggroed`: cast firstAlertAbility |
 | Subsequent aggro | server-only | Stimulus 0x80: cast subsequentAggroAbility |
-| Combat | [4], [7]-[9] | Gambits (`GambitRunner`, `AI::Pursue`); between casts combatIdle, else `nBehavior_CombatIdle` |
+| Combat | [4], [7]-[9] | Gambits (`GambitRunner`; out of reach `AI::Pursue` walks up as MoveToRange does, `game/pursuit.*`); between casts combatIdle, else `nBehavior_CombatIdle` |
 | Idle | [10] 0xa21e20, 0xa214d0 | preAggroIdle (preAggroIdle2 on a secondary start) until it has aggroed, then passiveIdle |
 | Wander | [11] | `nBehavior_Wander` when the idle node names nothing |
 | Rest | 0x01181570 | Anything that is not a creature (nounType 0x06c27d00) has the short tree: no idles, no wander, no death behavior |
@@ -105,6 +106,12 @@ client reveals a mob: an ability start ticks the tree (0x9e11aa), node [2] preem
     preAggroIdle2 = nBehavior_Wander (a mob that is already visible). firstAggroAbility beams,
     flies or digs in an invisible one. Darkspin pairs them the same way. A secondary start with no
     firstAggroAbility2 plays nothing.
+  - The first alert follows the start the same way (INFERRED from the data). All 38 definitions
+    with a preAggroIdle2 that name a firstAlertAbility make it their firstAggroAbility, the hidden
+    start's entrance, and none has a second alert field. So an alerted secondary start casts
+    firstAggroAbility2, as its own first aggro does, or nothing. It used to cast firstAlertAbility:
+    in the 1-1 play test nine ZelemBasicHybrids the hero had watched wander played the
+    gen_aggro_sp_beam_in teleport when an ally alerted them.
   - OverrideFirstAggro's ability replaces the first aggro or the first alert, once.
     ability_shadowteleport.lua sets it right after AlertObject.
   - SubsequentAggro (0x80) is posted when a list that emptied after a fight lists someone again.
@@ -128,14 +135,20 @@ client reveals a mob: an ability start ticks the tree (0x9e11aa), node [2] preem
 | Enemy | Start | First aggro | First alert | Subsequent | Idles |
 | --- | --- | --- | --- | --- | --- |
 | ZelemBasicRanged | Invisible | FirstAggro_Anim | FirstAggro_FaceTarget | none | passive Idle, combat CombatIdle |
-| ZelemBasicHybrid | Invisible (20%) or Wander (80%) | Anim, or FaceTarget on a Wander start | FirstAggro_Anim | none | combat Wander, passive Idle |
+| ZelemBasicHybrid | Invisible (20%) or Wander (80%) | Anim, or FaceTarget on a Wander start | Anim, or FaceTarget on a Wander start | none | combat Wander, passive Idle |
 | ZelemBasicRepair | Idle | FirstAggro_ActivateRobot | ActivateRobot | SubsequentAggro_ActivateRobot | passive IdleWithIntro |
 | ZelemSpecialHaster | Wander | none | none | none | passive Idle |
-| NomadSnipe | Invisible (20%) or Wander (80%) | FirstAggro_BeamIn, or FaceTarget on a Wander start | BeamIn | none | no passive: Wander after a fight |
+| NomadSnipe | Invisible (20%) or Wander (80%) | FirstAggro_BeamIn, or FaceTarget on a Wander start | BeamIn, or FaceTarget on a Wander start | none | no passive: Wander after a fight |
 | NomadWithDrone | Idle | ActivateRobot | none | SubsequentAggro_ActivateRobot | combat Idle |
 
 All six: aggroType 0, one AI node, faceTarget, no combatIdle cooldowns, no targetTooFar, and
 dropAggroRange FLT_MAX.
+
+The level's boss is its captain, ZelemSpecialHaster_Captain ("Illust the Accelerator"), which uses
+ZelemSpecialHaster's definition and phase: AllyNeedsBuff -> CastZelemHasteBuff, then ZelemHasterAttack.
+It needs nothing the brain lacks (no node conditions, phase changes, combatIdle2, targetTooFar or
+deathAbility). What makes it a captain is its npcRank of 3 (`GetNPCRank`, which its ranked values read),
+the captain modifiers and its affixes (docs/director.md, "How the boss fight runs").
 
 ## What the brain relies on
 
@@ -164,7 +177,9 @@ Lua functions that should be bound to the AI (scriptapi.cpp):
 ## Gaps
 
 - **Spawn Aggro.** ActivateMinionSpawn and ActivateLieutenantSpawn (0x9febc0) give every deployed
-  hero 5 threat (flag 2) on the new creature. The director's own spawns get theirs from perception.
+  hero 5 threat (flag 2) on the new creature; those two are not bound yet. Horde and boss creatures get
+  the same once the client knows them (LevelEncounters, INFERRED for them: in the walkthrough adds take
+  the hero at once). The wander and spike spawns get theirs from perception.
 - **Death ability.** deathAbility and deathCondition (node [0], 0xa21aa0) are not cast, and
   finishOnDeath does not hold off nBehavior_Death. No 1-1 definition has one.
 - **combatIdle2, targetTooFar and the cooldowns** of combatIdle, combatIdle2 and targetTooFar are

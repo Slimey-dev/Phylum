@@ -374,7 +374,7 @@ namespace Game {
 		if (mObject.HasCombatantData() && mObject.GetHealth() <= 0) {
 			if (!mDead) {
 				mDead = true;
-				mPursuedId = 0;
+				mPursuit.Reset();
 				mBehavior.Exit();
 				if (UsesBrain()) {
 					Die();
@@ -438,16 +438,15 @@ namespace Game {
 		const auto cast = runner.Choose(*phase, mGambit);
 
 		// Out of reach: walk up to the target, and cast once there. Left to idle, Sage's saplings
-		// (a 0.75 bite) only followed Sage while it fought.
+		// (a 0.75 bite) only followed Sage while it fought. Each summon takes its own side of the
+		// target, turned by its id, or two pets coming from the same side stood inside each other.
 		if (cast && !cast->inReach) {
-			Pursue(*cast, runner.ReachDistance(*cast));
+			Pursue(*cast, runner.Range(*cast), static_cast<float>(mObject.GetId() % 4) - 1.5f);
 			return;
 		}
-		mPursuedId = 0;
-		// Still on its way there: the server already holds it at the goal, the client not yet.
-		if (const auto& locomotion = mObject.GetLocomotionData(); locomotion && locomotion->GetWalkDistanceLeft() > 0) {
-			return;
-		}
+		// In reach where the server walked it, which is where its client has it: it casts now, even on
+		// its way. (It waited for the walk while the server put it on its goal at once.)
+		mPursuit.Reset();
 
 		// Paid as a player's cast is (cooldown and mana; a manual ability pays in its script), or the
 		// same gambit would go again on the next think.
@@ -477,42 +476,52 @@ namespace Game {
 		Cast(cast->ability, cast->target, cast->position);
 	}
 
-	void AI::Pursue(const GambitCast& cast, float distance) {
+	void AI::Pursue(const GambitCast& cast, float range, float slot) {
 		const auto& locomotion = mObject.GetLocomotionData();
 		if (!locomotion || !cast.target) {
 			return;
 		}
-		// Sent again once the target has moved a step, as a follow is.
-		constexpr float resendDistance = 1.f;
-		const auto target = cast.target->GetPosition();
-		if (mPursuedId == cast.target->GetId() && glm::distance(mPursuedAt, target) < resendDistance) {
-			return;
-		}
-		glm::vec3 away = mObject.GetPosition() - target;
-		away.z = 0;
-		if (glm::length(away) <= 0.0001f) {
+		// Held (a stun, a root, a cage, sleep, a pet's spawn cast): Behavior_MoveToRange's update returns
+		// before MoveTowardObject while Immobilized is not 0, and the client freezes the mover anyway
+		// (0x9ea1a0 -> 0x9e4a90). In the air (a knockback, a leap): the client plays the jump to its end
+		// before it walks (0x9e9a30), and the line and height from mid-air are not where it lands. Both
+		// go after the target again from where they stand once it is over.
+		if (mObject.IsImmobilized() || locomotion->IsJumping()) {
 			return;
 		}
 
-		// Each agent takes its own side of the target, turned by its id, or two pets coming from
-		// the same side stood inside each other. A walk to that point, not a follow: the client walks
-		// a follow straight at the target, and the turn before the bite (sent at the server's spot)
-		// then walked the pet back to the side spot and broke the bite.
-		constexpr float spreadRadians = 1.f;
-		const float angle = (static_cast<float>(mObject.GetId() % 4) - 1.5f) * spreadRadians;
-		const glm::vec3 side = glm::angleAxis(angle, glm::vec3(0.f, 0.f, 1.f)) * glm::normalize(away);
+		// Where the client's MoveToRange ends its walk: both footprints and the range from the target's
+		// centre (0xa149c0; the shipped GetAdjustedRange is the identity), so the cast is in range there.
+		// The direction comes from where the server walked the agent; it used to come from the goal the
+		// server had already put it on, and every resend turned that again around the target.
+		auto& game = mObject.GetGame();
+		const float distance = mObject.GetFootprintRadius() + cast.target->GetFootprintRadius() + range;
+		// Neighbouring slots about two footprints apart along the circle, at most a radian (as the bite's
+		// slots were). A whole radian on a ranged summon's 16-unit circle sent it 20 units sideways.
+		const float step = distance > 0 ? std::min(1.f, 2.f * mObject.GetFootprintRadius() / distance) : 1.f;
+		const float spread = slot * step;
+		const bool newPursuit = mPursuit.GetTargetId() != cast.target->GetId();
+		const auto goal = mPursuit.Next(cast.target->GetId(), mObject.GetPosition(), cast.target->GetPosition(),
+			distance, spread, locomotion->IsWalking(), game.GetTime());
+		if (!goal) {
+			return;
+		}
+		if (newPursuit) {
+			game.GetLua().Trace(std::format("PURSUIT object={} target={} distance={:.2f} spread={:.2f}",
+				mObject.GetId(), cast.target->GetId(), distance, spread));
+		}
 
 		// The idle's exit stops the agent, so it goes before the walk, not after. That stop is not
-		// sent: the client still walked the follow, and a stop at the server's guess of where it was
-		// snapped the pet back up to 3 units as it turned to the enemy.
+		// sent: the walk replaces it at once, and a stop just before a walk only made the clients halt.
 		{
-			const MoveHold hold(mObject.GetGame(), mObject.GetId());
+			const MoveHold hold(game, mObject.GetId());
 			mBehavior.Exit();
 		}
-		locomotion->SetGoalPosition(target + side * distance);
-		mPursuedId = cast.target->GetId();
-		mPursuedAt = target;
-		mObject.GetGame().MoveObject(mObject.shared_from_this(), *locomotion);
+		// A walk to that point, not a follow (as a follow, the turn before the bite, sent at the spot the
+		// server had put the pet on, walked it back to its slot and broke the bite). The clients walk it
+		// to the partial goal the server streams along the walk (Instance::MoveObject).
+		locomotion->SetGoalPosition(*goal);
+		game.MoveObject(mObject.shared_from_this(), *locomotion);
 	}
 
 	void AI::RunIdle(const AIDefinition& definition) {
@@ -710,7 +719,13 @@ namespace Game {
 
 	void AI::TurnToward(const ObjectPtr& target) {
 		if (mObject.HasLocomotionData()) {
-			mObject.GetLocomotionData()->SetFacing(target->GetPosition());
+			const auto& locomotion = mObject.GetLocomotionData();
+			locomotion->SetFacing(target->GetPosition());
+			// A walker's turn goes now, ahead of the cast's own packets (0x91 0x042 at where the server
+			// has it). Left to the update it went after them, if at all, and mobs shot facing their walk.
+			if (mObject.IsNpcWalker()) {
+				mObject.GetGame().MoveObject(mObject.shared_from_this(), *locomotion);
+			}
 			return;
 		}
 
@@ -742,7 +757,8 @@ namespace Game {
 			mFirstAggro = true;
 		}
 
-		if (aidefinition->FaceTarget() && mObject.HasLocomotionData()) {
+		// Not while it walks: the turn now reaches the clients (as a command), and it would end the walk.
+		if (aidefinition->FaceTarget() && mObject.HasLocomotionData() && !mObject.GetLocomotionData()->IsWalking()) {
 			mObject.GetLocomotionData()->SetFacing(target->GetPosition());
 		}
 	}
@@ -894,7 +910,7 @@ namespace Game {
 
 				case BrainNode::FirstAlertCast:
 					mStimuli.Clear(AIStimulus::FirstAlert);
-					if (CastReaction(FirstAlertAbilityFor(mProfile, std::exchange(mFirstAggroOverride, 0)), target)) {
+					if (CastReaction(FirstAlertAbilityFor(mProfile, mSecondaryStart, std::exchange(mFirstAggroOverride, 0)), target)) {
 						return;
 					}
 					break;
@@ -1118,7 +1134,7 @@ namespace Game {
 		// the ability's start ticks its tree (0x9e11aa), and nBehavior_Invisible's exit shows it as
 		// the beam-in begins. The reaction turns the agent itself (FirstAggro_FaceTarget), or not
 		// (FirstAggro_ActivateRobot), so the AI does not.
-		mPursuedId = 0;
+		mPursuit.Reset();
 		mBehavior.Exit();
 		Cast(ability, target, target ? target->GetPosition() : mObject.GetPosition());
 		return true;
@@ -1133,16 +1149,14 @@ namespace Game {
 			cast = runner.Choose(*phase, mGambit);
 		}
 
-		// Out of reach: walk up to the target, and cast once there.
+		// Out of reach: walk up to the target, and cast once there. Straight at it, as MoveToRange
+		// does: no spread for a mob.
 		if (cast && !cast->inReach) {
-			Pursue(*cast, runner.ReachDistance(*cast));
+			Pursue(*cast, runner.Range(*cast), 0.f);
 			return;
 		}
-		mPursuedId = 0;
-		// Still on its way there: the server already holds it at the goal, the client not yet.
-		if (const auto& locomotion = mObject.GetLocomotionData(); locomotion && locomotion->GetWalkDistanceLeft() > 0) {
-			return;
-		}
+		// In reach where the server walked it: it casts now, even on its way.
+		mPursuit.Reset();
 
 		if (!cast || !game.PayForCast(mObject.shared_from_this(), cast->ability->GetId(), 1, 0).allowed) {
 			// Between attacks, the combat idle (nodes [7]-[9]). A buffer that runs before it has a
@@ -1595,6 +1609,10 @@ namespace Game {
 		mDataBits.set(ObjectDataBits::Orientation);
 	}
 
+	void Object::SetOrientationSimulated(const glm::quat& orientation) {
+		mOrientation = orientation;
+	}
+
 	const glm::vec3& Object::GetLinearVelocity() const {
 		return mLinearVelocity;
 	}
@@ -1643,22 +1661,20 @@ namespace Game {
 	}
 
 	float Object::GetFootprintRadius() const {
-		float result = 0;
-		if (mNoun) {
-			const auto& [extent, scale] = Noun::GetExtents(mNoun->GetPresetExtents());
-			if (scale == 0) {
-				const auto& bBox = mNoun->GetBoundingBox();
+		return mNoun ? GetNounFootprintRadius(*mNoun) * GetScale() : 0.f;
+	}
 
-				auto min = bBox.GetMin();
-				auto max = bBox.GetMax();
+	float Object::GetNounFootprintRadius(const Noun& noun) {
+		const auto& [extent, scale] = Noun::GetExtents(noun.GetPresetExtents());
+		if (scale == 0) {
+			const auto& bBox = noun.GetBoundingBox();
 
-				result = glm::length(glm::min(glm::abs(min), glm::abs(max)));
-			} else {
-				result = glm::sqrt(glm::dot(extent.x, extent.x) * 2) * 0.5f;
-			}
+			auto min = bBox.GetMin();
+			auto max = bBox.GetMax();
+
+			return glm::length(glm::min(glm::abs(min), glm::abs(max)));
 		}
-
-		return result * GetScale();
+		return glm::sqrt(glm::dot(extent.x, extent.x) * 2) * 0.5f;
 	}
 
 	float Object::GetBodyRadius() const {
@@ -1712,6 +1728,24 @@ namespace Game {
 		// As the client walks it: the buff is a fraction on top (read in game: 8.2 plain, 24.8 with
 		// Wild Charge's buff). Multiplied by the bare buff, an object with none read 0.
 		return GetAttributeValue(attribute) * (1.f + GetAttributeValue(AttributeType::MovementSpeedBuff));
+	}
+
+	float Object::GetWalkSpeed() const {
+		// No fallback to the bare speed attribute any more: it was for a pet whose speed read 0 when the
+		// buff multiplied the speed alone (fixed since), and it walked a creature slowed by 100% on the
+		// server while its client held it.
+		return std::max(GetModifiedMovementSpeed(), 0.f);
+	}
+
+	bool Object::HasWalkSpeed() const {
+		return HasAttributeData() &&
+			(GetAttributeValue(AttributeType::NonCombatSpeed) > 0 || GetAttributeValue(AttributeType::CombatSpeed) > 0);
+	}
+
+	bool Object::IsNpcWalker() const {
+		// Not a hero of a player class either: in play every one is player controlled, and the hero
+		// sweep's uncontrolled heroes keep being moved as before.
+		return !IsHero(*this) && !IsProjectile() && mMovementType == MovementType::Pathfinding && mLocomotionData != nullptr;
 	}
 
 	// Physics
@@ -2185,7 +2219,9 @@ namespace Game {
 				}
 			}
 			if (wasAlive && GetHealth() <= 0) {
-				GetGame().OnObjectDeath(shared_from_this(), result.critical, false);
+				// The killer goes to the objectives' Death event (GUID slot 2).
+				const auto killer = attackerAttributes ? attackerAttributes->GetOwnerObject() : nullptr;
+				GetGame().OnObjectDeath(shared_from_this(), result.critical, false, killer ? killer->GetId() : 0);
 			}
 		}
 		return result;
@@ -2247,13 +2283,26 @@ namespace Game {
 		return { scaled(std::get<0>(range)), scaled(std::get<1>(range)) };
 	}
 
-	CombatEventFlags CombatFlagsFor(const DamageResult& result) {
+	CombatEventFlags CombatFlagsFor(const DamageResult& result, bool killed) {
 		switch (result.outcome) {
 			case HitOutcome::Dodged: return CombatEventFlags::Dodge;
 			case HitOutcome::Resisted: return CombatEventFlags::Resist;
 			case HitOutcome::Immune: return CombatEventFlags::Immune;
-			default: return result.critical ? CombatEventFlags::Critical : CombatEventFlags::None;
+			default: break;
 		}
+
+		using Flags = utils::enum_helper<CombatEventFlags>;
+		auto flags = CombatEventFlags::None;
+		if (result.damage > 0) {
+			flags = Flags::bor(flags, CombatEventFlags::Damage);
+			if (killed) {
+				flags = Flags::bor(flags, CombatEventFlags::KillingBlow);
+			}
+		}
+		if (result.critical) {
+			flags = Flags::bor(flags, CombatEventFlags::Critical);
+		}
+		return flags;
 	}
 
 	float Object::GetRatingPerPercent() const {

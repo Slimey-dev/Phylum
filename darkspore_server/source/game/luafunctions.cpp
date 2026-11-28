@@ -3,6 +3,7 @@
 #include "lua.h"
 
 #include "instance.h"
+#include "behaviorrunner.h"
 #include "objectmanager.h"
 #include "castpayment.h"
 #include "damageevents.h"
@@ -12,6 +13,7 @@
 #include "finitevector.h"
 #include "hitdescriptors.h"
 #include "rangepoint.h"
+#include "navigation.h"
 
 #include "utils/casepath.h"
 #include "utils/functions.h"
@@ -401,6 +403,26 @@ namespace LuaFunction {
 			}
 		}
 
+		// What a script's stop or teleport came from, for the trace: the function, and the behavior
+		// (nBehavior_Wander's exit stops its agent) or ability whose thread called it.
+		std::string ScriptCause(sol::this_state L, Game::Instance& game, std::string_view function) {
+			auto& lua = game.GetLua();
+			std::string cause(function);
+			if (auto* thread = lua.GetThread(L)) {
+				if (const sol::object behavior = thread->get_value(Game::BehaviorRunner::nameKey); behavior.get_type() == sol::type::string) {
+					return cause + ":" + behavior.as<std::string>();
+				}
+				const sol::table context = lua.GetCastContext(thread);
+				if (context.valid()) {
+					const sol::optional<sol::table> ability = context["ability"];
+					if (ability) {
+						return cause + ":ability=" + std::to_string(ability->get_or<uint32_t>("id", 0));
+					}
+				}
+			}
+			return cause;
+		}
+
 		// A position a script worked out that is not a number moves nothing (see finitevector.h). It is
 		// traced with the script's stack, so the script that made it can be found.
 		bool AcceptScriptPosition(sol::this_state L, Game::Instance& game, const char* function, const Game::ObjectPtr& object, const glm::vec3& position) {
@@ -436,7 +458,7 @@ namespace LuaFunction {
 				// stood, so it never moved.
 				const auto& locomotion = object->GetLocomotionData();
 				locomotion->TeleportAndFace(position, direction);
-				game.MoveObject(object, *locomotion);
+				game.MoveObject(object, *locomotion, Game::Instance::MoveOrigin::Server, ScriptCause(L, game, "TeleportAndFace"));
 			}
 		}
 
@@ -467,7 +489,7 @@ namespace LuaFunction {
 				// TeleportAndFace sets the goal to the destination first; with no direction it keeps the
 				// orientation, as the client does.
 				locomotion->TeleportAndFace(position, glm::vec3(0.f));
-				game.MoveObject(object, *locomotion);
+				game.MoveObject(object, *locomotion, Game::Instance::MoveOrigin::Server, ScriptCause(L, game, "TeleportObject"));
 
 				if (keepFacing.value_or(false)) {
 					// 0xa09b9a: then it faces the way it went. Only after the move: SetFacing replaces the
@@ -524,19 +546,26 @@ namespace LuaFunction {
 			return true;
 		}
 
+		// Whether the script controls the agent, as the client answers (0xa09dc0 pushes its control check
+		// 0x9ffa90 as a boolean). Control is not shared out on the server, so it is whether the walk was
+		// given. Fear's GoToPoint waits for the walk only on true: on nothing it planned a new one every
+		// update, about 40 a tick for each corpse Death's Embrace feared.
 		auto MoveToPointExact(sol::this_state L, sol::object objectValue, glm::vec3 position, sol::optional<bool> setSomeFlag) {
 			auto& game = LuaGetGame(L);
 			auto object = LuaGetObject(game.GetObjectManager(), objectValue);
-			if (object && object->HasLocomotionData() && AcceptScriptPosition(L, game, "MoveToPointExact", object, position)) {
-				const auto& locomotion = object->GetLocomotionData();
-				locomotion->SetGoalPosition(position);
-
-				if (setSomeFlag.value_or(false)) {
-					locomotion->SetGoalFlags(locomotion->GetGoalFlags() | 0x800);
-				}
-
-				game.MoveObject(object, *locomotion);
+			if (!object || !object->HasLocomotionData() || !AcceptScriptPosition(L, game, "MoveToPointExact", object, position)) {
+				return false;
 			}
+
+			const auto& locomotion = object->GetLocomotionData();
+			locomotion->SetGoalPosition(position);
+
+			if (setSomeFlag.value_or(false)) {
+				locomotion->SetGoalFlags(locomotion->GetGoalFlags() | 0x800);
+			}
+
+			game.MoveObject(object, *locomotion);
+			return true;
 		}
 
 		auto MoveToCircleEdge(sol::this_state L, sol::object objectValue, glm::vec3 position, float distance, sol::optional<bool> setSomeFlag) {
@@ -555,6 +584,14 @@ namespace LuaFunction {
 			}
 		}
 
+		// Darkspore.exe 0xa09fd0: the walk (0xa148c0, stopping the footprint plus the distance short), then
+		// a wait (registered yielding, as the client yields at 0x8f3fe0) until its continuation 0xa08740
+		// lets the thread go on: the object is gone, its mover arrived (+0x1a8, which 0x9ea1a0 sets once
+		// the walk is over, cut short too), or its centre is closer than the footprint plus the distance
+		// to the point, in 3D. ability_flee's last move waits there before its Deactivate stops the mob,
+		// and Behavior_MoveToRange's before it asks for the ability. It used to return at once, with the
+		// wait left on the finished thread: pooled and still queued, it ran its script again from the
+		// start once that came true, or held whatever used the thread next.
 		auto MoveToPointWithinRange(sol::this_state L, sol::object objectValue, glm::vec3 position, float distance, sol::optional<bool> setSomeFlag) {
 			auto& game = LuaGetGame(L);
 			auto& lua = game.GetLua();
@@ -583,16 +620,18 @@ namespace LuaFunction {
 						return true;
 					}
 
-					auto delta = object->GetPosition() - position;
-					if ((object->GetFootprintRadius() + distance) <= glm::length(delta)) {
-						return false;
+					// Over (arrived, stopped, ended at the mesh's height on a slope), or held and still to go.
+					const auto& locomotion = object->GetLocomotionData();
+					if (!locomotion || !locomotion->IsWalking()) {
+						return true;
 					}
-
-					return true;
+					return glm::distance(object->GetPosition(), position) < object->GetFootprintRadius() + distance;
 				});
-
-				lua.YieldThread(thread);
 			}
+
+			// Yielded in any case (sol::yielding), so the thread is queued even when nothing walks: it goes
+			// on at the next update.
+			lua.YieldThread(thread);
 		}
 
 		auto MoveToObject(sol::this_state L, sol::object objectValue, sol::object targetValue, sol::optional<float> distance, sol::optional<bool> setSomeFlag) {
@@ -668,7 +707,7 @@ namespace LuaFunction {
 				const auto& locomotion = object->GetLocomotionData();
 				locomotion->ClearExternalVelocity();
 
-				game.MoveObject(object, *locomotion);
+				game.MoveObject(object, *locomotion, Game::Instance::MoveOrigin::Server, ScriptCause(L, game, "ClearExternalVelocity"));
 			}
 		}
 
@@ -708,12 +747,20 @@ namespace LuaFunction {
 			auto& objectManager = game.GetObjectManager();
 
 			auto object = LuaGetObject(objectManager, objectValue);
-			if (object && object->HasLocomotionData()) {
+			// The point goes to every client for a walker's turn (0x91 0x042, +0x1ac), and the client faces
+			// it every frame (0x9e6400 -> 0x9f9340), so one that is not a number turns nothing.
+			if (object && object->HasLocomotionData() && AcceptScriptPosition(L, game, "TurnToFace", object, position)) {
 				const auto& locomotion = object->GetLocomotionData();
 				locomotion->SetFacing(position);
 
 				if (setSomeFlag.value_or(false)) {
 					locomotion->SetGoalFlags(locomotion->GetGoalFlags() | 0x800);
+				}
+
+				// A walker's turn goes now, ahead of what the script does next (an attack's animation);
+				// a hero's goes with the update.
+				if (object->IsNpcWalker()) {
+					game.MoveObject(object, *locomotion);
 				}
 			}
 		}
@@ -731,6 +778,9 @@ namespace LuaFunction {
 
 				const auto& locomotion = object->GetLocomotionData();
 				locomotion->TurnToFaceTargetObject(target);
+				if (object->IsNpcWalker()) {
+					game.MoveObject(object, *locomotion);
+				}
 			}
 		}
 
@@ -739,7 +789,7 @@ namespace LuaFunction {
 			auto& objectManager = game.GetObjectManager();
 
 			auto object = LuaGetObject(objectManager, objectValue);
-			if (object && object->HasLocomotionData()) {
+			if (object && object->HasLocomotionData() && AcceptScriptPosition(L, game, "MoveToPointWhileFacingTarget", object, position)) {
 				auto target = LuaGetObject(objectManager, targetValue);
 				if (!target) {
 					return;
@@ -764,7 +814,7 @@ namespace LuaFunction {
 				}
 				locomotion->Stop();
 
-				game.MoveObject(object, *locomotion);
+				game.MoveObject(object, *locomotion, Game::Instance::MoveOrigin::Server, ScriptCause(L, game, "Stop"));
 			}
 		}
 
@@ -908,6 +958,35 @@ namespace LuaFunction {
 			}
 		}
 
+		// The rate a cast's animation plays at: a basic's attack speed (game/heroaction.h). agent: the
+		// cast's own object, whose attack speed it is, whatever object the animation is for.
+		float CastAnimationRate(const Game::Ability* ability, const Game::ObjectPtr& agent) {
+			if (!ability || !agent) {
+				return 1.f;
+			}
+			return Game::HeroAction::AnimationRate(ability->IsBasic(), agent->GetAttributeValue(Game::AttributeType::AttackSpeedScale));
+		}
+
+		// nGameObject.SetAnimationState's rate inside an ability, as native 0xa01670 sets it: only on the
+		// instance's own thread (its type +0xdc is 1), from the instance's agent (+0x34, its attack speed at
+		// +0x78), for a basic. A thread the cast started (type 2: a shot in flight, nThread.Create) plays at 1,
+		// and so does a cast animating its target or a summon at its own speed. Here the cast's own thread is
+		// the one its cast context sits on (WatchCastEnd); the agent's attributes stand in for the snapshot,
+		// as nAbility.GetAgentAttributeSnapshot does.
+		float ThreadAnimationRate(sol::this_state L, Game::Instance& game) {
+			const auto ability = LuaGetAbility(L);
+			const auto thread = game.GetLua().GetThread(L);
+			if (!ability || !thread) {
+				return 1.f;
+			}
+			const sol::table context = game.GetLua().GetCastContext(thread);
+			if (!context.valid()) {
+				return 1.f;
+			}
+			sol::object agentValue = context["object"];
+			return CastAnimationRate(ability, LuaGetObject(game.GetObjectManager(), agentValue));
+		}
+
 		auto SetAnimationState(sol::this_state L, sol::object objectValue, uint32_t animationState, sol::optional<bool> overlay, sol::optional<float> scale) {
 			if (animationState == 0) {
 				return;
@@ -915,7 +994,27 @@ namespace LuaFunction {
 
 			auto& game = LuaGetGame(L);
 			const auto object = LuaGetObject(game.GetObjectManager(), objectValue);
-			game.SendAnimationState(object, animationState, overlay.value_or(false), scale.value_or(1.f));
+			// Inside a basic's cast at its agent's attack speed, as native nGameObject.SetAnimationState does
+			// there (0xa01670, ThreadAnimationRate); gate 0 there too.
+			const float rate = scale.value_or(ThreadAnimationRate(L, game));
+			game.SendAnimationState(object, animationState, overlay.value_or(false), rate);
+			if (const auto thread = game.GetLua().GetThread(L); object && thread) {
+				object->SetAnimationScriptStart(thread->started_ms());
+			}
+		}
+
+		// nAbility.PlayAnimationSequence's step (scriptapi.cpp), as native 0xa66a50 sends it: gated with the
+		// sync byte of the player's request the cast answers (0 for anyone else's cast), at the basic's
+		// attack-speed rate, so that the hero's own client keeps the animation it predicted (0x53a1f0).
+		auto PlayCastAnimation(sol::this_state L, sol::object objectValue, uint32_t animationState, uint32_t abilityId, sol::optional<uint32_t> gate) {
+			if (animationState == 0) {
+				return;
+			}
+
+			auto& game = LuaGetGame(L);
+			const auto object = LuaGetObject(game.GetObjectManager(), objectValue);
+			const auto& ability = game.GetLua().GetAbility(abilityId);
+			game.SendAnimationState(object, animationState, false, CastAnimationRate(ability ? ability.get() : LuaGetAbility(L), object), gate.value_or(0));
 			if (const auto thread = game.GetLua().GetThread(L); object && thread) {
 				object->SetAnimationScriptStart(thread->started_ms());
 			}
@@ -1042,10 +1141,16 @@ namespace LuaFunction {
 
 		// The NPC's rank, which its scripts scale by (GetRankedValueNPC; ShouldRepair's DontRepair). The
 		// client reads NonPlayerClass.npcRank, adds 1 while a certain ability runs and stops at 3; with no
-		// NPC class it is 1 (0xa02340, 0x9e4b50, 0xa17630). Approximate: NonPlayerClass does not hand out
-		// npcRank yet, so this is 1, the rank the AI casts at (GambitRunner) and every 1-1 enemy's.
-		auto GetNPCRank(sol::this_state, sol::object) {
-			return 1;
+		// NPC class it is 1 (0xa02340, 0x9e4b50, 0xa17630). Approximate: the +1 is not ported. 1-1's
+		// minions and specials are rank 1, its captain (Illust the Accelerator) 3.
+		auto GetNPCRank(sol::this_state L, sol::object objectValue) {
+			constexpr int32_t lowestRank = 1;
+			constexpr int32_t highestRank = 3;
+			auto& game = LuaGetGame(L);
+			const auto object = LuaGetObject(game.GetObjectManager(), objectValue);
+			const auto& noun = object ? object->GetNoun() : nullptr;
+			const auto& npcClass = noun ? noun->GetNonPlayerClassData() : nullptr;
+			return npcClass ? std::clamp(npcClass->GetNpcRank(), lowestRank, highestRank) : lowestRank;
 		}
 
 		// A random point within range of the centre object (RangePoint), as three numbers.
@@ -1260,7 +1365,8 @@ namespace LuaFunction {
 				const auto range = Game::ScaleForAttacker(
 					attacker.get(), attributes, std::make_tuple(damageRange.raw_get_or(1, 0.f), damageRange.raw_get_or(2, 0.f)),
 					damageType, damageSource, damageCoefficient, descriptors);
-				const bool wasAlive = object->GetHealth() > 0;
+				const float healthBefore = object->GetHealth();
+				const bool wasAlive = healthBefore > 0;
 				const auto& result = object->TakeDamage(
 					attributes,
 					range,
@@ -1281,9 +1387,19 @@ namespace LuaFunction {
 					data[hitDirectionKey] = combatEvent.mDirection;
 				}
 
+				// Who dealt it: the client's own hits get its "damage done by me" text and hit sound (0x4e3286).
+				// A modifier's or a DoT's hit names its snapshot's owner.
+				if (attacker) {
+					combatEvent.mSourceId = attacker->GetId();
+				} else if (const auto owner = attributes ? attributes->GetOwnerObject() : nullptr) {
+					combatEvent.mSourceId = owner->GetId();
+				}
 				combatEvent.mDeltaHealth = result.damage;
-				combatEvent.mIntegerHpChange = static_cast<int32_t>(combatEvent.mDeltaHealth);
-				combatEvent.mFlags = Game::CombatFlagsFor(result);
+				// The health it lost in whole points, so a killing blow shows what the target had left, not
+				// the whole roll ("Crit! -52" on a 22 HP robot). INFERRED from the native heal, which counts
+				// int(HP before) - int(HP after) (0x9e5e80, 0x9e5ec3); the client has no damage sender.
+				combatEvent.mIntegerHpChange = static_cast<int32_t>(healthBefore) - static_cast<int32_t>(object->GetHealth());
+				combatEvent.mFlags = Game::CombatFlagsFor(result, object->GetHealth() <= 0);
 
 				game.SendCombatEvent(combatEvent);
 
@@ -1329,7 +1445,9 @@ namespace LuaFunction {
 
 				Game::CombatEvent combatEvent;
 				combatEvent.mTargetId = object->GetId();
+				combatEvent.mSourceId = attacker ? attacker->GetId() : 0;
 
+				const float healthBefore = object->GetHealth();
 				const auto& result = object->Heal(
 					attributes,
 					std::make_tuple(healRange.raw_get_or(1, 0.f), healRange.raw_get_or(2, 0.f)),
@@ -1339,14 +1457,31 @@ namespace LuaFunction {
 					false
 				);
 
-				combatEvent.mDeltaHealth = std::get<0>(result);
-				combatEvent.mIntegerHpChange = static_cast<int32_t>(combatEvent.mDeltaHealth);
+				// As the native heal sends it (0x9e5e80 -> 0x9e5800 -> 0x9e4d90): nothing for no amount, else
+				// the amount below 0 with the Heal flag, and the whole points gained as int(HP before) -
+				// int(HP after), also below 0. The client tells a heal from damage by that sign alone
+				// (0x4e323d): sent above 0, a Reparatron's revive showed "-10" over the robot.
+				const float healed = std::get<0>(result);
+				if (healed > 0) {
+					using Flags = utils::enum_helper<Game::CombatEventFlags>;
+					combatEvent.mDeltaHealth = -healed;
+					combatEvent.mIntegerHpChange = static_cast<int32_t>(healthBefore) - static_cast<int32_t>(object->GetHealth());
+					combatEvent.mFlags = Game::CombatEventFlags::Heal;
+					if (std::get<1>(result)) {
+						combatEvent.mFlags = Flags::bor(combatEvent.mFlags, Game::CombatEventFlags::Critical);
+					}
+					game.SendCombatEvent(combatEvent);
 
-				if (std::get<1>(result)) {
-					combatEvent.mFlags = Game::CombatEventFlags::Critical;
+					// One that was dead is told it is back ("Resurrected!"), as 0x9e5870 does after a heal
+					// of a target at 0 health (0x9e5d49, 0x9e5f11).
+					if (healthBefore <= 0 && object->GetHealth() > 0) {
+						Game::CombatEvent resurrected;
+						resurrected.mTargetId = object->GetId();
+						resurrected.mSourceId = combatEvent.mSourceId;
+						resurrected.mFlags = Game::CombatEventFlags::Resurrected;
+						game.SendCombatEvent(resurrected);
+					}
 				}
-
-				game.SendCombatEvent(combatEvent);
 				return result;
 			}
 
@@ -2431,6 +2566,45 @@ namespace Game {
 			return mGame.GetRecentDamage(victim, cap, seconds);
 		};
 
+		// The nLocomotion queries on the level's navmesh (game/navigation.h, which says what each
+		// gives without one). The agent's layer comes from its footprint radius; with no agent the
+		// client asks layer 0 (0x9e8d50).
+		const auto navAgent = [this](uint32_t agentId) -> std::pair<Game::ObjectPtr, uint32_t> {
+			auto agent = agentId != 0 ? mGame.GetObjectManager().Get(agentId) : nullptr;
+			const auto* mesh = mGame.GetNavMesh();
+			const uint32_t layer = agent && mesh ? mesh->LayerForRadius(agent->GetFootprintRadius()) : 0;
+			return { std::move(agent), layer };
+		};
+		// found, x, y, z: GetClosestPosition (agent) and GetClosestPositionFromPoint (agent 0, the
+		// second to last layer, 0x9e8dc0).
+		gameMetatable["NavClosestPosition"] = [this, navAgent](uint32_t agentId, float x, float y, float z) {
+			const auto* mesh = mGame.GetNavMesh();
+			const uint32_t layer = agentId == 0 ? (mesh ? mesh->LayerForPoint() : 0) : navAgent(agentId).second;
+			const auto found = Game::ClosestPosition(mesh, layer, { x, y, z });
+			const auto point = found.value_or(glm::vec3(x, y, z));
+			return std::make_tuple(found.has_value(), point.x, point.y, point.z);
+		};
+		gameMetatable["NavIsPositionReachable"] = [this, navAgent](uint32_t agentId, float x, float y, float z) {
+			const auto [agent, layer] = navAgent(agentId);
+			return agent && Game::IsPositionReachable(mGame.GetNavMesh(), layer, agent->GetPosition(), { x, y, z });
+		};
+		gameMetatable["NavClosestReachablePosition"] = [this, navAgent](uint32_t agentId, float x, float y, float z) {
+			const auto [agent, layer] = navAgent(agentId);
+			const auto point = agent ? Game::ClosestReachablePosition(mGame.GetNavMesh(), layer, agent->GetPosition(), { x, y, z })
+				: glm::vec3(x, y, z);
+			return std::make_tuple(point.x, point.y, point.z);
+		};
+		gameMetatable["NavBallRollPosition"] = [this, navAgent](uint32_t agentId, float x, float y, float z) {
+			const auto [agent, layer] = navAgent(agentId);
+			const auto point = agent ? Game::BallRollPosition(mGame.GetNavMesh(), layer, agent->GetPosition(), { x, y, z })
+				: glm::vec3(x, y, z);
+			return std::make_tuple(point.x, point.y, point.z);
+		};
+		gameMetatable["NavWalkingDistance"] = [this, navAgent](uint32_t agentId, float x, float y, float z) {
+			const auto [agent, layer] = navAgent(agentId);
+			return agent ? Game::WalkingDistance(mGame.GetNavMesh(), layer, agent->GetPosition(), { x, y, z }) : 0.f;
+		};
+
 		gameMetatable["Notify"] = [this](sol::this_state L, sol::table serverEventTable) {
 			auto serverEvent = LuaGetServerEvent(mGame.GetObjectManager(), serverEventTable);
 			mGame.SendServerEvent(serverEvent);
@@ -2480,7 +2654,7 @@ namespace Game {
 		locomotion["SlideToPoint"] = &LuaFunction::Locomotion::SlideToPoint;
 		locomotion["MoveToPointExact"] = &LuaFunction::Locomotion::MoveToPointExact;
 		locomotion["MoveToCircleEdge"] = &LuaFunction::Locomotion::MoveToCircleEdge;
-		locomotion["MoveToPointWithinRange"] = &LuaFunction::Locomotion::MoveToPointWithinRange;
+		locomotion["MoveToPointWithinRange"] = sol::yielding(&LuaFunction::Locomotion::MoveToPointWithinRange);
 		locomotion["MoveToObject"] = &LuaFunction::Locomotion::MoveToObject;
 		locomotion["FollowAsPet"] = &LuaFunction::Locomotion::FollowAsPet;
 
@@ -2657,6 +2831,7 @@ namespace Game {
 		};
 
 		object["SetAnimationState"] = &LuaFunction::Object::SetAnimationState;
+		object["PlayCastAnimation"] = &LuaFunction::Object::PlayCastAnimation;
 		object["ResetAnimationState"] = &LuaFunction::Object::ResetAnimationState;
 		object["SetAnimationStateToDeath"] = &LuaFunction::Object::SetAnimationStateToDeath;
 		object["SetAnimationStateToAggro"] = &LuaFunction::Object::SetAnimationStateToAggro;

@@ -207,6 +207,42 @@ namespace Game {
 	// One minion of the section, as the client's 0x9fe270 group type 1. 0 when the pool is empty.
 	uint32_t PickWanderer(const DirectorPool& pool, uint32_t section, DirectorRandom& random);
 
+	// A horde's group for one spawner, as the client's 0x9fdd50 (0x9fe270 group type 7), which only
+	// the server called. Specials come first, up to a rolled cap; minions come from the section
+	// for the first 7, then from a neighbour section and the section for the next 6, then from the
+	// whole level. Only hordeLegal types join. levelAssetMinions are the minions of the level's
+	// levelConfig and planetConfig: the client reads them for a neighbour section past 3 (section
+	// 3 rolls 2 or 4, and 4 does not wrap). Phylum keeps only the pool's own nouns from them,
+	// since the client preloads only those (see docs/director.md).
+	std::vector<uint32_t> BuildHordeGroup(const DirectorPool& pool, uint32_t section, int32_t budget,
+		uint32_t difficulty, DirectorRandom& random, const std::vector<DirectorClassEntry>& levelAssetMinions = {});
+
+	// One entry of the lists whose range holds the difficulty, as the client's 0x9fd260: the lists
+	// joined in order, shuffled as 0x9cbb60 (each element from the second on swaps with a random one
+	// at or before it) and the first taken. 0 when none is in range.
+	uint32_t PickDirectorClass(const std::vector<const std::vector<DirectorClassEntry>*>& lists, uint32_t difficulty,
+		DirectorRandom& random);
+
+	// The boss of a level: the boss lists of its levelConfig and its planetConfig, as 0x9fe270 type 8
+	// (0x9fd260 with list kind 2 and section -1, 0x9fcb60).
+	uint32_t PickBoss(const std::vector<DirectorClassEntry>& levelBosses, const std::vector<DirectorClassEntry>& planetBosses,
+		uint32_t difficulty, DirectorRandom& random);
+
+	// The captain of a level: its levelConfig captains (0x9fcb60 list kind 7). Nothing in the client
+	// asks for this list, so how the lost server picked from it is INFERRED to be as 0x9fd260; every
+	// shipped levelConfig has one captain per difficulty range, so it makes no difference.
+	uint32_t PickCaptain(const std::vector<DirectorClassEntry>& levelCaptains, uint32_t difficulty, DirectorRandom& random);
+
+	// Whether the final fight of a difficulty is a planet boss. INFERRED from the data, the
+	// walkthrough darkspin documented and the rosters, not from client code: the planet bosses
+	// belong to the fourth level of each planet (ZelemBoss is 2-4, difficulty 8), and every other
+	// level ends with its captain (1-1: ZelemSpecialHaster_Captain, "Illust the Accelerator").
+	bool IsBossDifficulty(uint32_t difficulty);
+
+	// Who leads a level's final fight, by IsBossDifficulty. When the one it should be is 0 the
+	// other is taken.
+	uint32_t FinalEncounterNoun(uint32_t difficulty, uint32_t boss, uint32_t captain);
+
 	// How many wanderers a wander point spawns on its hitIndex-th hit (0 for the first), 0 for none.
 	// Approximate, from the director designer's GDC 2012 talk.
 	uint32_t RollWanderHit(uint32_t hitIndex, DirectorRandom& random);

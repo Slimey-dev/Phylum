@@ -9,6 +9,8 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,9 +34,14 @@ namespace Game {
 	// landed would fire at once, next to it. Updates are a quarter second apart.
 	constexpr float directorArrivalJump = 12.f;
 
-	// How far a spawned creature is set from its point. The client scatters by up to 10 m along +x
-	// and +y and projects onto the navmesh (0x9fb180); the server has no navmesh, so it stays close.
+	// How far a spawned creature is set from its point when the level has no navmesh. The client
+	// scatters by up to 10 m along +x and +y and puts the creature on the navmesh (0x9fb180, see
+	// ScatterSpawn); without a mesh that could stand it in a wall, so it stays close.
 	constexpr float directorSpawnScatter = 2.f;
+
+	// Where a creature of this noun goes for a spawn point, or nothing for the plain scatter above.
+	// The instance gives one that uses the level's navmesh (ScatterSpawn).
+	using DirectorPlacement = std::function<std::optional<glm::vec3>(uint32_t noun, const glm::vec3& point, DirectorRandom& random)>;
 
 	// DirectorSpawnRequest
 	// A creature the director wants spawned.
@@ -62,6 +69,9 @@ namespace Game {
 
 			// The SpawnPoint_DirectorSpike markers of one markerset, which spawn as one group.
 			void AddSpikeSet(std::string name, std::vector<SpikePoint> points, uint32_t section);
+
+			// How spawns are placed around their point; unset, they scatter by directorSpawnScatter.
+			void SetPlacement(DirectorPlacement placement);
 
 			// Checks the points against where the heroes are, and returns the creatures to spawn.
 			// doingWell is the talk's "doing well" for the next spike. heroes keeps the same order from
@@ -105,6 +115,9 @@ namespace Game {
 			void UpdateSpikeSet(SpikeSet& set, const Heroes& heroes, bool doingWell,
 				const DirectorPool& pool, uint32_t difficulty, DirectorRandom& random, std::vector<DirectorSpawnRequest>& spawns);
 
+			glm::vec3 Place(uint32_t noun, const glm::vec3& point, DirectorRandom& random) const;
+
+			DirectorPlacement mPlacement;
 			std::vector<glm::vec3> mLastHeroes;
 			std::vector<WanderPoint> mWanderPoints;
 			std::vector<SpikeSet> mSpikeSets;

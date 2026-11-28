@@ -70,6 +70,7 @@ namespace Game {
 
 		auto* thread = lua.SpawnThread();
 		thread->set_value(agentKey, sol::make_object(state, mAgent.GetId()));
+		thread->set_value(nameKey, sol::make_object(state, name));
 		// Read again for each step: a step that fails or ends leaves the table where it is.
 		const sol::table data = lua.GetPrivateTable(mAgent.GetId());
 		thread->set_value(dataKey, data.valid() ? sol::object(data[dataKey]) : sol::make_object(state, sol::lua_nil));

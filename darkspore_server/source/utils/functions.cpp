@@ -93,6 +93,11 @@ namespace utils {
 		return detail::explode_string<std::string_view, std::string_view>(str, delim, limit);
 	}
 
+	uint64_t parse_hex_id(std::string_view str) {
+		const std::string text(str);
+		return std::strtoull(text.c_str(), nullptr, 16);
+	}
+
 	// XML
 	void xml_add_text_node(pugi::xml_node& node, const std::string& name, const std::string& value) {
 		node.append_child(name.c_str()).append_child(pugi::node_pcdata).set_value(value.c_str());

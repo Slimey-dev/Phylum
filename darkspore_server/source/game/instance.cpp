@@ -1,6 +1,7 @@
 
 // Include
 #include "instance.h"
+#include "walksends.h"
 
 #include "objectmanager.h"
 #include "lua.h"
@@ -18,6 +19,11 @@
 #include "scheduler.h"
 #include "config.h"
 #include "testenemyring.h"
+#include "navigation.h"
+#include "levelobjectives.h"
+#include "levelexit.h"
+#include "levelencounters.h"
+#include "directorstate.h"
 
 #include "raknet/server.h"
 #include "sporenet/instance.h"
@@ -71,22 +77,6 @@ namespace Game {
 
 	Instance::Instance(uint32_t id) {
 		mData.id = id;
-
-		constexpr std::array<std::string_view, 5> objectiveTypes {
-			"FinishLevelQuickly",
-			"DoDamageOften",
-			"TouchAllObelisks",
-			"DefeatAllMonsters",
-			"HugeDamage"
-		};
-
-		for (const auto& objectiveName : objectiveTypes) {
-			decltype(auto) objective = mObjectives.emplace_back();
-			objective.id = utils::hash_id(objectiveName);
-			objective.value = 1;
-			objective.medal = RakNet::ObjectiveMedal::Gold;
-			objective.description = "Do some stuff bruh";
-		}
 	}
 
 	Instance::~Instance() {
@@ -114,6 +104,10 @@ namespace Game {
 		mEventDelivery = std::make_unique<AbilityEventDelivery>(*mLua, *mModifiers);
 		mDamageEvents = std::make_unique<DamageEvents>(*mEventDelivery);
 		mActionEvents = std::make_unique<ActionEvents>(*mEventDelivery);
+		mLevelObjectives = std::make_unique<LevelObjectives>(*mLua);
+		mLevelObjectives->SetUpdateSender([this](const ObjectiveUpdate& update) { SendObjectiveUpdate(update); });
+		mLevelExit = std::make_unique<LevelExit>(*this);
+		mEncounters = std::make_unique<LevelEncounters>(*this);
 		mServer = std::make_unique<RakNet::Server>(*this);
 	}
 
@@ -137,11 +131,14 @@ namespace Game {
 		}
 
 		mServer.reset();
+		mEncounters.reset();
 		mDamageEvents.reset();
 		mActionEvents.reset();
 		mEventDelivery.reset();
 		mModifiers.reset(); // Holds tables that belong to Lua
 		mTriggerVolumes.reset(); // Holds Lua functions
+		mLevelObjectives.reset(); // Holds the objective scripts' tables
+		mLevelExit.reset(); // Holds its agents, which the object manager must outlive
 		// Objects before Lua: a trigger volume's passive ability holds Lua tables and functions,
 		// which must let go while the Lua state still exists.
 		mObjectManager.reset();
@@ -156,6 +153,7 @@ namespace Game {
 		std::string levelName = mChainData.GetName().data();
 		mLevelLoaded = mLevel.Load(mChainData.GetDifficultyName(), levelName);
 		if (mLevelLoaded) {
+			mNavMesh = mLevel.GetNavMesh();
 			// The level's enemy types, as the client's director picks them (0x9fc445): on a first visit
 			// the firstTimeConfig entries for this difficulty, falling back to levelConfig when that has
 			// no minions. The client's repeat visit also mixes in the planet and element configs
@@ -210,6 +208,14 @@ namespace Game {
 		}
 
 		return mLevelLoaded;
+	}
+
+	const NavMesh* Instance::GetNavMesh() const {
+		return mNavMesh.get();
+	}
+
+	void Instance::SetNavMesh(std::shared_ptr<const NavMesh> mesh) {
+		mNavMesh = std::move(mesh);
 	}
 
 	MarkerPtr Instance::GetMarker(uint32_t id) const {
@@ -281,6 +287,31 @@ namespace Game {
 		if (mDamageEvents) {
 			mDamageEvents->Report(hit);
 		}
+
+		// The level's results on the vote's end-of-level panel.
+		if (const auto player = PlayerOf(hit.attacker); player < mLevelResults.size()) {
+			mLevelResults[player].damageDealt += hit.amount;
+		}
+		if (const auto player = PlayerOf(hit.victim); player < mLevelResults.size()) {
+			mLevelResults[player].damageTaken += hit.amount;
+		}
+	}
+
+	uint8_t Instance::PlayerOf(uint32_t objectId) const {
+		// A hero's pets and shots count for its player: up the owners, a few steps at most.
+		constexpr int mostOwners = 4;
+		auto object = mObjectManager ? mObjectManager->Get(objectId) : nullptr;
+		for (int depth = 0; object && depth < mostOwners; ++depth) {
+			if (object->IsPlayerControlled()) {
+				return object->GetPlayerIndex();
+			}
+			const auto owner = object->GetOwnerObject();
+			if (owner == object) {
+				break;
+			}
+			object = owner;
+		}
+		return 0xFF;
 	}
 
 	void Instance::ReportDodge(uint32_t victim, uint32_t attacker) {
@@ -346,9 +377,22 @@ namespace Game {
 		//
 	}
 
-	void Instance::OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback) {
+	void Instance::OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId) {
 		if (!object) {
 			return;
+		}
+
+		mKillTally.OnDeath(object->GetId());
+		// The boss a script named (nGameDirector.SetBossId). OnBossDead marks it, once. A horde's leader
+		// is not named here; its fight's end calls OnBossDefeated.
+		if (mBoss.IsBoss(object->GetId())) {
+			OnBossDead();
+		}
+		if (object->IsPlayerControlled()) {
+			OnHeroDeath(object);
+		} else if (const auto player = PlayerOf(killerId); player < mLevelResults.size() && object->GetNoun() && object->GetNoun()->IsCreature()) {
+			// An enemy a player's hero (or its pet) killed, for the end-of-level panel.
+			++mLevelResults[player].kills;
 		}
 
 		// Before the dead one's modifiers end, since they hear it too (modifier_gravityorb_passive).
@@ -368,7 +412,7 @@ namespace Game {
 		// their Deactivate steps, which undid the stats a resurrect then needed.
 		if (const auto& locomotion = object->GetLocomotionData(); locomotion && !object->IsPlayerControlled()) {
 			locomotion->Stop();
-			MoveObject(object, *locomotion);
+			MoveObject(object, *locomotion, MoveOrigin::Server, "death");
 		}
 
 		// A mob's body goes after a while. Approximate: the time is not known yet.
@@ -408,9 +452,17 @@ namespace Game {
 				}
 			}
 
-			if (critical) {
+			// Not a hero's body: its player still holds it, the next hero comes in where it lies
+			// (DeployNextCreature, 0xa04610) and a resurrect orb brings it back.
+			if (critical && !object->IsPlayerControlled()) {
 				object->MarkForDeletion();
 			}
+		}
+
+		// Last, once the death is final: StayAlive counts a hero's, DefeatAllMonsters reads the kill
+		// percent the death has just moved.
+		if (mLevelObjectives && mObjectivesStarted) {
+			mLevelObjectives->RaiseDeath(object->GetId(), killerId);
 		}
 	}
 
@@ -435,8 +487,13 @@ namespace Game {
 			std::string levelName = mChainData.GetName().data();
 
 			// create level objects and whatnot
+			// The obelisks of the variant chosen for this run (the "obelisks" group).
 			Markerset markerset;
-			if (mLevel.GetMarkerset(levelName + "_obelisk_1.Markerset", markerset)) {
+			for (const auto& name : ChooseMarkersets()) {
+				if (!mLevel.GetMarkerset(name, markerset)) {
+					continue;
+				}
+
 				const auto& healthObelisks = markerset.GetMarkersByType(utils::hash_id("prefab_health_obelisk.Noun"));
 				for (const auto& marker : healthObelisks) {
 					mObjectManager->Create(marker);
@@ -496,17 +553,49 @@ namespace Game {
 				BuildDirectorSpawner();
 			}
 
+			// The level's way out (LevelExitPoint), once per game.
+			if (!mLevelExitCreated && Config::GetBool(ConfigKey::CONFIG_LEVEL_END)) {
+				mLevelExitCreated = true;
+				std::vector<MarkerPtr> markers;
+				for (const auto& [_, marker] : mMarkers) {
+					markers.push_back(marker);
+				}
+				mLevelExit->Create(markers);
+
+				// For testing the level's end while no boss spawns.
+				if (Config::GetBool(ConfigKey::CONFIG_TEST_EXIT_OPEN)) {
+					OnBossDead();
+				}
+			}
+
+			// After the obelisks: TouchAllObelisks counts them in its Init.
+			StartLevelObjectives();
+
 			SpawnTestEnemies(player);
 		}
 
 		// mLua->LoadFile("data/serverdata/lua/player_start.lua");
 
-		// Set objectives
+		SendWorldTo(player);
+	}
+
+	void Instance::SendWorldTo(const PlayerPtr& player) {
+		// The squad waits in reserve until its deploy, the SwapCharacter that follows OnPlayerStart
+		// (Server, GameState::Dungeon), which starts the deployed hero's passive. Marked before the heroes
+		// are first sent, so no passive starts at their create: Wraith's Crushing Dread started there
+		// and the deploy's swap ended it in the same update, before its Tick had stored what its
+		// Deactivate looks up (an ERROR at every level start).
+		for (uint32_t i = 0; i < 3; ++i) {
+			if (const auto& characterObject = player->GetCharacterObject(i)) {
+				characterObject->SetInSquadReserve(true);
+			}
+		}
+
+		// The level's objectives, as Init left them (the client lists them on its HUD).
 		const auto& client = mServer->GetClient(player->GetId());
 		if (client) {
-			mServer->SendObjectivesInitForLevel(client);
-			for (uint8_t i = 0, l = static_cast<uint8_t>(mObjectives.size()); i < l; ++i) {
-				mServer->SendObjectiveUpdate(client, i, 0);
+			if (const auto records = GetObjectiveRecords(); !records.empty()) {
+				mServer->SendObjectivesInitForLevel(client, records);
 			}
 
 			// Create all existing objects
@@ -526,7 +615,7 @@ namespace Game {
 		}
 
 		// Create creatures
-		glm::vec3 spawnpoint;
+		glm::vec3 spawnpoint {};
 		if (player->GetId() < mPlayerSpawnpoints.size()) {
 			spawnpoint = mPlayerSpawnpoints[player->GetId()];
 		}
@@ -546,7 +635,7 @@ namespace Game {
 			characterObject->SetVisible(deployed);
 			characterObject->SetInSquadReserve(!deployed);
 			if (!deployed) {
-				// Its passive started when it was created. Left on, parked Sage grew saplings that
+				// No passive started at its create (see above). Left on, parked Sage grew saplings that
 				// followed it, and parked Char's passive kept hitting the mob beside the spawn.
 				StopPassive(characterObject);
 			}
@@ -555,6 +644,10 @@ namespace Game {
 
 			SendObjectUpdate(characterObject);
 		}
+	}
+
+	void Instance::SetScriptsReady(bool ready) {
+		mScriptsReady = ready;
 	}
 
 	uint32_t Instance::AddTask(uint32_t delay, std::function<void(uint32_t)> task) {
@@ -587,12 +680,14 @@ namespace Game {
 			mModifiers->Update();
 			SendPendingCreates();
 			mObjectManager->Update(delta / 1000.f); // Maybe send update time so we can compensate for lag?
+			UpdateWalkers();
 
 			// The director looks at where the heroes are four times a second.
 			if (newGameTime - mDirectorTime >= 250) {
 				mDirectorTime = newGameTime;
 				UpdateDirector();
 			}
+			UpdateEncounters();
 
 			// Bodies whose time is up go, unless something brought them back.
 			std::erase_if(mCorpses, [newGameTime](const auto& corpse) {
@@ -607,17 +702,10 @@ namespace Game {
 				return true;
 			});
 
+			UpdateLevelEnd();
+
 			for (const auto& [_, player] : mPlayers) {
 				SendLabsPlayerUpdate(player);
-			}
-
-			const auto& client = mServer->GetClient(static_cast<uint8_t>(0));
-			if (client) {
-				auto& objective = mObjectives.front();
-				if (objective.id == utils::hash_id("FinishLevelQuickly")) {
-					objective.value = static_cast<uint32_t>(GetTimeElapsed() / 1000);
-					mServer->SendObjectiveUpdate(client, 0, utils::hash_id("vo_ship_obelisk_accessed"));
-				}
 			}
 
 			return true;
@@ -662,16 +750,35 @@ namespace Game {
 		return entries;
 	}
 
-	void Instance::BuildDirectorSpawner() {
+	const std::vector<std::string>& Instance::ChooseMarkersets() {
+		if (!mChosenMarkersets.empty()) {
+			return mChosenMarkersets;
+		}
+
 		// One markerset of each variant group, picked by weight as the client's 0x9d6340 does; group
 		// "none" always loads. The server rolls its own pick, since the client's seed
 		// (GamePrepareForStart) is not followed yet, so the client may show another variant's
-		// scenery. Only the director's markers are used from the pick.
-		std::vector<std::string> names;
+		// scenery. DIRECTOR_FORCE_MARKERSETS names markersets to take instead of the roll, for
+		// testing one horde (5 runs in 9 of 1-1 have none).
+		const auto& forced = Config::Get(ConfigKey::CONFIG_DIRECTOR_FORCE_MARKERSETS);
+		const auto isForced = [&forced](const std::string& name) {
+			for (size_t start = 0; start < forced.size();) {
+				const size_t comma = std::min(forced.find(',', start), forced.size());
+				const size_t first = forced.find_first_not_of(' ', start);
+				const size_t last = forced.find_last_not_of(' ', comma - 1);
+				if (first < comma && last != std::string::npos && last >= first &&
+					utils::string_iequals(forced.substr(first, last - first + 1), name)) {
+					return true;
+				}
+				start = comma + 1;
+			}
+			return false;
+		};
+
 		std::map<std::string, std::vector<const MarkersetEntry*>> groups;
 		for (const auto& entry : mLevel.GetMarkersetEntries()) {
 			if (entry.group.empty() || utils::string_iequals(entry.group, "none")) {
-				names.push_back(entry.name);
+				mChosenMarkersets.push_back(entry.name);
 			} else {
 				groups[entry.group].push_back(&entry);
 			}
@@ -695,15 +802,37 @@ namespace Game {
 					break;
 				}
 			}
-			names.push_back(chosen->name);
+			for (const auto* entry : entries) {
+				if (isForced(entry->name)) {
+					chosen = entry;
+				}
+			}
+			mChosenMarkersets.push_back(chosen->name);
+			std::cout << "Director: markerset " << chosen->name << " for group " << group << std::endl;
+		}
+		return mChosenMarkersets;
+	}
+
+	void Instance::BuildDirectorSpawner() {
+		std::vector<std::pair<std::string, Markerset>> markersets;
+		for (const auto& name : ChooseMarkersets()) {
+			Markerset markerset;
+			if (mLevel.GetMarkerset(name, markerset)) {
+				markersets.emplace_back(name, std::move(markerset));
+			}
 		}
 
-		Markerset markerset;
-		for (const auto& name : names) {
-			if (!mLevel.GetMarkerset(name, markerset)) {
-				continue;
-			}
+		// The client drops every spike point inside a horde or boss trigger's area at load (0x9fd490),
+		// so the arena of a horde gets no spike as well. Wander points stay.
+		std::vector<SpawnTriggerArea> triggerAreas;
+		for (const auto& [_, markerset] : markersets) {
+			const auto areas = SpawnTriggerAreas(markerset);
+			triggerAreas.insert(triggerAreas.end(), areas.begin(), areas.end());
+		}
 
+		const bool encounters = Config::GetBool(ConfigKey::CONFIG_DIRECTOR_ENCOUNTERS);
+		size_t droppedSpikes = 0;
+		for (const auto& [name, markerset] : markersets) {
 			std::vector<DirectorSpawner::SpikePoint> spikePoints;
 			std::vector<uint32_t> spikeSections;
 			for (const auto& marker : markerset.GetMarkers()) {
@@ -714,6 +843,10 @@ namespace Game {
 						break;
 
 					case DirectorSpawnKind::Spike:
+						if (InSpawnTriggerArea(marker->GetPosition(), triggerAreas)) {
+							++droppedSpikes;
+							break;
+						}
 						mMarkers[marker->GetId()] = marker;
 						// rotDegrees, which glm takes as radians.
 						spikePoints.push_back({ marker->GetPosition(), glm::quat(glm::radians(marker->GetRotation())) });
@@ -721,7 +854,7 @@ namespace Game {
 						break;
 
 					default:
-						// Hordes, the boss and the rest are not built yet (docs/director.md).
+						// Hordes and the boss are LevelEncounters' (below).
 						break;
 				}
 			}
@@ -729,14 +862,49 @@ namespace Game {
 			if (!spikePoints.empty()) {
 				mDirectorSpawner.AddSpikeSet(name, std::move(spikePoints), MostCommonSection(spikeSections));
 			}
+			if (encounters) {
+				mEncounters->AddMarkerset(name, markerset);
+			}
+		}
+
+		if (encounters) {
+			const auto join = [](std::vector<DirectorClassEntry> first, const std::vector<DirectorClassEntry>& second) {
+				first.insert(first.end(), second.begin(), second.end());
+				return first;
+			};
+
+			EncounterDirector director;
+			director.pool = &mDirectorPool;
+			director.random = &mDirectorRandom;
+			director.difficulty = mDirectorDifficulty;
+			director.assetMinions = join(GetDirectorEntries(mLevel.GetConfig().GetMinions()), GetDirectorEntries(mLevel.GetPlanetConfig().GetMinions()));
+			director.levelBosses = GetDirectorEntries(mLevel.GetConfig().GetBosses());
+			director.planetBosses = GetDirectorEntries(mLevel.GetPlanetConfig().GetBosses());
+			director.captains = GetDirectorEntries(mLevel.GetConfig().GetCaptains());
+			mEncounters->SetDirector(std::move(director));
+			mEncounters->CreateDoors();
 		}
 
 		std::cout << "Director: " << mDirectorSpawner.GetWanderPointCount() << " wander points, "
-			<< mDirectorSpawner.GetSpikeSetCount() << " spike sets" << std::endl;
+			<< mDirectorSpawner.GetSpikeSetCount() << " spike sets, " << droppedSpikes
+			<< " spike points dropped inside horde and boss areas" << std::endl;
+
+		// On a level with a navmesh, spawns go where the client's SpawnCreature puts them (0x9fb180):
+		// scattered up to 10 m along +x and +y, on the creature's layer, reachable from the point.
+		mDirectorSpawner.SetPlacement([this](uint32_t noun, const glm::vec3& point, DirectorRandom& random) -> std::optional<glm::vec3> {
+			const auto* mesh = GetNavMesh();
+			const auto data = mesh ? NounDatabase::Instance().Get(noun) : nullptr;
+			if (!data) {
+				return std::nullopt;
+			}
+			const uint32_t layer = mesh->LayerForRadius(Object::GetNounFootprintRadius(*data));
+			return ScatterSpawn(*mesh, layer, point, spawnScatter, [&random] { return random.Unit(); });
+		});
 	}
 
 	void Instance::UpdateDirector() {
-		if (!mDirectorBuilt || !Config::GetBool(ConfigKey::CONFIG_DIRECTOR_SPAWNS)) {
+		// Nothing more comes once the level is won or lost.
+		if (!mDirectorBuilt || !Config::GetBool(ConfigKey::CONFIG_DIRECTOR_SPAWNS) || mLevelEnd.IsOver()) {
 			return;
 		}
 
@@ -762,11 +930,60 @@ namespace Game {
 		const auto spawns = mDirectorSpawner.Update(heroes, doingWell, mDirectorPool, mDirectorDifficulty, mDirectorRandom);
 		for (const auto& spawn : spawns) {
 			const auto& object = SpawnCreature(spawn.noun, spawn.position, spawn.orientation);
+			if (object) {
+				// Wander and spike spawns are what DefeatAllMonsters counts (KillTally).
+				mKillTally.AddSpawn(object->GetId());
+			}
 			if (object && mLua) {
 				mLua->Trace(std::format("DIRECTOR {} {} object={} noun={}", spawn.source, spawn.point, object->GetId(),
 					object->GetNoun() ? object->GetNoun()->GetName() : "-"));
 			}
 		}
+	}
+
+	void Instance::UpdateEncounters() {
+		if (!mEncounters) {
+			return;
+		}
+
+		// As the director's spawns: nothing more comes once the level is won or lost.
+		if (mDirectorBuilt && !mLevelEnd.IsOver() && Config::GetBool(ConfigKey::CONFIG_DIRECTOR_ENCOUNTERS) &&
+			Config::GetBool(ConfigKey::CONFIG_DIRECTOR_SPAWNS)) {
+			mEncounters->Update();
+		}
+
+		// This is the one place DirectorState goes out after the level's start, for the hordes, the
+		// boss fight and the boss's death (OnBossDead) alike. It goes out whole, the form the level's
+		// start has always sent: the client overwrites only the fields it is sent, so this is the same
+		// as sending the changed ones. With DIRECTOR_STATE off only the boss's death still goes (boss
+		// complete and the boss id), since the client's RETURN TO SHIP waits for it.
+		auto& state = mEncounters->GetDirectorState();
+		const uint8_t changed = state.TakeChanges();
+		uint8_t mask = DirectorStateBits::All;
+		if (!Config::GetBool(ConfigKey::CONFIG_DIRECTOR_STATE)) {
+			mask = (changed & DirectorStateBits::BossComplete) ? static_cast<uint8_t>(DirectorStateBits::BossComplete | DirectorStateBits::BossId) : uint8_t { 0 };
+		}
+		if (changed == 0 || mask == 0 || !mServer) {
+			return;
+		}
+
+		const auto& fields = state.Get();
+		const auto payload = EncodeDirectorState(fields, mask);
+		for (const auto& [_, client] : mServer->GetClients()) {
+			mServer->SendDirectorState(client, payload);
+		}
+		mLua->Trace(std::format("DIRECTORSTATE bossSpawned={} bossHorde={} captainSpawned={} bossComplete={} hordeSpawned={} bossId={} waves={}",
+			fields.bossSpawned, fields.bossHorde, fields.captainSpawned, fields.bossComplete, fields.hordeSpawned,
+			fields.bossId, fields.activeHordeWaves));
+	}
+
+	LevelEncounters* Instance::GetEncounters() {
+		return mEncounters.get();
+	}
+
+	const DirectorStateFields& Instance::GetDirectorState() const {
+		static const DirectorStateFields none {};
+		return mEncounters ? mEncounters->GetDirectorState().Get() : none;
 	}
 
 	void Instance::SpawnTestEnemies(const PlayerPtr& player) {
@@ -800,7 +1017,7 @@ namespace Game {
 		}
 	}
 
-	void Instance::MoveObject(const ObjectPtr& object, const Locomotion& locomotionData, MoveOrigin origin) {
+	void Instance::MoveObject(const ObjectPtr& object, const Locomotion& locomotionData, MoveOrigin origin, std::string_view cause) {
 		if (!object) {
 			return;
 		}
@@ -808,11 +1025,13 @@ namespace Game {
 		// The client drops ObjectPlayerMove for the player's own hero (0x5393d0), so a move the server
 		// gives a hero, such as a charge, goes as a locomotion update, which every object takes (0x539900).
 		const bool serverMovesHero = object->IsPlayerControlled() && origin == MoveOrigin::Server;
+		// An NPC the server walks itself: its walks and turns go through MoveWalker.
+		const bool walker = object->IsNpcWalker();
 
 		const bool held = std::find(mHeldMoves.begin(), mHeldMoves.end(), object->GetId()) != mHeldMoves.end();
-		if (mLua && !held) {
-			// MOVE is a player's walk; GOAL is one the server gives a pet or a mob (for tools/ingame/probe.py):
-			// the point it walks to, which for a follow stops short of the owner's centre.
+		if (mLua && !held && !walker) {
+			// MOVE is a player's walk; GOAL is one the server gives (for tools/ingame/probe.py): the point
+			// it walks to. A walker traces its own (MoveWalker).
 			const auto& goal = (locomotionData.GetGoalFlags() & 0x020) ? locomotionData.GetGoalPosition() : locomotionData.GetPartialGoalPosition();
 			mLua->Trace(std::format("{} object={} goal={:.1f},{:.1f},{:.1f}", object->IsPlayerControlled() ? "MOVE" : "GOAL",
 				object->GetId(), goal.x, goal.y, goal.z));
@@ -821,18 +1040,31 @@ namespace Game {
 		const auto goalFlags = locomotionData.GetGoalFlags();
 		if (goalFlags & 0x002) {
 			// The facing is a direction. With no length across the ground the object keeps its turn.
+			// A walker turns in MoveWalker, without an ObjectUpdate: its clients turn it from the command.
+			// Its teleport (TeleportAndFace) never gets there, and the ObjectTeleport carries the
+			// orientation, so it turns here, before that goes out.
 			if (const auto orientation = OrientationFromDirection(locomotionData.GetFacing())) {
-				object->SetOrientation(*orientation);
+				if (!walker) {
+					object->SetOrientation(*orientation);
+				} else if ((goalFlags & 0x020) && locomotionData.IsTeleport()) {
+					object->SetOrientationSimulated(*orientation);
+				}
 			}
 		}
 
 		bool stop = goalFlags & 0x020;
 		if (stop) {
-			// A walk under way would drag a tracked hero back onto its old line on the next update.
+			// A walk under way would drag a tracked walker back onto its old line on the next update.
 			if (const auto& locomotion = object->GetLocomotionData()) {
 				locomotion->EndWalk();
 			}
-			object->SetPosition(locomotionData.GetGoalPosition());
+			// A walker's stop is where the server walked it, and the clients' movers keep the position
+			// themselves (0x9ea1a0 copies it every frame), so no ObjectUpdate carries it.
+			if (walker && !locomotionData.IsTeleport()) {
+				object->SetPositionSimulated(locomotionData.GetGoalPosition());
+			} else {
+				object->SetPosition(locomotionData.GetGoalPosition());
+			}
 			if (held) {
 				// Nor may the update send it.
 				object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
@@ -843,15 +1075,28 @@ namespace Game {
 			// Stop, goes as ObjectPlayerMove 0x020, which stops the client's walk where it has the
 			// object (0x9f8de0): teleported to the server's guess, every corpse snapped across the floor.
 			const bool teleport = object->IsPlayerControlled() || locomotionData.IsTeleport();
-			for (const auto& [_, client] : mServer->GetClients()) {
-				if (!teleport) {
-					mServer->SendObjectPlayerMove(client, object, locomotionData);
-					continue;
+			if (mLua && walker) {
+				const auto& at = object->GetPosition();
+				mLua->Trace(std::format("{} object={} at={:.1f},{:.1f},{:.1f} cause={}", teleport ? "TELEPORT" : "STOP",
+					object->GetId(), at.x, at.y, at.z, cause.empty() ? "-" : cause));
+			}
+			if (walker && !teleport) {
+				SendWalkerCommand(object, locomotionData);
+			} else {
+				for (const auto& [_, client] : mServer->GetClients()) {
+					if (!teleport) {
+						mServer->SendObjectPlayerMove(client, object, locomotionData);
+						continue;
+					}
+					mServer->SendObjectTeleport(client, object, object->GetPosition(), object->GetOrientation());
+					if (serverMovesHero) {
+						// Also ends a walk the hero was given: the update clears its target.
+						mServer->SendLocomotionMove(client, object, locomotionData);
+					}
 				}
-				mServer->SendObjectTeleport(client, object, object->GetPosition(), object->GetOrientation());
-				if (serverMovesHero) {
-					// Also ends a walk the hero was given: the update clears its target.
-					mServer->SendLocomotionMove(client, object, locomotionData);
+				if (walker) {
+					// The teleport also resets the client's command to a stop (0xa14d70).
+					object->GetLocomotionData()->GetSends().CommandSent({ .flags = 0x020 }, GetTime());
 				}
 			}
 			if (const auto& locomotion = object->GetLocomotionData()) {
@@ -861,23 +1106,21 @@ namespace Game {
 				// Sent; the update must not send it again as a teleport.
 				object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
 			}
+		} else if (walker) {
+			MoveWalker(object, held, true);
 		} else {
 			// A hero the server walks stops short by its stop distance, where the client stops it.
 			const auto goal = serverMovesHero
 				? StopShort(object->GetPosition(), locomotionData.GetPartialGoalPosition(), locomotionData.GetDesiredStopDistance())
 				: locomotionData.GetPartialGoalPosition();
-			// A pet's speed reads 0 (its MovementSpeedBuff is 0) though the client walks it at its speed
-			// attribute; timed at 0 it counted as there at once and bit from afar while still running.
-			float speed = object->GetModifiedMovementSpeed();
-			if (speed <= 0 && object->HasAttributeData()) {
-				speed = object->GetAttributeValue(object->IsInCombat() ? AttributeType::CombatSpeed : AttributeType::NonCombatSpeed);
-			}
 			if (serverMovesHero) {
 				// Followed on the way: a charge's pass-through trigger and its closing move read where the
 				// hero is. Placed on the goal at once, it hit at the start and then snapped the client ahead.
-				object->GetLocomotionData()->StartTrackedWalk(object->GetPosition(), goal, speed);
+				object->GetLocomotionData()->StartTrackedWalk(object->GetPosition(), goal);
 			} else {
-				object->GetLocomotionData()->StartWalk(object->GetPosition(), goal, speed);
+				// A player's walk: its client walks the hero and reports where it is (the partial goal
+				// the ActionCommand handler set), or something else that moves itself (a drone).
+				object->GetLocomotionData()->StartWalk(object->GetPosition(), goal, object->GetWalkSpeed());
 				object->SetPosition(goal);
 			}
 			// Anything a player doesn't steer also gets its goal in a locomotion update, as Darkspin
@@ -903,13 +1146,216 @@ namespace Game {
 				mServer->SendObjectPlayerMove(client, object, locomotionData);
 				if (!steered) {
 					// The point it walks to: the client (0x539810) writes it as the partial goal and
-					// walks every creature but the player's own there each tick (0x9ea4e5). The full
-					// goal of a follow is the owner's centre, so sent that the pet stood inside Sage.
+					// walks every creature but the player's own there each tick (0x9ea4e5).
 					mServer->SendLocomotionDataUnreliableUpdate(client, object, goal);
+				} else if (goalFlags & (0x001 | 0x400)) {
+					// Another player's hero walks there too: other clients walk every creature but their
+					// own hero to its partial goal (0x9ea1a0), and were never sent one, so they held it at
+					// an old point. The server does not walk heroes, so the point is the move's goal, where
+					// the hero's own client walks it.
+					mServer->SendLocomotionDataUnreliableUpdate(client, object, locomotionData.GetGoalPosition());
 				}
 			}
 			// Sent; the update must not send the whole locomotion block on top of it.
 			object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
+		}
+	}
+
+	void Instance::MoveWalker(const ObjectPtr& object, bool held, bool asked) {
+		auto& locomotion = *object->GetLocomotionData();
+		auto& sends = locomotion.GetSends();
+		const auto now = GetTime();
+		const auto flags = locomotion.GetGoalFlags();
+		const auto command = locomotion.GetCommand();
+		// A redirect or a turn from a Lua thread comes between two updates: the walk under way goes on to
+		// now first, or each one dropped up to 50 ms of the walk its clients walk.
+		locomotion.CatchUpWalk();
+
+		if (IsWalkFlags(flags)) {
+			// The server walks it, from where it is now, at its speed each update; it is not put on its
+			// goal (on its goal at once, it cast and was hit up to 20 units from where its client had it).
+			// It walks the navmesh's corners, as the clients' movers do, and stops short by its stop
+			// distance, where the retail server's own mover stopped it: the clients walk a remote creature
+			// right onto its partial goal (their stop distance is max(desired - |+0x160 - +0x154|, 0), and
+			// +0x160 is never sent), so the partial goals stop short with it. A follow (SetGoalObjectEx)
+			// walks to the object, its distance short.
+			const auto from = locomotion.GetWalkStart();
+			const bool follow = flags & 0x400;
+			const bool underWay = PlanWalkerWalk(object, follow ? locomotion.GetGoalPosition() : locomotion.GetPartialGoalPosition(),
+				locomotion.GetDesiredStopDistance());
+			const auto& end = locomotion.GetWalkEnd();
+			object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
+			if (held) {
+				return;
+			}
+			if (mLua) {
+				// redirect: a walk was under way, and this one takes over from it (a pursuit's resend).
+				mLua->Trace(std::format("GOAL object={} goal={:.1f},{:.1f},{:.1f} from={:.2f},{:.2f},{:.2f} redirect={}", object->GetId(),
+					end.x, end.y, end.z, from.x, from.y, from.z, underWay ? 1 : 0));
+			}
+
+			// One whole command per walk; while it goes on, only its partial goal (UpdateWalkers).
+			if (sends.NeedsCommand(command, underWay)) {
+				SendWalkerCommand(object, locomotion);
+				// At once: the command does not move the partial goal (0x5393d0), and the client walks to
+				// the old one until it hears a new one.
+				SendPartialGoal(object, locomotion.GetPointAhead());
+			}
+			return;
+		}
+
+		// A turn (0x042 TurnToFace, 0x102 TurnToFaceTargetObject), a push (0x008) or anything else that
+		// does not walk: the walk ends where the server has it.
+		locomotion.EndWalk();
+		if (held) {
+			object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
+			return;
+		}
+		if (flags & (0x002 | 0x100)) {
+			// The server turns it too, as the clients do (0x9e6400): toward the facing it was given.
+			if (const auto orientation = OrientationFromDirection(locomotion.GetFacing())) {
+				object->SetOrientationSimulated(*orientation);
+			}
+
+			// A turn that says nothing new is not sent again; a push always is.
+			switch (sends.CheckTurn(command, asked, now)) {
+				case WalkSends::Turn::Repeat:
+					object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
+					return;
+
+				case WalkSends::Turn::Later:
+					// Left marked: the next update tries again.
+					return;
+
+				case WalkSends::Turn::Send:
+				default:
+					break;
+			}
+		}
+
+		SendWalkerCommand(object, locomotion);
+		// A command without 0x020 walks the client's creature to its partial goal every frame (0x9ea1a0),
+		// so it must be where the server has it, not ahead on the walk that ended; in the air, where it
+		// lands, as the client walks it only after the jump.
+		const auto standing = locomotion.GetWalkStart();
+		if (sends.PartialDiffers(standing)) {
+			SendPartialGoal(object, standing);
+		}
+		object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
+	}
+
+	bool Instance::PlanWalkerWalk(const ObjectPtr& object, const glm::vec3& goal, float stop) {
+		auto& locomotion = *object->GetLocomotionData();
+		const bool underWay = locomotion.IsWalking();
+		// Asked again for the walk it is on (a behavior that asks every update, a goal that hardly
+		// moved): the corners from here are the ones it already walks, so no new search.
+		if (underWay && locomotion.IsWalkingTo(goal, stop)) {
+			return true;
+		}
+
+		const auto* mesh = GetNavMesh();
+		// In the air it walks from where it lands (the client walks only after the jump, 0x9e9a30).
+		const auto from = locomotion.GetWalkStart();
+		auto plan = PlanWalk(mesh, object->GetFootprintRadius(), from, goal, stop);
+		const float length = NavMesh::PathLength(plan.points);
+		const size_t points = plan.points.size();
+		const auto route = plan.route;
+		locomotion.StartTrackedWalk(std::move(plan.points), goal, stop);
+		if (mLua && mesh) {
+			// How the walk was planned; a route other than mesh is the straight line (docs/sync.md).
+			const auto& end = locomotion.GetWalkEnd();
+			mLua->Trace(std::format("NAV object={} route={} layer={} points={} length={:.2f} straight={:.2f} goalOff={:.2f}",
+				object->GetId(), WalkRouteName(route), plan.layer, points, length,
+				glm::length(glm::vec2(end.x - from.x, end.y - from.y)), plan.goalOffMesh));
+		}
+		return underWay;
+	}
+
+	void Instance::SendWalkerCommand(const ObjectPtr& object, const Locomotion& locomotion) {
+		for (const auto& [_, client] : mServer->GetClients()) {
+			mServer->SendObjectPlayerMove(client, object, locomotion);
+		}
+		if (mLua) {
+			// One line per ObjectPlayerMove, so the trace shows how often each walker got one.
+			const auto& goal = locomotion.GetGoalPosition();
+			const auto& facing = locomotion.GetFacing();
+			mLua->Trace(std::format("COMMAND object={} flags={:#05x} goal={:.2f},{:.2f},{:.2f} facing={:.2f},{:.2f} target={} stop={:.2f}",
+				object->GetId(), locomotion.GetGoalFlags(), goal.x, goal.y, goal.z, facing.x, facing.y, locomotion.GetTargetId(),
+				locomotion.GetDesiredStopDistance()));
+		}
+		object->GetLocomotionData()->GetSends().CommandSent(locomotion.GetCommand(), GetTime());
+	}
+
+	void Instance::SendPartialGoal(const ObjectPtr& object, const glm::vec3& point) {
+		for (const auto& [_, client] : mServer->GetClients()) {
+			mServer->SendLocomotionDataUnreliableUpdate(client, object, point);
+		}
+		object->GetLocomotionData()->GetSends().PartialSent(point, GetTime());
+		if (mLua) {
+			mLua->Trace(std::format("PARTIAL object={} at={:.2f},{:.2f},{:.2f} speed={:.2f}", object->GetId(),
+				point.x, point.y, point.z, object->GetLocomotionData()->GetWalkSpeedNow()));
+		}
+	}
+
+	void Instance::UpdateWalkers() {
+		// A walk after an object is planned again once the object moved this far from its goal.
+		constexpr float replanDistance = 0.5f;
+
+		const auto now = GetTime();
+		for (const auto& object : mObjectManager->GetActiveObjects()) {
+			if (!object->IsNpcWalker() || !object->IsCreated() || object->IsMarkedForDeletion()) {
+				continue;
+			}
+
+			auto& locomotion = *object->GetLocomotionData();
+			auto& sends = locomotion.GetSends();
+			// A jump or slide came down. The clients' movers go back to the command they had before it
+			// (ObjectJump 0x5390f0 leaves it), which walks them to their partial goal every frame, so that
+			// must be where it landed: the retail server streamed its stopped mover's position there
+			// (0x9f97a0 -> 0x9f95c0). A walk asked for in the air has its own partial goals.
+			if (locomotion.TakeLanding() && !locomotion.IsWalking() && sends.PartialDiffers(object->GetPosition())) {
+				SendPartialGoal(object, object->GetPosition());
+			}
+			if (!sends.IsWalkCommand()) {
+				continue;
+			}
+
+			// A walk after an object (a follow, MoveToObject), not one that only faces it (0x100), keeps
+			// after it while it goes on: the retail server's mover planned to the object every frame
+			// (0x9ea1a0, a target id without 0x100). Here every 0.2-0.3 s, as its re-plan timer for a
+			// goal, and only once the object moved from the goal. The clients were told this kind of
+			// walk already, so only the partial goal follows (no ObjectPlayerMove).
+			const auto flags = locomotion.GetGoalFlags();
+			if (locomotion.IsWalking() && locomotion.GetTargetId() != 0 && IsWalkFlags(flags) && !(flags & 0x100) &&
+				locomotion.TakeReplan(now)) {
+				const auto target = mObjectManager->Get(locomotion.GetTargetId());
+				if (target && !target->IsMarkedForDeletion() &&
+					glm::length(glm::vec2(target->GetPosition() - locomotion.GetWalkGoal())) >= replanDistance) {
+					const auto from = locomotion.GetWalkStart();
+					locomotion.KeepAfterTarget(target->GetPosition());
+					PlanWalkerWalk(object, target->GetPosition(), locomotion.GetWalkStop());
+					if (mLua) {
+						const auto& end = locomotion.GetWalkEnd();
+						mLua->Trace(std::format("GOAL object={} goal={:.1f},{:.1f},{:.1f} from={:.2f},{:.2f},{:.2f} redirect=1 after={}",
+							object->GetId(), end.x, end.y, end.z, from.x, from.y, from.z, target->GetId()));
+					}
+				}
+			}
+
+			// While the walk goes on, the point ahead of the walker; once it ended, where it stands, once:
+			// the walk's end when it arrived, and still right when something else moved it. The traced
+			// speed is the one the walk moves at (0 while held), as the client walks it.
+			const bool walking = locomotion.IsWalking();
+			if (mLua && locomotion.TakePositionTrace(now, walking)) {
+				const auto& at = object->GetPosition();
+				mLua->Trace(std::format("POS object={} at={:.2f},{:.2f},{:.2f} speed={:.2f} left={:.2f}", object->GetId(),
+					at.x, at.y, at.z, locomotion.GetWalkSpeedNow(), locomotion.GetWalkDistanceLeft()));
+			}
+			const auto point = walking ? locomotion.GetPointAhead() : object->GetPosition();
+			const bool end = !walking || glm::distance(point, locomotion.GetWalkEnd()) < 0.01f;
+			if (sends.ShouldSendPartial(point, object->GetPosition(), end, now)) {
+				SendPartialGoal(object, point);
+			}
 		}
 	}
 
@@ -938,6 +1384,13 @@ namespace Game {
 		for (const auto& [_, client] : mServer->GetClients()) {
 			mServer->SendObjectJump(client, object, arc.GetDestination(), facing, speed, minHeight, maxHeight, rangeToHitMaxHeight);
 		}
+		if (object->IsNpcWalker()) {
+			// The jump replaced the walk (Locomotion::Jump ends it), so no partial goal of that walk goes
+			// out during it: one did, the cut walk's end. Recorded as the jump's flag (0x004, as the
+			// retail jump 0xa15240 set it), though ObjectJump leaves the client's command as it was; the
+			// landing spot follows the landing (UpdateWalkers), and a walk after it is a new command.
+			object->GetLocomotionData()->GetSends().CommandSent({ .flags = 0x004 }, GetTime());
+		}
 	}
 
 	Instance::CastAnswer Instance::PayForCast(const ObjectPtr& object, uint32_t abilityId, int32_t rank, uint32_t unscriptedCooldownMs) {
@@ -963,9 +1416,9 @@ namespace Game {
 			// none running and started a second swing over the first. One swing at a time.
 			if (mLua->HasUnpaidCast(object->GetId(), abilityId)) {
 				mLua->Trace(std::format("REFUSED ability={} object={} busy=unpaid cast", abilityId, object->GetId()));
-				return { false, 0, true };
+				return { false, 0, true, true };
 			}
-			return { true, cost.cooldownMs };
+			return { true, cost.cooldownMs, false, true };
 		}
 
 		const auto duration = payment.Pay().Duration();
@@ -1066,14 +1519,20 @@ namespace Game {
 			if (object->HasLocomotionData()) {
 				const auto& locomotion = object->GetLocomotionData();
 				locomotion->Stop();
-				for (const auto& [_, client] : mServer->GetClients()) {
-					mServer->SendObjectPlayerMove(client, object, *locomotion);
+				if (object->IsNpcWalker()) {
+					SendWalkerCommand(object, *locomotion);
+					// Sent; the update must not send it again.
+					object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
+				} else {
+					for (const auto& [_, client] : mServer->GetClients()) {
+						mServer->SendObjectPlayerMove(client, object, *locomotion);
+					}
 				}
 			}
 		}
 	}
 
-	bool Instance::UseAbility(const ObjectPtr& object, const RakNet::CombatData& combatData) {
+	bool Instance::UseAbility(const ObjectPtr& object, const RakNet::CombatData& combatData, const std::optional<HeroAction::CastRequest>& request) {
 		if (!object) {
 			return false;
 		}
@@ -1090,8 +1549,70 @@ namespace Game {
 		const auto target = mObjectManager->Get(combatData.targetId);
 		FaceCast(object, target, combatData.cursorPosition);
 
-		// ability:tick(object, target, cursorPosition, rank)
-		return ability->Tick(object, target, combatData.cursorPosition, combatData.abilityRank);
+		// ability:tick(object, target, cursorPosition, rank, request)
+		return ability->Tick(object, target, combatData.cursorPosition, combatData.abilityRank, request);
+	}
+
+	void Instance::ReleaseHeroRequest(uint32_t objectId, uint8_t sync, const std::string& cause) {
+		const auto object = mObjectManager ? mObjectManager->Get(objectId) : nullptr;
+		if (!mServer || !object || !object->IsPlayerControlled()) {
+			return;
+		}
+		const auto client = mServer->GetClient(object->GetPlayerIndex());
+		if (!client) {
+			return;
+		}
+		mServer->ReleaseHeroRequest(client, objectId, sync, cause);
+	}
+
+	void Instance::EndUnpaidRequest(uint32_t objectId, uint32_t abilityId, int32_t rank) {
+		const auto object = mObjectManager ? mObjectManager->Get(objectId) : nullptr;
+		const auto ability = mLua->GetAbility(abilityId);
+		if (!object || !ability || !CastPayment(*object, *ability, abilityId, rank).GetCost().manual) {
+			return;
+		}
+
+		// The reply said the cooldown ends at the start + the hit + the cooldown, and only the CooldownUpdate
+		// that PayCooldownAndMana sends at the hit replaces that entry (0x4d6320). A stun or a swap that
+		// cancels the cast before its hit, an error, or a Targeted swing whose target is no longer hostile
+		// at the hit (template_ability_melee returns before paying) leave it: the client then refused basics
+		// while more than 250 ms of a cooldown the server never started was left (0x4df1f0 -> 0x4deb10).
+		// Sent as the start with no length, 0x4d6320 sets the entry's end to its start: nothing left.
+		// Anything that did start one is sent as it is.
+		const auto now = GetTime();
+		const auto span = object->GetCooldowns().Get(abilityId);
+		if (span && span->end > now) {
+			SendCooldownUpdate(object, abilityId, span->start, span->Duration());
+		} else {
+			SendCooldownUpdate(object, abilityId, now, 0);
+		}
+		mLua->Trace(std::format("ACTION unpaid object={} ability={} cooldown=+{}", objectId, abilityId,
+			span && span->end > now ? span->end - now : 0));
+	}
+
+	void Instance::ObservePacketBytes(std::function<void(uint8_t packetId, const std::vector<uint8_t>& bytes)> observer) {
+		if (mServer) {
+			mServer->mPacketBytesObserver = std::move(observer);
+		}
+	}
+
+	void Instance::ObservePacketReliability(std::function<void(uint8_t packetId, const std::vector<uint8_t>& bytes, bool reliable)> observer) {
+		if (mServer) {
+			mServer->mPacketReliabilityObserver = std::move(observer);
+		}
+	}
+
+	void Instance::DriveActionCommand(const ObjectPtr& hero, const RakNet::ActionCommandData& command, uint32_t abilityId) {
+		if (!mServer || !hero || mServer->GetClients().empty()) {
+			return;
+		}
+		mServer->HandleActionCommand(mServer->GetClients().begin()->second, hero, command, abilityId);
+	}
+
+	void Instance::UpdateHeldRequests() {
+		if (mServer) {
+			mServer->UpdatePendingBasicAttacks();
+		}
 	}
 
 	void Instance::FaceCast(const ObjectPtr& caster, const ObjectPtr& target, const glm::vec3& cursor) {
@@ -1107,7 +1628,19 @@ namespace Game {
 		if (glm::length(glm::vec2(offset)) < 0.5f) {
 			return;
 		}
-		caster->GetLocomotionData()->SetFacing(point);
+		const auto& locomotion = caster->GetLocomotionData();
+		locomotion->SetFacing(point);
+
+		// At once, in the same batch as the reply that went just before (Server::AnswerAbilityRequest):
+		// left for the next update, the pose came up to 50 ms after the client had started the swing and
+		// turned the hero back to where it stood (the client takes it for its own hero, 0x539900). A
+		// teleport still to go out is left to the update, which sends that.
+		if (mServer && !locomotion->IsTeleport()) {
+			for (const auto& [_, client] : mServer->GetClients()) {
+				mServer->SendLocomotionMove(client, caster, *locomotion);
+			}
+			caster->SetFlags(caster->GetFlags() & ~Object::UpdateLocomotion);
+		}
 	}
 
 	void Instance::WeaponAttack(const ObjectPtr& attacker, uint32_t targetId, uint32_t abilityId, const std::tuple<float, float>& damageRange) {
@@ -1128,14 +1661,16 @@ namespace Game {
 		}
 
 		const auto range = ScaleForAttacker(attacker.get(), nullptr, damageRange, DamageType::Life, DamageSource::Physical, 0.f, Descriptors::IsBasic);
+		const float healthBefore = target->GetHealth();
 		const auto result = target->TakeDamage(
 			nullptr, range, DamageType::Life, DamageSource::Physical, 0.f, Descriptors::IsBasic, 1.f, combatEvent.mDirection
 		);
 		const float damage = result.damage;
 
 		combatEvent.mDeltaHealth = damage;
-		combatEvent.mIntegerHpChange = static_cast<int32_t>(damage);
-		combatEvent.mFlags = CombatFlagsFor(result);
+		// The health it lost, in whole points, as the native heal counts it (see LuaFunction::Object::TakeDamage).
+		combatEvent.mIntegerHpChange = static_cast<int32_t>(healthBefore) - static_cast<int32_t>(target->GetHealth());
+		combatEvent.mFlags = CombatFlagsFor(result, target->GetHealth() <= 0);
 		SendCombatEvent(combatEvent);
 
 		DamageReport hit;
@@ -1205,7 +1740,14 @@ namespace Game {
 				incoming->SetInSquadReserve(false);
 				StartPassive(incoming);
 
-				SendServerEvent(HeroDeploy::BeamOut(*outgoing));
+				// A fallen hero's body does not beam out (INFERRED: the original's swap, RecallModifier,
+				// plays the beam-out on a living hero; a dead one's new hero is deployed where it fell,
+				// DeployNextCreature 0xa04610). It leaves the world as a reserve hero does.
+				if (outgoing->GetHealth() > 0 || !Config::GetBool(ConfigKey::CONFIG_SQUAD_DEATH)) {
+					SendServerEvent(HeroDeploy::BeamOut(*outgoing));
+				} else if (mLua) {
+					mLua->Trace(std::format("DEAD-SWAP player={} from={} to={}", player->GetId(), outgoing->GetId(), incoming->GetId()));
+				}
 				SendObjectUpdate(outgoing);
 				for (const auto& [_, client] : mServer->GetClients()) {
 					mServer->SendObjectTeleport(client, incoming, incoming->GetPosition(), incoming->GetOrientation());
@@ -1227,7 +1769,30 @@ namespace Game {
 		SendLabsPlayerUpdate(player);
 	}
 
-	void Instance::InteractWithObject(const PlayerPtr& player, uint32_t objectId) {
+	uint32_t Instance::GetInteractionAbility(const ObjectPtr& hero, uint32_t objectId) const {
+		const auto& object = mObjectManager->Get(objectId);
+		if (!object || object->IsMarkedForDeletion()) {
+			return 0;
+		}
+
+		// An interactable whose ability the server has runs it, as the game does: the hero is its agent
+		// and the object its target. The obelisks' abilities raise TouchedObelisk and
+		// TouchedHealthObelisk for the objectives, count their own use and drop their loot.
+		// Loot and crystals keep the server's own pickup (InteractWithObject). There is no ability before
+		// the scripts are loaded (OnPlayerStart, or the checks' own load).
+		const auto& interactableData = object->GetInteractableData();
+		const auto nounType = object->GetNoun() ? object->GetNoun()->GetType() : NounType::None;
+		const bool pickup = nounType == NounType::Loot || nounType == NounType::Crystal;
+		if (!interactableData || pickup || !hero || hero->GetHealth() <= 0 || !mLua ||
+			!Config::GetBool(ConfigKey::CONFIG_LEVEL_OBJECTIVES)) {
+			return 0;
+		}
+		const auto& ability = mLua->GetAbility(interactableData->GetAbility());
+		return ability ? ability->GetId() : 0;
+	}
+
+	void Instance::InteractWithObject(const PlayerPtr& player, const ObjectPtr& hero, uint32_t objectId,
+		const std::optional<HeroAction::CastRequest>& request) {
 		if (!player) {
 			return;
 		}
@@ -1237,7 +1802,17 @@ namespace Game {
 			return;
 		}
 
-		// Check for interactable ability
+		if (const auto abilityId = GetInteractionAbility(hero, objectId)) {
+			RakNet::CombatData cast {};
+			cast.abilityId = abilityId;
+			cast.abilityRank = 1;
+			cast.targetId = object->GetId();
+			cast.cursorPosition = object->GetPosition();
+			cast.targetPosition = object->GetPosition();
+			mLua->Trace(std::format("INTERACT object={} with={} ability={}", hero->GetId(), object->GetId(), mLua->GetAbility(abilityId)->GetName()));
+			UseAbility(hero, cast, request);
+			return;
+		}
 
 		const auto& interactableData = object->GetInteractableData();
 		if (interactableData) {
@@ -1263,6 +1838,13 @@ namespace Game {
 		} else {
 			const auto& characterObject = player->GetDeployedCharacterObject();
 			DropLoot(characterObject, characterObject, utils::enum_helper<DropType>::bor(DropType::Catalysts, DropType::Orbs));
+		}
+	}
+
+	void Instance::EndHeldInput(const ObjectPtr& object) {
+		if (object) {
+			// A cancelled chase: the same cast later is a new one, not the arrival.
+			mCastPursuit.Forget(object->GetId());
 		}
 	}
 
@@ -1536,7 +2118,18 @@ namespace Game {
 	}
 
 	void Instance::BeamOut(const PlayerPtr& player) {
+		// PlayerStatusUpdate {0x20, 1.0} has one sender in the client: HUD_BeamOut.swf's button
+		// (MaxisBeamOut.OnBeamOutClicked, 0x41b9f0 -> 0x4e4f80), once per level (game+0x3da8). The
+		// client makes that button ready only once mbBossComplete has held for 2 s (11 s without
+		// mbBossHorde; 0x4e2740 sets hud+0xab, 0x41b9a0 reads it). It is RETURN TO SHIP at the level's
+		// end, not a way to leave early.
 		const auto& client = mServer->GetClient(player->GetId());
+		if (client && Config::GetBool(ConfigKey::CONFIG_LEVEL_END)) {
+			BeamOutAtLevelEnd(player);
+			return;
+		}
+
+		// With LEVEL_END off, the old stand-in: the vote screen with fixed medals.
 		if (client) {
 			mChainData.SetCompleted(true);
 			mChainData.SetProgression(1);
@@ -1582,7 +2175,8 @@ namespace Game {
 			mServer->SendObjectCreate(client, object);
 		}
 #else
-		if (!mGameStarted) {
+		// Not for any client, so none of its updates go either (SendObjectUpdate stops here).
+		if (!mGameStarted || object->IsServerOnly()) {
 			return false;
 		}
 
@@ -1624,17 +2218,36 @@ namespace Game {
 	}
 
 	void Instance::SendObjectDelete(const std::vector<ObjectPtr>& objects) {
+		// The clients never had a server-only object.
+		std::vector<ObjectPtr> sent;
+		for (const auto& object : objects) {
+			if (object && !object->IsServerOnly()) {
+				sent.push_back(object);
+			}
+		}
 		for (const auto& [_, client] : mServer->GetClients()) {
-			mServer->SendObjectDelete(client, objects);
+			mServer->SendObjectDelete(client, sent);
 		}
 	}
 
-	void Instance::SendObjectUpdate(const ObjectPtr& object) {
+	void Instance::SendObjectUpdate(const ObjectPtr& object, bool reliable) {
 		if (!SendObjectCreate(object)) {
 			return;
 		}
 
 		auto flags = object->GetFlags();
+		// A walker's turn or walk that nothing sent yet (a script's TurnToFace, the AI facing its target)
+		// goes to every client at once as its command, not as a reflection of the locomotion: that one
+		// never held the goal or the facing, so the turns never reached the clients.
+		const auto& walkerLocomotion = object->GetLocomotionData();
+		const bool walkerMove = (flags & Object::UpdateLocomotion) && object->IsNpcWalker() && walkerLocomotion &&
+			!(walkerLocomotion->GetGoalFlags() & 0x020);
+		if (walkerMove) {
+			MoveWalker(object, false, false);
+			// Sent, or left marked for the next update.
+			flags = (flags & ~Object::UpdateLocomotion) | (object->GetFlags() & Object::UpdateLocomotion);
+		}
+		const bool walkerStop = (flags & Object::UpdateLocomotion) && object->IsNpcWalker() && !walkerMove;
 		auto newFlags = flags;
 
 		for (const auto& [_, client] : mServer->GetClients()) {
@@ -1650,7 +2263,7 @@ namespace Game {
 			}
 
 			if (object->mDataBits.any()) {
-				mServer->SendObjectUpdate(client, object);
+				mServer->SendObjectUpdate(client, object, reliable ? RakNet::StateReliability : UNRELIABLE_WITH_ACK_RECEIPT);
 			}
 
 			if (flags & Object::UpdateCombatant) {
@@ -1678,7 +2291,7 @@ namespace Game {
 				newFlags &= ~Object::UpdateInteractableData;
 			}
 
-			if (flags & Object::UpdateLocomotion) {
+			if ((flags & Object::UpdateLocomotion) && !walkerMove) {
 				const auto& locomotion = object->GetLocomotionData();
 				if (object->IsPlayerControlled()) {
 					// Only the server marks a hero's locomotion (a player's walk is sent in MoveObject): a
@@ -1706,7 +2319,12 @@ namespace Game {
 			}
 		}
 
-		if ((flags & Object::UpdateLocomotion) && object->GetLocomotionData()) {
+		if (walkerStop) {
+			// The stop went to every client; a teleport reset their command to a stop as well (0xa14d70).
+			const auto& locomotion = object->GetLocomotionData();
+			locomotion->GetSends().CommandSent(locomotion->GetCommand(), GetTime());
+		}
+		if ((flags & Object::UpdateLocomotion) && !walkerMove && object->GetLocomotionData()) {
 			// Sent to every client.
 			object->GetLocomotionData()->ClearTeleport();
 		}
@@ -1714,24 +2332,26 @@ namespace Game {
 		object->ResetUpdateBits();
 	}
 
-	void Instance::SendAnimationState(const ObjectPtr& object, uint32_t state, bool overlay, float scale) {
+	void Instance::SendAnimationState(const ObjectPtr& object, uint32_t state, bool overlay, float scale, uint32_t gate) {
 		if (!object) {
 			return;
 		}
 
 		if (object->IsPlayerControlled()) {
 			mLua->Trace("ANIM object=" + std::to_string(object->GetId()) + " state=" + std::to_string(state) +
-				" overlay=" + std::to_string(overlay) + " scale=" + std::to_string(scale));
+				" overlay=" + std::to_string(overlay) + " scale=" + std::to_string(scale) + " gate=" + std::to_string(gate));
 		}
 
-		const auto timestamp = GetTime();
+		// The real clock, not the update's (up to 50 ms behind): the client starts the animation there
+		// (0x53a1f0 converts it with 0x9d2a00), as the native server stamps it now (0xa66a50).
+		const auto timestamp = utils::get_milliseconds();
 		if (!overlay) {
 			object->mLastAnimationState = state;
 			object->mLastAnimationPlayTime = timestamp;
 		}
 
 		for (const auto& [_, client] : mServer->GetClients()) {
-			mServer->SendAnimationState(client, object, state, timestamp, overlay, scale);
+			mServer->SendAnimationState(client, object, state, timestamp, overlay, scale, gate);
 		}
 	}
 
@@ -1771,6 +2391,11 @@ namespace Game {
 	}
 
 	void Instance::SendCombatEvent(const CombatEvent& combatEvent) {
+		// The numbers the client shows, for reading a session back (damage, heals, kills, crits).
+		if (mLua) {
+			mLua->Trace(std::format("COMBAT target={} source={} delta={:.2f} hp={} flags=0x{:x}", combatEvent.mTargetId,
+				combatEvent.mSourceId, combatEvent.mDeltaHealth, combatEvent.mIntegerHpChange, std::to_underlying(combatEvent.mFlags)));
+		}
 		for (const auto& [_, client] : mServer->GetClients()) {
 			mServer->SendCombatEvent(client, combatEvent);
 		}

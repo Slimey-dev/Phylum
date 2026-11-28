@@ -3,10 +3,12 @@
 #define _GAME_LEVEL_HEADER
 
 // Include
+#include "navmesh.h"
 #include "noun.h"
 
 #include <unordered_map>
 #include <memory>
+#include <string_view>
 
 // Game
 namespace Game {
@@ -18,17 +20,28 @@ namespace Game {
 	};
 
 	// TriggerVolumeActivationType
+	// Who sets a level trigger off, as the client tests it on enter (0xa16130) and exit (0xa161d0).
+	// "A player" is an object a player controls (0x9e4970, object + 0x5c); the client keeps one
+	// inside flag per player slot (object + 0x55) for types 2 and 3.
 	enum class TriggerVolumeActivationType : uint32_t {
-		EachObject = 0,
-		EachPlayer,
-		AnyObject,
+		// Enter and exit for any object.
+		AnyObject = 0,
+		// Enter and exit for a player.
+		Player,
+		// Enter for the first player in (no other player was inside), exit for the last one out.
+		FirstPlayerIn,
+		// Enter once every player is inside, exit for any player that leaves.
 		AllPlayers
 	};
 
 	// TriggerVolumeEvents
+	// The named level events a trigger raises (resolved by 0xa16f40 from def + 0x54/0x58/0x5c).
 	class TriggerVolumeEvents {
 		public:
 			void Read(pugi::xml_node node);
+
+			const std::string& GetOnEnter() const { return mOnEnter; }
+			const std::string& GetOnExit() const { return mOnExit; }
 
 		private:
 			std::string mOnEnter;
@@ -49,6 +62,29 @@ namespace Game {
 
 			float GetTimeToActivate() const;
 
+			// The sizes as the data gives them. A box's are full sizes: the client halves them
+			// for its physics box (0xa16f40).
+			float GetSphereRadius() const { return mSphereRadius; }
+			float GetBoxWidth() const { return mBoxWidth; }
+			float GetBoxLength() const { return mBoxLength; }
+			float GetBoxHeight() const { return mBoxHeight; }
+			float GetCapsuleRadius() const { return mCapsuleRadius; }
+			float GetCapsuleHeight() const { return mCapsuleHeight; }
+
+			// Native callbacks, by name (registered by 0xa173a0).
+			const std::string& GetOnEnter() const { return mOnEnter; }
+			const std::string& GetOnExit() const { return mOnExit; }
+			// Lua functions, by dotted name ("nTutorial_SoloSupportUnlock.main").
+			const std::string& GetLuaCallbackOnEnter() const { return mLuaCallbackOnEnter; }
+			const std::string& GetLuaCallbackOnExit() const { return mLuaCallbackOnExit; }
+			const TriggerVolumeEvents& GetEvents() const { return mEvents; }
+
+			bool IsTriggerOnceOnly() const { return mTriggerOnceOnly; }
+			// Fires only for a player who has not beaten the level (0xa15fb0 tests player + 0x125c).
+			bool TriggersIfNotBeaten() const { return mTriggerIfNotBeaten; }
+			// Not made on a client (0xa16f40 checks def + 0x78 against IsClient).
+			bool IsServerOnly() const { return mServerOnly; }
+
 		private:
 			BoundingBox mBoundingBox;
 
@@ -64,15 +100,52 @@ namespace Game {
 			std::string mLuaCallbackOnStay;
 
 			TriggerVolumeShape mShape = TriggerVolumeShape::Sphere;
-			TriggerVolumeActivationType mActivationType = TriggerVolumeActivationType::EachObject;
+			TriggerVolumeActivationType mActivationType = TriggerVolumeActivationType::AnyObject;
 
 			float mTimeToActivate = 0;
+			float mSphereRadius = 0;
+			float mBoxWidth = 0;
+			float mBoxLength = 0;
+			float mBoxHeight = 0;
+			float mCapsuleRadius = 0;
+			float mCapsuleHeight = 0;
 
 			bool mUseObjectDimensions = false;
 			bool mIsKinematic = false;
 			bool mPersistentTimer = false;
 			bool mTriggerOnceOnly = false;
 			bool mTriggerIfNotBeaten = false;
+			bool mServerOnly = false;
+	};
+
+	// SpawnTriggerData
+	// A director marker's spawnTrigger (SharedComponentData + 0x0c): the horde and boss triggers.
+	class SpawnTriggerData {
+		public:
+			void Read(pugi::xml_node node);
+
+			const TriggerVolumeData& GetTriggerVolume() const { return mTriggerVolume; }
+
+			// The level event raised when the horde it starts is over ("horde complete").
+			const std::string& GetDeathEvent() const { return mDeathEvent; }
+
+			// A horde's budget and wave count when above 0.
+			int32_t GetChallengeOverride() const { return mChallengeOverride; }
+			int32_t GetWaveOverride() const { return mWaveOverride; }
+
+		private:
+			TriggerVolumeData mTriggerVolume;
+			std::string mDeathEvent;
+			int32_t mChallengeOverride = 0;
+			int32_t mWaveOverride = 0;
+	};
+
+	// EventListener
+	// One entry of a marker's eventListenerDef: the level event it hears and the callback it runs
+	// (registered by 0xa1d430: CloseDoor, ActivateHordeGateTeleporter, HordeSpawner_Register...).
+	struct EventListener {
+		std::string event;
+		std::string callback;
 	};
 
 	// TeleporterData
@@ -124,6 +197,12 @@ namespace Game {
 
 			const std::unique_ptr<TeleporterData>& GetTeleporterData() const;
 			const std::unique_ptr<MarkerInteractableData>& GetInteractableData() const;
+			const std::unique_ptr<SpawnTriggerData>& GetSpawnTrigger() const { return mSpawnTrigger; }
+			const std::vector<EventListener>& GetEventListeners() const { return mEventListeners; }
+
+			// defaultGfxState's name, or empty ("default opened" for a horde door).
+			const std::string& GetDefaultGfxState() const { return mDefaultGfxState; }
+			const std::string& GetName() const { return mName; }
 
 			const glm::vec3& GetPosition() const;
 			const glm::vec3& GetRotation() const;
@@ -150,6 +229,9 @@ namespace Game {
 		private:
 			std::unique_ptr<TeleporterData> mTeleporterData;
 			std::unique_ptr<MarkerInteractableData> mInteractableData;
+			std::unique_ptr<SpawnTriggerData> mSpawnTrigger;
+			std::vector<EventListener> mEventListeners;
+			std::string mDefaultGfxState;
 
 			glm::vec3 mPosition;
 			glm::vec3 mRotation;
@@ -249,6 +331,8 @@ namespace Game {
 			const std::vector<DirectorClass>& GetMinions() const;
 			const std::vector<DirectorClass>& GetSpecials() const;
 			const std::vector<DirectorClass>& GetAgents() const;
+			const std::vector<DirectorClass>& GetBosses() const { return mBoss; }
+			const std::vector<DirectorClass>& GetCaptains() const { return mCaptain; }
 
 		private:
 			std::vector<DirectorClass> mMinions;
@@ -257,6 +341,9 @@ namespace Game {
 			std::vector<DirectorClass> mAgent;
 			std::vector<DirectorClass> mCaptain;
 	};
+
+	// The <objective> names of a LevelObjectives asset (levelobjectives/default.LevelObjectives.xml).
+	std::vector<std::string> ReadLevelObjectiveNames(pugi::xml_node levelObjectives);
 
 	// Level
 	class Level {
@@ -275,13 +362,26 @@ namespace Game {
 			const LevelConfig& GetFirstTimeConfig() const;
 			const LevelConfig& GetPlanetConfig() const;
 
+			// The level's navmesh (its <navMesh> entry, extracted to data/serverdata/navmesh by
+			// scripts/navmesh_extract.py), or nothing when it has none or it does not load.
+			const std::shared_ptr<const NavMesh>& GetNavMesh() const;
+
+			// Reads data/serverdata/navmesh/<name>.bfx (any case); nothing when it is not there or bad.
+			static std::shared_ptr<const NavMesh> LoadNavMesh(std::string_view name);
+			// The objectives the level's LevelObjectives asset lists (Level +0x64, <levelObjectives>), in
+			// its order. The affix pools that follow them are not read.
+			const std::vector<std::string>& GetObjectiveNames() const;
+
 		private:
 			std::unordered_map<uint32_t, Markerset> mMarkersets;
 			std::vector<MarkersetEntry> mMarkersetEntries;
+			std::vector<std::string> mObjectiveNames;
 
 			LevelConfig mConfig;
 			LevelConfig mFirstTimeConfig;
 			LevelConfig mPlanetConfig;
+
+			std::shared_ptr<const NavMesh> mNavMesh;
 	};
 }
 

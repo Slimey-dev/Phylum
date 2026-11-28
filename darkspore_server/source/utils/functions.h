@@ -98,6 +98,10 @@ namespace utils {
 		return to_number<T>(strView, base);
 	}
 
+	// An id the game data writes in hex ("0xA93AFF21", as a noun's assetId), with or without the 0x.
+	// Read in base 10 it was 0. Not base 0, which reads a number with a leading zero as octal.
+	uint64_t parse_hex_id(std::string_view str);
+
 	template<typename T>
 	std::enable_if_t<std::is_floating_point_v<T>, T> to_number(std::string_view str) {
 		T value;

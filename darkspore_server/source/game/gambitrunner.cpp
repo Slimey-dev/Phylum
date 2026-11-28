@@ -109,9 +109,11 @@ namespace Game {
 			return std::nullopt;
 		}
 
-		// Locomotion, not speed: a pet's speed reads 0 here (its MovementSpeedBuff is 0, as Darkspin
-		// sends it too) though the client walks it.
-		const bool canWalk = mObject.HasLocomotionData();
+		// A speed attribute of its own, not the speed now: a pet's buffed speed once read 0 here though
+		// the client walks it, and a held one (rooted, slowed to nothing) walks again later. Something
+		// with no speed at all (VerdanthBasicRanged's plant) never walks on the client, so it does not
+		// walk up either: the server put it beside its target, and it fired from where no client had it.
+		const bool canWalk = mObject.HasLocomotionData() && mObject.HasWalkSpeed();
 		cast.inReach = CanReach(*ability, cast.target);
 		switch (GambitReach::Decide(cast.inReach, ability->ShouldPursue(), canWalk)) {
 			case GambitReach::Answer::Cast:
@@ -137,14 +139,6 @@ namespace Game {
 		return cast.ability ? cast.ability->GetRange(aiRank) : 0.f;
 	}
 
-	float GambitRunner::ReachDistance(const GambitCast& cast) const {
-		// Centre to centre, a little inside the range, so the agent is in reach where it stops.
-		constexpr float margin = 0.1f;
-		const float range = Range(cast);
-		const float radii = mObject.GetFootprintRadius() + (cast.target ? cast.target->GetFootprintRadius() : 0.f);
-		return std::max(range - margin, 0.f) + radii;
-	}
-
 	bool GambitRunner::CanReach(const Ability& ability, const ObjectPtr& target) const {
 		if (!target) {
 			return true;
@@ -155,7 +149,8 @@ namespace Game {
 			return true;
 		}
 
-		// Edge to edge, as nGameObject.GetObjectDistance measures.
+		// Edge to edge, as nGameObject.GetObjectDistance measures. Both positions are where the server
+		// walked them, so an agent walking up comes in reach on its way, where its client has it.
 		const float gap = glm::distance(mObject.GetPosition(), target->GetPosition()) - mObject.GetFootprintRadius() - target->GetFootprintRadius();
 		return gap <= range;
 	}

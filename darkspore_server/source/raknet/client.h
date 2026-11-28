@@ -6,6 +6,8 @@
 #include "predefined.h"
 #include "types.h"
 
+#include "game/heroaction.h"
+
 #include <RakPeerInterface.h>
 #include <memory>
 #include <optional>
@@ -41,11 +43,14 @@ enum class GameState : uint32_t {
 
 // RakNet
 namespace RakNet {
-	// A basic attack the client asked for while the swing before it was still going. A held button
-	// asks again before the swing ends; the request waits and is answered when the swing is over.
+	// A request the client sent before it would predict it: a basic while the swing before it was still
+	// going or cooling down (a held button asks again before the swing ends), an active or a squad ability
+	// while the hero was busy. It waits and is answered when the hero is free (Server::AnswerPendingIfReady).
+	// abilityId: what it casts, taken when it came (the player's basic then).
 	struct PendingBasicAttack {
 		ActionCommandData command {};
 		uint64_t expiresAt = 0;
+		uint32_t abilityId = 0;
 	};
 
 	class Client {
@@ -65,8 +70,14 @@ namespace RakNet {
 			SporeNet::UserPtr GetUser() const;
 			void SetUser(const SporeNet::UserPtr& user);
 
-			const std::optional<PendingBasicAttack>& GetPendingBasicAttack() const;
-			void SetPendingBasicAttack(std::optional<PendingBasicAttack> pending);
+			// The hero's own abilities share one slot, as the client's queued request does (0x1438a4c);
+			// a squad ability has its own (0x1438ac0).
+			const std::optional<PendingBasicAttack>& GetPendingBasicAttack(bool squad = false) const;
+			void SetPendingBasicAttack(std::optional<PendingBasicAttack> pending, bool squad = false);
+
+			// The last request answered with type 1, until its commit or its release (game/heroaction.h).
+			const std::optional<Game::HeroAction::BusyWindow>& GetBusyWindow() const;
+			void SetBusyWindow(std::optional<Game::HeroAction::BusyWindow> window);
 
 		private:
 			// Client To Server
@@ -89,6 +100,8 @@ namespace RakNet {
 			GameState mGameState = GameState::Invalid;
 
 			std::optional<PendingBasicAttack> mPendingBasicAttack;
+			std::optional<PendingBasicAttack> mPendingSquadRequest;
+			std::optional<Game::HeroAction::BusyWindow> mBusyWindow;
 
 			friend class Server;
 	};

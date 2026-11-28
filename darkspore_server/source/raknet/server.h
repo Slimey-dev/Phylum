@@ -11,6 +11,7 @@
 
 #include "game/catalyst.h"
 #include "game/modifiermanager.h"
+#include "game/objectivepackets.h"
 
 #include "blaze/types.h"
 
@@ -26,6 +27,7 @@
 #include <mutex>
 #include <vector>
 #include <map>
+#include <set>
 #include <array>
 #include <queue>
 #include <functional>
@@ -122,6 +124,20 @@ namespace RakNet {
 		uint32_t level = 0;
 	};
 
+	// How the level's one-shot state goes: what is sent once and never again (ChainGame, the objective
+	// list and its medals, DirectorState, the chain vote and cash-out, a hero's deploy, an object's create
+	// and delete, a graphics state, a door opening, the DebugPing the server's state changes wait on), so
+	// that one lost datagram left the client stuck: ID_SND_RECEIPT_LOSS is not acted on. Ordered on
+	// channel 0 with ActionCommandResponse, so these keep their order among themselves: a create before
+	// the deploy, DirectorState's boss or the delete that names its object, ObjectivesComplete before
+	// ChainGame 0. Against the unreliable packets nothing changes while nothing is lost: RakNet sends
+	// reliable and unreliable alike from one queue in send order (ReliabilityLayer::Update). After a loss
+	// an unreliable packet sent later can arrive before the resend; one about an object the client does
+	// not have yet is dropped there (INFERRED from the handlers' object lookups, e.g. 0x5392f0), as all of
+	// them were while a lost create was never sent again, and the periodic ones (GameState, the 0x95
+	// partial goals, ObjectUpdate, ObjectiveUpdated) are sent again with the next change.
+	constexpr PacketReliability StateReliability = RELIABLE_ORDERED;
+
 	// Server
 	class Server {
 		public:
@@ -150,11 +166,17 @@ namespace RakNet {
 
 			const auto& GetClients() const { return mClients; }
 
-			void Send(BitStream& stream, const ClientPtr& client);
+			// reliability: how RakNet sends it. Unreliable unless a lost packet would leave the client stuck
+			// (ActionCommandResponse, StateReliability).
+			void Send(BitStream& stream, const ClientPtr& client, PacketReliability reliability = UNRELIABLE_WITH_ACK_RECEIPT);
 
 			// Connects one client with no network and reports what would be sent to it, for checks.
 			using PacketObserver = std::function<void(std::string_view)>;
 			void ConnectOffline(const SporeNet::UserPtr& user, PacketObserver observer);
+			// With it, each packet's bytes after its id (Instance::ObservePacketBytes).
+			using PacketBytesObserver = std::function<void(uint8_t packetId, const std::vector<uint8_t>& bytes)>;
+			// With it, each packet's bytes and whether it goes reliably (Instance::ObservePacketReliability).
+			using PacketReliabilityObserver = std::function<void(uint8_t packetId, const std::vector<uint8_t>& bytes, bool reliable)>;
 			void SendBroadcast(BitStream& stream);
 			
 			// RakNet
@@ -164,9 +186,35 @@ namespace RakNet {
 			void OnHelloPlayerRequest(const ClientPtr& client);
 			void OnPlayerStatusUpdate(const ClientPtr& client);
 			void OnActionCommandMsgs(const ClientPtr& client);
+			// What OnActionCommandMsgs does with a command it has read. abilityId: a request's ability in
+			// place of the player's (the checks drive one with no deck, Instance::DriveActionCommand).
+			void HandleActionCommand(const ClientPtr& client, const Game::ObjectPtr& object, ActionCommandData command, uint32_t abilityId);
 			void UseCharacterAbility(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint64_t expiresAt = 0);
-			void RejectPendingBasicAttack(const ClientPtr& client);
+			// A request for the hero's own ability (type 7): held, sent on a pursuit, refused or accepted.
+			void AnswerAbilityRequest(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t abilityId, uint64_t expiresAt);
+			// A request for a squad ability (type 6): held while the hero is busy, refused or accepted.
+			void AnswerSquadRequest(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t abilityId, uint64_t expiresAt);
+			// The type-1 reply to an accepted request, which the client's prediction of it takes its step,
+			// busy window and cooldown from (game/heroaction.h); returns what the cast is told.
+			Game::HeroAction::CastRequest AcceptRequest(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command,
+				uint32_t abilityId, int32_t rank, uint32_t cooldownMs, bool manual);
+			// squad: the squad ability's slot, not the hero's own (the client keeps one of each, 0x4df800).
+			void HoldBasicAttack(const ClientPtr& client, const ActionCommandData& command, uint32_t abilityId, uint64_t expiresAt, const std::string& cause,
+				bool squad = false);
+			void RejectRequest(const ClientPtr& client, uint8_t sequence, uint32_t objectId, const std::string& cause);
+			void RejectPendingBasicAttack(const ClientPtr& client, bool squad = false);
+			// Answers a held request once the hero is free and it can be paid for, drops one that is out of
+			// date; false while it still waits.
+			bool AnswerPendingIfReady(const ClientPtr& client, bool squad);
 			void UpdatePendingBasicAttacks();
+			// The cast of an accepted request let go of the hero: type 4, and its busy window ends.
+			void ReleaseHeroRequest(const ClientPtr& client, uint32_t objectId, uint8_t sync, const std::string& cause);
+			// A pickup or a touch (types 9 and 11), which the client predicts as a request with predictedId
+			// (PickUpCrystal, the object's interactable ability), and its answer.
+			void AnswerInteraction(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t targetId,
+				uint32_t predictedId);
+			// ACTION lines in the Lua trace (script-live.txt): every command and every answer to it.
+			void TraceAction(const std::string& line);
 			void OnChainPlayerMsgs(const ClientPtr& client);
 			void OnCrystalDragMessage(const ClientPtr& client);
 			void OnLootDropMessage(const ClientPtr& client);
@@ -187,7 +235,7 @@ namespace RakNet {
 			void SendLabsPlayerUpdate(const ClientPtr& client, const Game::PlayerPtr& player);
 
 			void SendObjectCreate(const ClientPtr& client, const Game::ObjectPtr& object);
-			void SendObjectUpdate(const ClientPtr& client, const Game::ObjectPtr& object);
+			void SendObjectUpdate(const ClientPtr& client, const Game::ObjectPtr& object, PacketReliability reliability = UNRELIABLE_WITH_ACK_RECEIPT);
 			void SendObjectDelete(const ClientPtr& client, const Game::ObjectPtr& object);
 			void SendObjectDelete(const ClientPtr& client, const std::vector<Game::ObjectPtr>& objects);
 
@@ -197,7 +245,8 @@ namespace RakNet {
 			// Answers a cast with "pursue": the client walks the hero to its target, then sends the cast again.
 			void SendActionReject(const ClientPtr& client, uint8_t sequence, uint32_t objectId);
 			void SendActionPursuit(const ClientPtr& client, uint8_t sequence, uint32_t objectId);
-			void SendActionCommandResponse(const ClientPtr& client, const AbilityCommandResponse& data, uint8_t sequence);
+			void SendActionAccepted(const ClientPtr& client, const Game::HeroAction::Accepted& reply);
+			void SendActionRelease(const ClientPtr& client, uint8_t sequence);
 			void SendObjectJump(
 				const ClientPtr& client, const Game::ObjectPtr& object, const glm::vec3& destination, const glm::vec3& direction,
 				float speed, float minJumpHeight, float maxJumpHeight, float rangeToHitMaxJumpHeight
@@ -223,23 +272,27 @@ namespace RakNet {
 			void SendModifierCreated(const ClientPtr& client, const Game::ObjectPtr& object, const Game::ModifierInstance& modifier);
 			void SendModifierUpdated(const ClientPtr& client, const Game::ObjectPtr& object, uint32_t modifierId, uint64_t timestamp, uint32_t stackCount, bool bind);
 			void SendModifierDeleted(const ClientPtr& client, const Game::ObjectPtr& object, uint32_t modifierId);
-			void SendAnimationState(const ClientPtr& client, const Game::ObjectPtr& object, uint32_t state, uint64_t timestamp, bool overlay, float scale);
+			void SendAnimationState(const ClientPtr& client, const Game::ObjectPtr& object, uint32_t state, uint64_t timestamp, bool overlay, float scale, uint32_t gate);
 			void SendObjectGfxState(const ClientPtr& client, const Game::ObjectPtr& object, uint32_t state, uint64_t timestamp);
 			void SendGamePrepareForStart(const ClientPtr& client);
 			void SendGameStart(const ClientPtr& client);
 			void SendArenaGameMessages(const ClientPtr& client);
 			void SendChainVoteMessages(const ClientPtr& client, uint8_t value);
 			void SendChainCashOutMessages(const ClientPtr& client, uint8_t value);
-			void SendObjectivesInitForLevel(const ClientPtr& client);
-			void SendObjectiveUpdate(const ClientPtr& client, uint8_t id, uint32_t voiceover);
-			void SendObjectivesComplete(const ClientPtr& client);
-			void SendObjectiveAdd(const ClientPtr& client, const Objective& objective);
-			void SendDirectorState(const ClientPtr& client, const cAIDirector& director);
+			// The objective packets, with the bytes game/objectivepackets.h builds from the client's readers.
+			void SendObjectivesInitForLevel(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records);
+			void SendObjectiveUpdate(const ClientPtr& client, const Game::ObjectiveUpdate& update);
+			void SendObjectivesComplete(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records);
+			void SendObjectiveAdd(const ClientPtr& client, const Game::ObjectiveRecord& record);
+			// payload is Game::EncodeDirectorState's: the field mask and the fields it names.
+			void SendDirectorState(const ClientPtr& client, const std::vector<uint8_t>& payload);
 			void SendPartyMergeComplete(const ClientPtr& client);
 			void SendReloadLevel(const ClientPtr& client);
 			void SendCrystalMessage(const ClientPtr& client, uint8_t moveType, uint32_t slot, uint32_t newSlot, const Game::Catalyst& catalyst);
 
-			void SendQuickGame(const ClientPtr& client);
+			// subtype 0 fades the client from a level to the spaceship (Dungeon handler 0x451040); any
+			// other is drained there.
+			void SendQuickGame(const ClientPtr& client, uint8_t subtype = 1);
 			void SendChainGame(const ClientPtr& client, uint8_t state);
 			void SendJuggernautGame(const ClientPtr& client);
 			void SendKillRaceGame(const ClientPtr& client);
@@ -255,6 +308,13 @@ namespace RakNet {
 
 			std::map<SystemAddress, ClientPtr> mClients;
 			PacketObserver mPacketObserver;
+			PacketBytesObserver mPacketBytesObserver;
+			PacketReliabilityObserver mPacketReliabilityObserver;
+
+			// When the chain vote's countdown ends, on the game clock (SendChainVoteMessages subtype 1).
+			uint64_t mVoteDeadlineMs = 0;
+			// The clients that got the cash-out data since they last chose to cash out (sent once).
+			std::set<uint8_t> mCashOutSent;
 
 			// Thread
 			std::thread mThread;

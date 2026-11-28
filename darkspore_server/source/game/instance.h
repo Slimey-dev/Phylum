@@ -23,9 +23,15 @@
 #include <functional>
 
 #include "castpursuit.h"
+#include "heroaction.h"
 #include "director.h"
 #include "directorspawner.h"
+#include "killtally.h"
+#include "levelclock.h"
+#include "levelend.h"
+#include "objectivepackets.h"
 #include "recentdamage.h"
+#include "squadstate.h"
 
 // Game
 namespace Game {
@@ -117,6 +123,10 @@ namespace Game {
 	class Ability;
 	class AbilityEventDelivery;
 	struct DamageReport;
+	class LevelObjectives;
+	class LevelExit;
+	class LevelEncounters;
+	struct DirectorStateFields;
 
 	// Instance
 	class Instance {
@@ -133,10 +143,25 @@ namespace Game {
 			// Objects and scripts with no network, which is all a check needs.
 			void CreateWorld();
 			void StartOffline(const SporeNet::UserPtr& user, std::function<void(std::string_view)> observer);
+			// For the checks, with StartOffline: each packet's bytes after its id, as the client reads them.
+			void ObservePacketBytes(std::function<void(uint8_t packetId, const std::vector<uint8_t>& bytes)> observer);
+			// For the checks, with StartOffline: each packet with whether it would go reliably (Server::Send).
+			void ObservePacketReliability(std::function<void(uint8_t packetId, const std::vector<uint8_t>& bytes, bool reliable)> observer);
+			// For the checks: a player's action command from the offline client (StartOffline), for this
+			// hero, as OnActionCommandMsgs handles it. A request (7, 8) casts abilityId, which the server
+			// would take from the player's deck.
+			void DriveActionCommand(const ObjectPtr& hero, const RakNet::ActionCommandData& command, uint32_t abilityId);
+			// For the checks: what the server loop does for held requests after each update.
+			void UpdateHeldRequests();
 			void Stop();
 
 			bool IsLevelLoaded() const;
 			bool LoadLevel();
+			// The level's navmesh, which NPC walks and the nLocomotion queries plan on (docs/sync.md);
+			// nullptr when the level has none (NPCs then walk straight lines). SetNavMesh replaces it,
+			// for a self-check on a real level's mesh.
+			const NavMesh* GetNavMesh() const;
+			void SetNavMesh(std::shared_ptr<const NavMesh> mesh);
 			// The level's DirectorClass entries with their nouns and challenge values looked up. An
 			// entry whose noun the server does not have is left out.
 			std::vector<DirectorClassEntry> GetDirectorEntries(const std::vector<DirectorClass>& classes) const;
@@ -145,8 +170,22 @@ namespace Game {
 			void BuildDirectorSpawner();
 			// Spawns what the director's points give for where the heroes are now.
 			void UpdateDirector();
+			// The hordes and the boss fight (LevelEncounters), every tick while DIRECTOR_ENCOUNTERS is on,
+			// then any DirectorState change to the clients.
+			void UpdateEncounters();
+			LevelEncounters* GetEncounters();
+			// DirectorState as the clients should have it now (all zero at the level's start).
+			const DirectorStateFields& GetDirectorState() const;
+			// The level's boss fight is over: its leader is dead and its waves are gone (LevelEncounters,
+			// once). The boss is then dead (OnBossDead): DirectorState's mbBossComplete makes the client
+			// offer RETURN TO SHIP, and the exit's BossDead condition holds, so LevelExitPoint's BeamOut
+			// ends the level. A boss a script named that still lives (SetBossId) ends it instead.
+			void OnBossDefeated(uint32_t bossId);
 			// TEST_ENEMIES_AT_SPAWN: the level's special enemies around the player's spawn point, for testing.
 			void SpawnTestEnemies(const PlayerPtr& player);
+			// One markerset of each variant group, picked by weight as the client's 0x9d6340 does, and
+			// every markerset of group "none". Once per game; the obelisks and the director use it.
+			const std::vector<std::string>& ChooseMarkersets();
 
 			MarkerPtr GetMarker(uint32_t id) const;
 
@@ -201,7 +240,59 @@ namespace Game {
 			auto& GetInfo() { return mData; }
 			const auto& GetInfo() const { return mData; }
 
-			const auto& GetObjectives() const { return mObjectives; }
+			// The level's objectives (docs/objectives.md). Null outside a world.
+			LevelObjectives* GetLevelObjectives() { return mLevelObjectives.get(); }
+			// What a client arriving in the level gets in ObjectivesInitForLevel: empty while the
+			// objectives are switched off or not started.
+			std::vector<ObjectiveRecord> GetObjectiveRecords() const;
+			// GameState's objective time: ms since the level started, frozen once it is complete.
+			uint64_t GetObjectiveTimeMs() const;
+			// The level starts with the first GameStart.
+			void StartLevelClock();
+			// Sends a script's ObjectiveUpdated to every client.
+			void SendObjectiveUpdate(const ObjectiveUpdate& update);
+			// Starts these objectives, by registered name, in this order (the level's choice, or a check's).
+			void StartObjectives(const std::vector<std::string>& names);
+			// The level's way out. Null outside a world.
+			LevelExit* GetLevelExit() { return mLevelExit.get(); }
+
+			// The director's spawns that count for kill percent (DefeatAllMonsters). Hordes and the
+			// boss must not be added (the client leaves them out, 0x9fadc0).
+			KillTally& GetKillTally() { return mKillTally; }
+			const KillTally& GetKillTally() const { return mKillTally; }
+
+			// The boss of the level. OnBossDefeated, its death once a script named it, or OnBossDead opens
+			// the level's exit.
+			BossState& GetBoss() { return mBoss; }
+			const BossState& GetBoss() const { return mBoss; }
+			// nGameDirector.SetBossId (boss scripts call it): the level ends when that object dies. Also
+			// DirectorState's mBossId. A horde's leader is not set here: its fight ends in OnBossDefeated.
+			void SetBossId(uint32_t id);
+			// The boss died: the director's boss complete flag, which DirectorState takes to every client
+			// on the next update (UpdateEncounters). The exit's BossDead condition holds from now on.
+			// Once; later calls do nothing.
+			void OnBossDead();
+
+			// The boss alive and the level being played again, with no vote pending. The self-check plays
+			// more than one level's end in one instance. The next level (stage 4) needs this too, and more:
+			// the objectives, the clock and the heroes BeamOutModifier hid.
+			void ResetLevelEnd();
+			// nGameSimulator.LevelComplete (server-only in the original): once per level, the clock stops,
+			// the objectives are scored and sent, and every client goes on to the chain vote.
+			void CompleteLevel();
+			const LevelEnd& GetLevelEnd() const { return mLevelEnd; }
+			// The last hero death, for the resurrect orbs of the death drop (director+0x498, 0x9faf90).
+			uint64_t GetLastHeroDeathMs() const { return mLastHeroDeathMs; }
+
+			// A player's squad as the client judges it (living heroes, swap admission).
+			SquadState GetSquadState(const PlayerPtr& player) const;
+			// A swap the player asked for: refused where the client would refuse it (0x9c2b30).
+			void RequestSwap(const PlayerPtr& player, uint32_t creatureIndex);
+			// nGameObject.UndeployPlayerObject (0xa03b10): the hero leaves the world (beam-out).
+			void UndeployHero(const ObjectPtr& object);
+			// nPlayer.PickUpResurrectOrb (0xa082c0): each player's first dead hero comes back with a
+			// share of its health. Answers whether any did.
+			bool PickUpResurrectOrb(uint32_t orbId);
 
 			void AddServerTask(std::function<void(void)> task);
 			void AddClientTask(uint8_t id, RakNet::PacketID packet);
@@ -209,9 +300,14 @@ namespace Game {
 			// Events
 			void OnObjectCreate(const ObjectPtr& object);
 			void OnObjectDestroy(const ObjectPtr& object);
-			void OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback);
+			// killerId: who dealt the killing blow, 0 when not known (a script's KillObject).
+			void OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId = 0);
 
 			void OnPlayerStart(const PlayerPtr& player);
+			// OnPlayerStart's end: the objectives, every object and the squad, sent to the player's client.
+			void SendWorldTo(const PlayerPtr& player);
+			// The self-check loads the scripts itself, without OnPlayerStart. While set, passives start as in a game.
+			void SetScriptsReady(bool ready);
 
 			uint32_t AddTask(uint32_t delay, std::function<void(uint32_t)> task);
 			void CancelTask(uint32_t id);
@@ -221,9 +317,12 @@ namespace Game {
 			bool Update();
 
 			// A player's own walk (the client already moves its hero), or a move the server gives,
-			// such as a script's charge, which the client must be told to make.
+			// such as a script's charge, which the client must be told to make. An NPC's walk is
+			// followed on the server and streamed to the clients (docs/sync.md). cause names what
+			// stopped or teleported it, for the trace.
 			enum class MoveOrigin { Server, Player };
-			void MoveObject(const ObjectPtr& object, const Locomotion& locomotionData, MoveOrigin origin = MoveOrigin::Server);
+			void MoveObject(const ObjectPtr& object, const Locomotion& locomotionData, MoveOrigin origin = MoveOrigin::Server,
+				std::string_view cause = {});
 			// While an object's moves are held, MoveObject still updates the server's state for it
 			// but sends the clients nothing. For a move that another replaces in the same tick: a
 			// stop sent before a walk teleported the pet to the server's guess of where it was.
@@ -238,10 +337,12 @@ namespace Game {
 			// The answer to a hero's cast: whether it runs, and the cooldown the reply shows.
 			// An ability with no script costs nothing and shows unscriptedCooldownMs.
 			// waits: refused only until the cast before it ends (its cooldown or its unpaid swing).
+			// manual: the cooldown is paid later, at the script's PayCooldownAndMana (its hit).
 			struct CastAnswer {
 				bool allowed = false;
 				uint32_t cooldownMs = 0;
 				bool waits = false;
+				bool manual = false;
 			};
 			CastAnswer PayForCast(const ObjectPtr& object, uint32_t abilityId, int32_t rank, uint32_t unscriptedCooldownMs);
 
@@ -257,14 +358,31 @@ namespace Game {
 			void TraceFootprint(const ObjectPtr& object) const;
 			void TraceReach(const ObjectPtr& caster, const ObjectPtr& target, uint32_t abilityId, float range) const;
 
-			// Runs the ability's script. PayForCast decides first whether it may.
-			bool UseAbility(const ObjectPtr& object, const RakNet::CombatData& combatData);
-			// Turns a player's hero toward what it casts at (see UseAbility).
+			// Runs the ability's script. PayForCast decides first whether it may. request: the player's
+			// request it answers (the step the client predicted and the request's sync), already answered.
+			bool UseAbility(const ObjectPtr& object, const RakNet::CombatData& combatData,
+				const std::optional<HeroAction::CastRequest>& request = std::nullopt);
+			// Turns a player's hero toward what it casts at (see UseAbility), sent at once, right after the reply.
 			void FaceCast(const ObjectPtr& caster, const ObjectPtr& target, const glm::vec3& cursor);
+			// A player's request cast let go of its hero (its end, or nAbility.ReleaseAgent): the type-4
+			// release to the hero's player, and the end of its busy window there (game/heroaction.h).
+			void ReleaseHeroRequest(uint32_t objectId, uint8_t sync, const std::string& cause);
+			// A player's request whose cast ended without paying: for a manual ability, the client is sent the
+			// cooldown it really has (none), in place of the one the reply announced (HeroAction::MakeReplyTimes).
+			void EndUnpaidRequest(uint32_t objectId, uint32_t abilityId, int32_t rank);
 			void WeaponAttack(const ObjectPtr& attacker, uint32_t targetId, uint32_t abilityId, const std::tuple<float, float>& damageRange);
 			void SwapCharacter(const PlayerPtr& player, uint32_t creatureIndex);
-			void InteractWithObject(const PlayerPtr& player, uint32_t objectId);
+			// The ability InteractWithObject casts with hero as its agent (an obelisk's), 0 when it casts none:
+			// loot and crystals are the server's own pickup, and a dead hero touches nothing.
+			uint32_t GetInteractionAbility(const ObjectPtr& hero, uint32_t objectId) const;
+			// hero: the hero the player's command is for. request: the request the cast answers, already
+			// answered (Server::AnswerInteraction), so that its release reaches the client.
+			void InteractWithObject(const PlayerPtr& player, const ObjectPtr& hero, uint32_t objectId,
+				const std::optional<HeroAction::CastRequest>& request = std::nullopt);
 			void CancelAction(const PlayerPtr& player, const ObjectPtr& object);
+			// A held or repeating basic attack ended on the client (action command type 10): the chase for a
+			// cast is forgotten; the cast under way plays on, as it does there.
+			void EndHeldInput(const ObjectPtr& object);
 
 			// Loot
 			void DropLoot(const PlayerPtr& player, uint64_t lootInstanceId);
@@ -287,8 +405,11 @@ namespace Game {
 			void SendPendingCreates();
 			void SendObjectDelete(const ObjectPtr& object);
 			void SendObjectDelete(const std::vector<ObjectPtr>& objects);
-			void SendObjectUpdate(const ObjectPtr& object);
-			void SendAnimationState(const ObjectPtr& object, uint32_t state, bool overlay = false, float scale = 1.f);
+			// reliable: for a change that is sent once and that the level waits on (a door opening).
+			void SendObjectUpdate(const ObjectPtr& object, bool reliable = false);
+			// gate: the sync byte of the player's request whose predicted animation this is (0x53a1f0 skips
+			// it for the hero's own client), 0 for any other. Stamped with the real clock.
+			void SendAnimationState(const ObjectPtr& object, uint32_t state, bool overlay = false, float scale = 1.f, uint32_t gate = 0);
 			void SendObjectGfxState(const ObjectPtr& object, uint32_t state);
 			void SendServerEvent(const ServerEventBase& serverEvent);
 			void SendServerEvent(const PlayerPtr& player, const ServerEventBase& serverEvent);
@@ -304,6 +425,36 @@ namespace Game {
 			void PickupLoot(const PlayerPtr& player, const ObjectPtr& object);
 			void PickupCatalyst(const PlayerPtr& player, const ObjectPtr& object);
 
+			// An NPC walker's command that is not a stop (IsNpcWalker): a walk the server follows, sent
+			// once as ObjectPlayerMove and then only as partial goals, or a turn or push that ends the
+			// walk where the server has it. asked: something asked for it now (MoveObject), rather than
+			// the update finding the locomotion changed, which waits out a turn sent just before.
+			void MoveWalker(const ObjectPtr& object, bool held, bool asked);
+			// ObjectPlayerMove to every client, remembered as the walker's last command.
+			void SendWalkerCommand(const ObjectPtr& object, const Locomotion& locomotion);
+			// LocomotionDataUnreliableUpdate: the point the clients walk the walker to (0x539810).
+			void SendPartialGoal(const ObjectPtr& object, const glm::vec3& point);
+			// Each update: the partial goals that are due for walking NPCs (WalkSends), and their POS lines.
+			void UpdateWalkers();
+			// Starts an NPC's walk along the navmesh from where it is toward `goal`, stopping `stop` short
+			// (PlanWalk), and traces how it was planned. Gives whether a walk was under way before.
+			bool PlanWalkerWalk(const ObjectPtr& object, const glm::vec3& goal, float stop);
+			// The level's objectives, chosen and started once per game (docs/objectives.md).
+			void StartLevelObjectives();
+			// What the level's end needs each update: the exit, the squad wipe, a dead hero's swap.
+			void UpdateLevelEnd();
+			// RETURN TO SHIP (PlayerStatusUpdate 0x20) with LEVEL_END on: once the boss is dead, the
+			// player's living hero beams out where it stands (ReturnToShip).
+			void BeamOutAtLevelEnd(const PlayerPtr& player);
+			// Every hero of every player is dead: the clients go to Game Over.
+			void FailLevel();
+			// A hero died (objective events are raised for every death).
+			void OnHeroDeath(const ObjectPtr& hero);
+			// Whether any player has a hero alive.
+			bool AnyHeroAlive() const;
+			// The player whose hero this is, or owns it (a pet, a shot); 0xFF for none.
+			uint8_t PlayerOf(uint32_t objectId) const;
+
 		private:
 			std::unique_ptr<RakNet::Server> mServer;
 			std::unique_ptr<ObjectManager> mObjectManager;
@@ -313,6 +464,7 @@ namespace Game {
 			std::unique_ptr<AbilityEventDelivery> mEventDelivery;
 			std::unique_ptr<DamageEvents> mDamageEvents;
 			std::unique_ptr<ActionEvents> mActionEvents;
+			std::unique_ptr<LevelEncounters> mEncounters;
 			RecentDamage mRecentDamage;
 			CastPursuit mCastPursuit;
 
@@ -325,7 +477,6 @@ namespace Game {
 			// Objects whose moves are held (MoveHold); one entry per hold, so holds may nest.
 			std::vector<uint32_t> mHeldMoves;
 
-			std::vector<RakNet::Objective> mObjectives;
 			std::vector<ObjectPtr> mObjects;
 			std::vector<glm::vec3> mPlayerSpawnpoints;
 
@@ -341,6 +492,7 @@ namespace Game {
 			uint64_t mGameTimeLua = 0;
 
 			Level mLevel {};
+			std::shared_ptr<const NavMesh> mNavMesh;
 
 			bool mScriptsReady = false;
 			bool mGameStarted = false;
@@ -355,9 +507,38 @@ namespace Game {
 			DefaultDirectorRandom mDirectorRandom;
 			DirectorPool mDirectorPool {};
 			DirectorSpawner mDirectorSpawner;
+			// The markersets the director chose for this run: every one of group "none" and one of each
+			// other group (ChooseMarkersets).
+			std::vector<std::string> mChosenMarkersets;
 			uint32_t mDirectorDifficulty = 1;
 			bool mDirectorBuilt = false;
 			uint64_t mDirectorTime = 0;
+
+			// The level's objectives, its clock, and how it ends (docs/objectives.md).
+			std::unique_ptr<LevelObjectives> mLevelObjectives;
+			std::unique_ptr<LevelExit> mLevelExit;
+			LevelClock mLevelClock;
+			LevelEnd mLevelEnd;
+			BossState mBoss;
+			KillTally mKillTally;
+			bool mObjectivesStarted = false;
+			bool mLevelExitCreated = false;
+			uint64_t mLastHeroDeathMs = 0;
+			// When the deployed hero of each player died, for the swap fallback.
+			std::map<uint8_t, uint64_t> mDeadHeroSince;
+			// A player whose hero is dead gets a living one after this long if it asks for none
+			// (INFERRED: whether the client sends that swap is not settled).
+			static constexpr uint64_t deadHeroSwapMs = 10'000;
+			// After LevelComplete, a DebugPing has the client, by then in the vote, ask for the vote's
+			// data. The fade to the vote takes 1 s (0x4ef8b0(2, 1.0)).
+			static constexpr uint64_t votePingDelayMs = 1500;
+			uint64_t mVotePingAtMs = 0;
+			// The players whose hero RETURN TO SHIP took out, and when LevelComplete follows.
+			ReturnToShip mReturnToShip;
+			// The resurrect orb's "full" message goes out at most every 2 s (sim+0x39ea0, 0x9bce10).
+			uint64_t mResurrectOrbFullMs = 0;
+			// Kills and damage per player, for the vote's end-of-level panel (ChainVoteData).
+			std::array<RakNet::PlanetData, 4> mLevelResults {};
 
 			friend class GameManager;
 	};

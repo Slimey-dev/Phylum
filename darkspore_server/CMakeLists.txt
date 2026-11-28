@@ -163,10 +163,23 @@ add_executable(recap_tests
     tests/runningcasts_test.cpp
     tests/projectilepasslist_test.cpp
     tests/walktimer_test.cpp
+    tests/pursuit_test.cpp
+    tests/walksends_test.cpp
     tests/effectlist_test.cpp
     tests/director_test.cpp
     tests/directorspawner_test.cpp
     tests/navmesh_test.cpp
+    tests/navigation_test.cpp
+    tests/heroaction_test.cpp
+    tests/objectivepackets_test.cpp
+    tests/objectivesystem_test.cpp
+    tests/levelend_test.cpp
+    tests/squadstate_test.cpp
+    tests/directorstate_test.cpp
+    tests/leveltriggers_test.cpp
+    tests/hordeencounter_test.cpp
+    tests/hordegroup_test.cpp
+    tests/assetid_test.cpp
     source/game/scriptsource.cpp
     source/game/scriptgaps.cpp
     source/game/projectilesweep.cpp
@@ -200,11 +213,24 @@ add_executable(recap_tests
     source/game/aibrain.cpp
     source/game/runningcasts.cpp
     source/game/navmesh.cpp
+    source/game/navigation.cpp
     source/game/projectilepasslist.cpp
     source/game/walktimer.cpp
+    source/game/pursuit.cpp
+    source/game/walksends.cpp
     source/game/effectlist.cpp
     source/game/director.cpp
     source/game/directorspawner.cpp
+    source/game/heroaction.cpp
+    source/game/objectivepackets.cpp
+    source/game/objectivesystem.cpp
+    source/game/squadstate.cpp
+    source/game/directorstate.cpp
+    source/game/directortuning.cpp
+    source/game/hashednames.cpp
+    source/game/leveltriggers.cpp
+    source/game/levelevents.cpp
+    source/game/hordeencounter.cpp
     source/utils/casepath.cpp
     source/game/level.cpp
     source/game/collision.cpp

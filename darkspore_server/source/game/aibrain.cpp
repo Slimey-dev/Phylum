@@ -109,7 +109,10 @@ namespace Game {
 		return secondaryStart ? profile.secondaryFirstAggroAbility : profile.firstAggroAbility;
 	}
 
-	uint32_t FirstAlertAbilityFor(const BrainProfile& profile, uint32_t overrideAbility) {
-		return overrideAbility != 0 ? overrideAbility : profile.firstAlertAbility;
+	uint32_t FirstAlertAbilityFor(const BrainProfile& profile, bool secondaryStart, uint32_t overrideAbility) {
+		if (overrideAbility != 0) {
+			return overrideAbility;
+		}
+		return secondaryStart ? profile.secondaryFirstAggroAbility : profile.firstAlertAbility;
 	}
 }

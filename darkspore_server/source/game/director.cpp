@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <utility>
 
 // Game
@@ -26,6 +27,25 @@ namespace Game {
 
 		// What "no limit" on specials is in 0x9fd660 (the float at 0x1025090).
 		constexpr float unlimitedSpecials = 99.f;
+
+		// Horde groups, 0x9fdd50, with the same prop file's values (stored by 0x9cf190 at
+		// 0x9d0d45-0x9d0e2f; the exe's own defaults differ and are given in brackets).
+		constexpr float hordeDifficultyCapChance = 0.2f; // 0x14cb10c, prop d496f904 [0.3]
+		constexpr float hordeTwoSpecialsChance = 0.05f; // 0x14cb108, prop 7ada01b8 [0.2]
+		constexpr float hordeOneSpecialChance = 0.35f; // 0x14cb104, prop 0cbe627a [0.4]
+		constexpr uint32_t hordeTwoSpecialsBelow = 9; // 0x14cb110, prop 0bfc355e
+		constexpr uint32_t hordeThreeSpecialsBelow = 21; // 0x14cb114, prop d2d6eaf8 [20]
+		constexpr uint32_t hordeFourSpecialsBelow = 33; // 0x14cb118, prop 31aff984 [30]
+		constexpr int32_t hordeSectionSpecials = 3; // 0x14cb11c, prop a7247820: then the level's
+		constexpr int32_t hordeOwnMinions = 7; // 0x14cb120, prop 69f62791
+		constexpr int32_t hordeNeighbourMinions = 13; // 0x14cb124, prop 394bd60b [12]: then the level's
+		// The neighbour section is the one below on a roll under this (0xfd2898), else the one above.
+		constexpr float hordeLowerNeighbourChance = 0.5f;
+		// The sections whose specials a horde draws from: Below(3), so A, B or C.
+		constexpr uint32_t hordeSpecialSections = 3;
+
+		// Boss levels: the fourth of each planet (INFERRED, see IsBossDifficulty).
+		constexpr uint32_t levelsPerPlanet = 4;
 
 		// AllocateSections gives sections A, B and C nothing unless the tier has more than two buckets.
 		constexpr size_t minTierBuckets = 3;
@@ -442,6 +462,171 @@ namespace Game {
 			}
 		}
 		return 0;
+	}
+
+	// BuildHordeGroup
+	std::vector<uint32_t> BuildHordeGroup(const DirectorPool& pool, uint32_t section, int32_t budget,
+		uint32_t difficulty, DirectorRandom& random, const std::vector<DirectorClassEntry>& levelAssetMinions
+	) {
+		const DirectorSection& level = pool.sections[directorLevelSection];
+		const auto hordeLegal = [](const std::vector<DirectorEnemy>& types) {
+			std::vector<DirectorEnemy> legal;
+			std::ranges::copy_if(types, std::back_inserter(legal), [](const DirectorEnemy& type) { return type.hordeLegal; });
+			return legal;
+		};
+
+		// The client preloads the level pool's six nouns and no other (ChainVoteData). A noun from the
+		// asset lists outside them may not show on the client, or crash it as hand-placed minions did,
+		// so only those are kept. Phylum's: the client takes every entry in range.
+		const auto preloaded = [&level](uint32_t noun) {
+			const auto is = [noun](const DirectorEnemy& type) { return type.noun == noun; };
+			return std::ranges::any_of(level.minions, is) || std::ranges::any_of(level.specials, is);
+		};
+
+		// 0x9fcb60 with list kind 0 and hordeLegalOnly: a section's minions, or past the four sections
+		// the level's asset lists. The pool was built for one difficulty, so only the asset lists are
+		// checked against it here.
+		const auto sectionMinions = [&](int32_t from) {
+			if (from >= 0 && from < static_cast<int32_t>(directorSectionCount)) {
+				return hordeLegal(pool.sections[from].minions);
+			}
+
+			std::vector<DirectorEnemy> types;
+			for (const auto& entry : levelAssetMinions) {
+				if (InRange(entry, difficulty) && entry.hordeLegal && preloaded(entry.noun)) {
+					types.push_back(ToEnemy(entry));
+				}
+			}
+			return types;
+		};
+
+		const auto own = static_cast<int32_t>(std::min(section, directorLevelSection));
+		std::vector<DirectorEnemy> ownMinions = sectionMinions(own);
+		std::vector<DirectorEnemy> levelMinions = hordeLegal(level.minions);
+
+		// One section either side: below wraps from A to C and above from C to A, but the level
+		// (3) goes up to 4, which is no section.
+		int32_t neighbour = random.Unit() < hordeLowerNeighbourChance ? own - 1 : own + 1;
+		if (neighbour == 3) {
+			neighbour = 0;
+		} else if (neighbour == -1) {
+			neighbour = 2;
+		}
+		std::vector<DirectorEnemy> nearMinions = sectionMinions(neighbour);
+		nearMinions.insert(nearMinions.end(), ownMinions.begin(), ownMinions.end());
+
+		const uint32_t specialSection = random.Below(hordeSpecialSections);
+		std::vector<DirectorEnemy> sectionSpecials = hordeLegal(pool.sections[specialSection].specials);
+		std::vector<DirectorEnemy> levelSpecials = hordeLegal(level.specials);
+
+		// 0x9fdcc0: the list if it has types, else the level's, else the level's refilled with
+		// every type it has, horde legal or not.
+		const auto orLevel = [&](std::vector<DirectorEnemy>& list) {
+			if (!list.empty()) {
+				return &list;
+			}
+			if (levelMinions.empty()) {
+				levelMinions = level.minions;
+			}
+			return &levelMinions;
+		};
+		std::vector<DirectorEnemy>* minions = orLevel(ownMinions);
+
+		// How many specials the group may have
+		float maxSpecials = 0;
+		const float specialsRoll = random.Unit();
+		if (specialsRoll < hordeDifficultyCapChance) {
+			if (difficulty < hordeTwoSpecialsBelow) {
+				maxSpecials = 2;
+			} else if (difficulty < hordeThreeSpecialsBelow) {
+				maxSpecials = 3;
+			} else if (difficulty < hordeFourSpecialsBelow) {
+				maxSpecials = 4;
+			} else {
+				maxSpecials = unlimitedSpecials;
+			}
+		} else if (specialsRoll < hordeTwoSpecialsChance + hordeDifficultyCapChance) {
+			maxSpecials = 2;
+		} else if (specialsRoll < hordeOneSpecialChance + hordeTwoSpecialsChance + hordeDifficultyCapChance) {
+			maxSpecials = 1;
+		} else {
+			// None: the client empties the section's specials
+			sectionSpecials.clear();
+		}
+
+		DirectorGroup group(budget);
+		int32_t minionsAdded = 0;
+		int32_t specialsAdded = 0;
+		std::vector<DirectorEnemy>* specials = &sectionSpecials;
+		while (!group.IsFull() && !group.IsBudgetSpent() && !minions->empty()) {
+			// The client rolls a number here and never uses it (0x9fe0f4)
+			random.Unit();
+
+			if (specialsAdded >= hordeSectionSpecials) {
+				specials = &levelSpecials;
+			}
+			if (minionsAdded < hordeOwnMinions) {
+				minions = orLevel(ownMinions);
+			} else if (minionsAdded < hordeNeighbourMinions) {
+				minions = orLevel(nearMinions);
+			} else {
+				minions = orLevel(levelMinions);
+			}
+
+			// Specials first, while the cap allows
+			if (!specials->empty() && maxSpecials > static_cast<float>(specialsAdded)) {
+				if (group.Add(*specials, random)) {
+					++specialsAdded;
+				}
+			} else if (!minions->empty() && group.Add(*minions, random)) {
+				++minionsAdded;
+			}
+		}
+		return group.GetNouns();
+	}
+
+	// PickDirectorClass
+	uint32_t PickDirectorClass(const std::vector<const std::vector<DirectorClassEntry>*>& lists, uint32_t difficulty,
+		DirectorRandom& random
+	) {
+		std::vector<DirectorEnemy> candidates;
+		for (const auto* list : lists) {
+			for (const auto& entry : *list) {
+				if (entry.noun != 0 && InRange(entry, difficulty)) {
+					candidates.push_back(ToEnemy(entry));
+				}
+			}
+		}
+		if (candidates.empty()) {
+			return 0;
+		}
+
+		Shuffle(candidates, random);
+		return candidates.front().noun;
+	}
+
+	// PickBoss
+	uint32_t PickBoss(const std::vector<DirectorClassEntry>& levelBosses, const std::vector<DirectorClassEntry>& planetBosses,
+		uint32_t difficulty, DirectorRandom& random
+	) {
+		return PickDirectorClass({ &levelBosses, &planetBosses }, difficulty, random);
+	}
+
+	// PickCaptain
+	uint32_t PickCaptain(const std::vector<DirectorClassEntry>& levelCaptains, uint32_t difficulty, DirectorRandom& random) {
+		return PickDirectorClass({ &levelCaptains }, difficulty, random);
+	}
+
+	// IsBossDifficulty
+	bool IsBossDifficulty(uint32_t difficulty) {
+		return difficulty > 0 && difficulty % levelsPerPlanet == 0;
+	}
+
+	// FinalEncounterNoun
+	uint32_t FinalEncounterNoun(uint32_t difficulty, uint32_t boss, uint32_t captain) {
+		const uint32_t first = IsBossDifficulty(difficulty) ? boss : captain;
+		const uint32_t other = IsBossDifficulty(difficulty) ? captain : boss;
+		return first != 0 ? first : other;
 	}
 
 	// RollWanderHit

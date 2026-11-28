@@ -40,6 +40,37 @@ namespace Game {
 		// true lets the AI director spawn the level's enemies from its wander and spike points
 		// (docs/director.md). false spawns none, apart from TEST_ENEMIES_AT_SPAWN.
 		CONFIG_DIRECTOR_SPAWNS,
+		// true runs the level's objectives from the game's scripts and sends them to the client
+		// (ObjectivesInitForLevel, ObjectiveUpdated, ObjectivesComplete, the HUD clock in GameState),
+		// and touching an obelisk runs its own ability. false sends no objective at all
+		// (docs/objectives.md).
+		CONFIG_LEVEL_OBJECTIVES,
+		// true ends the level from the game's rules: the boss's death opens the exit (LevelExitPoint's
+		// BeamOut), the client's RETURN TO SHIP button beams the hero out as the exit does,
+		// LevelComplete sends ChainGame 0 to the chain vote, and the cash-out screen gets its data.
+		// false keeps the old stand-in: RETURN TO SHIP shows the vote screen with fixed medals. Either
+		// way the boss must die first: with DIRECTOR_ENCOUNTERS off nothing kills it, so only
+		// TEST_EXIT_OPEN (which needs this on) lets the level end.
+		CONFIG_LEVEL_END,
+		// true makes a dead squad lose the level (ChainGame 1, the Game Over panel), refuses swaps the
+		// client refuses, and swaps in a living hero when a dead one's player picks none.
+		CONFIG_SQUAD_DEATH,
+		// true counts the boss as dead from the level's start, so the exit's beam-out circle is there at
+		// once (1-1: by the boss arena), for testing the level's end before the boss is built.
+		CONFIG_TEST_EXIT_OPEN,
+		// true runs the level's hordes and its boss fight (docs/director.md): the horde triggers, their
+		// doors (networked objects the client is sent at level start), gate teleporters and waves, and
+		// the boss arena's waves and leader. false leaves them out; the rest of the director still runs,
+		// but no boss dies, so the level cannot end unless TEST_EXIT_OPEN is on.
+		CONFIG_DIRECTOR_ENCOUNTERS,
+		// true sends DirectorState (0x8B) whenever the hordes or the boss change it, which drives the
+		// client's horde and boss HUD and its beam-out button. false sends it only at the level start,
+		// apart from the boss's death (boss complete and the boss id), without which the client never
+		// offers RETURN TO SHIP.
+		CONFIG_DIRECTOR_STATE,
+		// Markersets to take instead of the director's roll for their variant group, separated by
+		// commas, for testing ("zelems_1_Ai_Horde_1.Markerset"). Empty rolls every group.
+		CONFIG_DIRECTOR_FORCE_MARKERSETS,
 		CONFIG_END
 	};
 

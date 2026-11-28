@@ -30,6 +30,8 @@ namespace Game {
 			// kept in the agent's private table under the same name (Lua::CreatePrivateTable), so it
 			// lives no longer than the agent and the Lua state.
 			static constexpr const char* dataKey = "behaviorData";
+			// The thread value that names the behavior whose step runs on it (for the trace's causes).
+			static constexpr const char* nameKey = "behaviorName";
 
 			explicit BehaviorRunner(Object& agent);
 

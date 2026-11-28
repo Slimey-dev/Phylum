@@ -146,8 +146,12 @@ namespace Game {
 	// with a visible preAggroIdle2 (nBehavior_Wander), while firstAggroAbility beams or digs an
 	// invisible one in. An ability set by OverrideFirstAggro (blackboard +0x584) wins for the first
 	// aggro and the first alert, as ability_shadowteleport.lua sets it right after AlertObject.
+	// firstAlertAbility is the hidden start's entrance: all 38 definitions with a preAggroIdle2 that
+	// name it make it their firstAggroAbility, and none has a second one. So an alerted secondary
+	// start casts firstAggroAbility2 as its own first aggro does, or nothing; it beamed in a
+	// ZelemBasicHybrid the hero had watched wander about (INFERRED from the data).
 	uint32_t FirstAggroAbilityFor(const BrainProfile& profile, bool secondaryStart, uint32_t overrideAbility);
-	uint32_t FirstAlertAbilityFor(const BrainProfile& profile, uint32_t overrideAbility);
+	uint32_t FirstAlertAbilityFor(const BrainProfile& profile, bool secondaryStart, uint32_t overrideAbility);
 }
 
 #endif

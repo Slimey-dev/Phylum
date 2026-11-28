@@ -142,6 +142,8 @@ namespace Game {
 	// CombatEvent
 	enum class CombatEventFlags : uint32_t {
 		None = 0x000000,
+		Damage = 0x000001,
+		Heal = 0x000002,
 		KillingBlow = 0x000004,
 		Critical = 0x000008,
 		Deflect = 0x000010,

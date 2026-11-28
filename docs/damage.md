@@ -27,6 +27,27 @@ and script calls to `nGameObject.TakeDamage` both go through it.
 The Lua binding still returns `landed, damage, critical`. `landed` is false for a hit that was
 dodged, resisted or stopped by immunity.
 
+## What the client is told
+
+Each hit and heal goes out as a CombatEvent, and the server traces each one as
+`COMBAT target= source= delta= hp= flags=`. The client chooses its text by the sign of `deltaHealth`
+alone (0x4e323d): above 0 it shows "-N" (or "Crit! -N"), below 0 a heal "+N".
+
+- **A hit** names its attacker as the source, the caster or, for a modifier's or a DoT's hit, its
+  snapshot's owner. The client's own hits then get its "damage done by me" text and hit sound
+  (0x4e3286). `deltaHealth` is the damage. The shown number, `integerHpChange`, is the whole points
+  the target lost, int(HP before) - int(HP after), so a killing blow shows what it had left
+  (INFERRED from the native heal, which counts it that way; the client has no damage sender). The
+  flags are as the native builder sets them (0x9e4d90): `Damage` (1) when it did any, `KillingBlow`
+  (4) when it left the target at 0 health, and `Critical` (8). The builder also sets 0x200 from a
+  bit of an argument it gets; which bit of the descriptors that is is not known, so it is not sent.
+  A dodge, resist or immunity sends that flag alone.
+- **A heal** goes out as the native heal sends it (0x9e5e80 -> 0x9e5800): nothing when the amount is
+  0, else `deltaHealth` = -amount with the `Heal` flag (2), `Critical` on a critical, the healer as
+  the source and `integerHpChange` = int(HP before) - int(HP after), also below 0. A heal that
+  brings the dead back also sends `Resurrected` (0x100, "Resurrected!"), as 0x9e5870 does after a
+  heal of a target that was at 0 health. Sent above 0, a Reparatron's revive showed "-10".
+
 ## Where the numbers come from
 
 - **The client's stat tooltip** (`modifier_binarysentinel_passive`) shows dodge and resist percent

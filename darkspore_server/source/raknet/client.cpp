@@ -127,11 +127,19 @@ namespace RakNet {
 		mPlayer = game.AddPlayer(mUser, mId);
 	}
 
-	const std::optional<PendingBasicAttack>& Client::GetPendingBasicAttack() const {
-		return mPendingBasicAttack;
+	const std::optional<PendingBasicAttack>& Client::GetPendingBasicAttack(bool squad) const {
+		return squad ? mPendingSquadRequest : mPendingBasicAttack;
 	}
 
-	void Client::SetPendingBasicAttack(std::optional<PendingBasicAttack> pending) {
-		mPendingBasicAttack = std::move(pending);
+	void Client::SetPendingBasicAttack(std::optional<PendingBasicAttack> pending, bool squad) {
+		(squad ? mPendingSquadRequest : mPendingBasicAttack) = std::move(pending);
+	}
+
+	const std::optional<Game::HeroAction::BusyWindow>& Client::GetBusyWindow() const {
+		return mBusyWindow;
+	}
+
+	void Client::SetBusyWindow(std::optional<Game::HeroAction::BusyWindow> window) {
+		mBusyWindow = window;
 	}
 }

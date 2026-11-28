@@ -354,6 +354,14 @@ namespace Game {
 				if (triggerVolumes) {
 					triggerVolumes->OnObjectRemoved(object->GetId());
 				}
+				// Its casts end with it, then its modifiers, as the client's removal does (0x9d1b30 ->
+				// 0x9dea80). A Repair cast whose caster had gone looped on WaitForNearGoal for ever.
+				const auto& casts = lua.GetRunningCasts();
+				for (const auto& entry : casts.Of(object->GetId())) {
+					if (casts.IsRunning(entry)) {
+						lua.EndCast(entry.thread);
+					}
+				}
 				mGame.GetModifiers().OnAgentDestroyed(object->GetId());
 				// A pet's follow behavior would otherwise wait for it forever.
 				object->OnRemoved();

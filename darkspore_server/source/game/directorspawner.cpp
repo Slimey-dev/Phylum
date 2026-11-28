@@ -36,6 +36,19 @@ namespace Game {
 		mWanderPoints.push_back(point);
 	}
 
+	void DirectorSpawner::SetPlacement(DirectorPlacement placement) {
+		mPlacement = std::move(placement);
+	}
+
+	glm::vec3 DirectorSpawner::Place(uint32_t noun, const glm::vec3& point, DirectorRandom& random) const {
+		if (mPlacement) {
+			if (const auto placed = mPlacement(noun, point, random)) {
+				return *placed;
+			}
+		}
+		return Scatter(point, random);
+	}
+
 	void DirectorSpawner::AddSpikeSet(std::string name, std::vector<SpikePoint> points, uint32_t section) {
 		if (points.empty()) {
 			return;
@@ -105,7 +118,7 @@ namespace Game {
 
 			DirectorSpawnRequest request;
 			request.noun = noun;
-			request.position = Scatter(point.position, random);
+			request.position = Place(noun, point.position, random);
 			request.source = "wander";
 			request.point = std::to_string(index);
 			spawns.push_back(std::move(request));
@@ -147,7 +160,7 @@ namespace Game {
 
 			DirectorSpawnRequest request;
 			request.noun = nouns[i];
-			request.position = Scatter(point.position, random);
+			request.position = Place(nouns[i], point.position, random);
 			request.orientation = point.orientation;
 			request.source = "spike";
 			request.point = set.name;

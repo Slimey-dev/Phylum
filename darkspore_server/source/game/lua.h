@@ -5,6 +5,7 @@
 // Include
 #include "abilitycost.h"
 #include "attributes.h"
+#include "heroaction.h"
 #include "runningcasts.h"
 
 #include <fstream>
@@ -66,7 +67,9 @@ namespace Game {
 			decltype(auto) call(const sol::function& func, Args&&... args) {
 				create(func);
 
+				watch(true);
 				sol::protected_function_result result = mCoroutine(std::forward<Args>(args)...);
+				watch(false);
 				const bool succeeded = result.valid();
 				if (!succeeded) {
 					sol::error err = result;
@@ -96,6 +99,8 @@ namespace Game {
 			void renew();
 			void post_call();
 			void report(const char* where, const std::string& error);
+			// A count hook on the thread while it runs, which stops a script that never waits.
+			void watch(bool on);
 		
 		private:
 			Lua& mLua;
@@ -222,6 +227,8 @@ namespace Game {
 			ConditionRegistry& GetConditions();
 
 			void RegisterGameScriptApi();
+			// levelscriptapi.cpp: nObjective and the level's end (LevelComplete, the boss, kill percent).
+			void RegisterLevelScriptApi();
 			void SetGapLogPath(const std::string& path);
 			void SetTracePath(const std::string& path);
 
@@ -284,6 +291,8 @@ namespace Game {
 			void PreloadConditions();
 			void PreloadBehaviors();
 			void PreloadModifiers();
+			void PreloadObjectives();
+			void PreloadTutorials();
 
 			void RegisterEnums();
 			void RegisterFunctions();
@@ -372,6 +381,9 @@ namespace Game {
 			bool RequiresAgent() const;
 			bool HasGlobalCooldown() const;
 			bool ShouldPursue() const;
+			// A channelled ability's minimumChannelTimeMs (definition +0x154 and +0x158): how long after its
+			// start the client counts its hero free again (HeroAction::FreeAt). None when it is not channelled.
+			std::optional<uint32_t> GetMinimumChannelMs() const;
 
 			// methods
 			// What the script says a cast at this rank costs, before the caster's attributes.
@@ -393,7 +405,16 @@ namespace Game {
 				return Call<void>(mDeactivateFn, std::forward<Args>(args)...);
 			}
 
-			bool Tick(ObjectPtr object, ObjectPtr target, glm::vec3 cursorPosition, int32_t rank) const;
+			// request: the player's request this cast answers (a step the client predicted, the gate of
+			// its animation), none for anyone else's cast.
+			bool Tick(ObjectPtr object, ObjectPtr target, glm::vec3 cursorPosition, int32_t rank,
+				const std::optional<HeroAction::CastRequest>& request = std::nullopt) const;
+
+			// The animationSequence's selection and length (AbilityApi.Sequence), and a step's first hit and
+			// release in seconds before attack speed (AbilityApi.StepTiming), for the reply to a request.
+			HeroAction::Sequence GetSequence() const;
+			HeroAction::StepTiming GetStepTiming(uint32_t step, int32_t rank, uint32_t agentId) const;
+			bool IsBasic() const;
 
 		private:
 			std::string mName {};
@@ -407,6 +428,8 @@ namespace Game {
 			bool mRequiresAgent { false };
 			bool mHasGlobalCooldown { false };
 			bool mShouldPursue { false };
+			bool mChannelled { false };
+			uint32_t mMinimumChannelMs { 1500 };
 
 			sol::function mActivateFn;
 			sol::function mDeactivateFn;

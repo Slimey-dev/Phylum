@@ -15,6 +15,8 @@
 #include "game/objectmanager.h"
 #include "game/serverevent.h"
 #include "game/catalyst.h"
+#include "game/config.h"
+#include "game/directorstate.h"
 
 #include <glm/gtx/euler_angles.hpp>
 
@@ -361,15 +363,6 @@ namespace RakNet {
 					break;
 				}
 
-				case PacketID::DirectorState: {
-					cAIDirector director;
-					director.mBossId = player->GetCharacterObject(0)->GetId();
-					director.mbBossSpawned = true;
-
-					SendDirectorState(client, director);
-					break;
-				}
-
 				case PacketID::DebugPing: {
 					SendDebugPing(client);
 					break;
@@ -535,17 +528,28 @@ namespace RakNet {
 		mPacketObserver = std::move(observer);
 	}
 
-	void Server::Send(BitStream& stream, const ClientPtr& client) {
+	void Server::Send(BitStream& stream, const ClientPtr& client, PacketReliability reliability) {
 		if (mPacketObserver) {
 			stream.ResetReadPointer();
 
 			PacketID packetType;
 			stream.Read(packetType);
 			mPacketObserver(to_string(packetType));
+			if (mPacketBytesObserver || mPacketReliabilityObserver) {
+				const auto used = static_cast<size_t>(stream.GetNumberOfBytesUsed());
+				const auto* data = stream.GetData();
+				std::vector<uint8_t> bytes(data + std::min<size_t>(used, 1), data + used);
+				if (mPacketBytesObserver) {
+					mPacketBytesObserver(static_cast<uint8_t>(packetType), bytes);
+				}
+				if (mPacketReliabilityObserver) {
+					mPacketReliabilityObserver(static_cast<uint8_t>(packetType), bytes, reliability == RELIABLE_ORDERED);
+				}
+			}
 			return;
 		}
 
-		mSelf->Send(&stream, HIGH_PRIORITY, UNRELIABLE_WITH_ACK_RECEIPT, 0, client->mSystemAddress, false);
+		mSelf->Send(&stream, HIGH_PRIORITY, reliability, 0, client->mSystemAddress, false);
 #if 1 // if logging
 		stream.ResetReadPointer();
 
@@ -677,6 +681,8 @@ namespace RakNet {
 				gameStateData.type = Blaze::GameType::Chain;
 
 				SendGameStart(client);
+				// The level's clock starts with the first GameStart (FinishLevelQuickly, the HUD clock).
+				mGame.StartLevelClock();
 				SendDebugPing(client);
 				break;
 			}
@@ -706,6 +712,78 @@ namespace RakNet {
 			return;
 		}
 
+		// What follows the common part, by type (the client builds them in 0x4def10 and 0x4d53c0).
+		switch (command.data.type) {
+			case ActionCommand::Movement:
+			case ActionCommand::StopMovement:
+			case ActionCommand::Cancel:
+				Read<ActionCommandMovementData>(mInStream, command.movement);
+				break;
+
+			case ActionCommand::SwitchCharacter:
+			case ActionCommand::UseInteractableObject:
+				Read<uint32_t>(mInStream, command.value);
+				break;
+
+			case ActionCommand::UseCharacterAbility:
+			case ActionCommand::UseSquadAbility:
+				Read<ActionCommandAbilityData>(mInStream, command.ability);
+				break;
+
+			case ActionCommand::CatalystPickup:
+				Read<ActionCommandCatalystData>(mInStream, command.catalyst);
+				break;
+
+			default:
+				break;
+		}
+
+		HandleActionCommand(client, object, command, 0);
+	}
+
+	void Server::TraceAction(const std::string& line) {
+		mGame.GetLua().Trace("ACTION " + line);
+	}
+
+	void Server::HandleActionCommand(const ClientPtr& client, const Game::ObjectPtr& object, ActionCommandData command, uint32_t abilityId) {
+		const auto& player = client->GetPlayer();
+		if (!player || !object) {
+			return;
+		}
+
+		// Every command, so that a play test shows what each type is sent for (type 10 especially).
+		// sync is the request's sync byte (byte 1, 0x4d53c0); the two bytes after it are traced as they come.
+		{
+			const auto type = static_cast<uint32_t>(command.data.type);
+			std::string line = std::format("command type={} object={} sync={} bytes={},{} stamp={}", type, object->GetId(),
+				command.data.unk[0], command.data.unk[1], command.data.unk[2], command.data.inputSyncStamp);
+			switch (command.data.type) {
+				case ActionCommand::UseCharacterAbility:
+				case ActionCommand::UseSquadAbility:
+					line += std::format(" index={} rank={} userData={} target={} unk={}", command.ability.index, command.ability.rank,
+						static_cast<int32_t>(command.ability.userData), command.ability.targetId, command.ability.unk);
+					break;
+
+				case ActionCommand::Movement:
+				case ActionCommand::StopMovement:
+				case ActionCommand::Cancel: {
+					const auto& goal = command.movement.goalPosition;
+					line += std::format(" goal={:.1f},{:.1f},{:.1f} flags={:#x} unk={},{}", goal.x, goal.y, goal.z, command.movement.goalFlags,
+						command.movement.unk, command.movement.unk2);
+					break;
+				}
+
+				default:
+					line += std::format(" value={}", command.value);
+					break;
+			}
+			if (command.data.type == ActionCommand::Cancel) {
+				const auto& pending = client->GetPendingBasicAttack();
+				line += pending ? std::format(" held={}", pending->command.data.unk[0]) : std::string(" held=none");
+			}
+			TraceAction(line);
+		}
+
 		// The client moves its hero itself and stamps every command with where the hero is.
 		// The server does not walk heroes, so this is the only place it learns where one
 		// stopped or stands when casting, and shots start from there. Taken for the player's
@@ -714,28 +792,43 @@ namespace RakNet {
 		// raises the hero's stamp (0xa09b39) and the client stamps commands with it (0x4ded90), so an
 		// older stamp carries the spot the hero left and pulled it back. Approximate: only older
 		// stamps are refused, in case the client also raises it itself.
+		// A check's hero is no deck's: there, the player's hero is the object it controls.
 		bool stale = false;
-		if (object == player->GetDeployedCharacterObject()) {
+		const auto deployed = player->GetDeployedCharacterObject();
+		if (deployed ? object == deployed : object->IsPlayerControlled() && object->GetPlayerIndex() == player->GetId()) {
 			const auto lead = static_cast<int32_t>(command.data.inputSyncStamp - object->GetInputSyncStamp());
 			stale = lead < 0;
 			if (!stale) {
 				object->SetPositionSimulated(command.data.position);
 			} else {
+				// The client learns the stamp only from field 2 of the ObjectUpdate that follows the raise
+				// (ObjectTeleport's 0x5392f0 does not set hero+0x58), sent once and unreliably: lost, every
+				// later command stayed stale and the hero's server position stayed where the teleport put it.
+				// So a stale command has the stamp sent again with the next update.
+				object->SetInputSyncStamp(object->GetInputSyncStamp());
 				mGame.GetLua().Trace(std::format("STALE object={} stamp={} server={}", object->GetId(),
 					command.data.inputSyncStamp, object->GetInputSyncStamp()));
 			}
 		}
-#if 0
-		std::cout << "------------------------" << std::endl;
-		std::cout << "OnActionCommandMsgs(" << static_cast<int>(type) << ", " << bits_to_bytes(mInStream.GetNumberOfUnreadBits()) << ")" << std::endl;
-		std::cout << "object: " << std::hex << objectId << std::dec << std::endl;
-		std::cout << "unknown: " << std::hex;
-		std::cout << static_cast<int>(skipByte[0]);
-		for (uint32_t i = 1; i < 3; ++i) {
-			std::cout << ", " << static_cast<int>(skipByte[i]);
+
+		// A request is for the hero that is out. One for another hero (built before the client handled a
+		// swap's PlayerCharacterDeploy) or for one out of the world (swapped out, beamed out: UndeployHero)
+		// is refused: answered, it ran the deployed hero's ability on the hidden one, from where it was left.
+		switch (command.data.type) {
+			case ActionCommand::UseCharacterAbility:
+			case ActionCommand::UseSquadAbility:
+			case ActionCommand::CatalystPickup:
+			case ActionCommand::UseInteractableObject:
+				if ((deployed && deployed != object) || object->IsInSquadReserve()) {
+					RejectRequest(client, command.data.unk[0], command.data.objectId, "hero not out");
+					return;
+				}
+				break;
+
+			default:
+				break;
 		}
-		std::cout << std::dec << std::endl;
-#endif
+
 		switch (command.data.type) {
 			// Movement
 			case ActionCommand::Movement: {
@@ -744,7 +837,6 @@ namespace RakNet {
 					return;
 				}
 
-				Read<ActionCommandMovementData>(mInStream, command.movement);
 				if (teleportMovement) {
 					command.movement.goalFlags = 0x020;
 				}
@@ -774,8 +866,6 @@ namespace RakNet {
 					return;
 				}
 
-				Read<ActionCommandMovementData>(mInStream, command.movement);
-
 				// TODO: properly use the data received
 				locomotionData->Stop();
 				break;
@@ -783,87 +873,63 @@ namespace RakNet {
 
 			// Switch hero
 			case ActionCommand::SwitchCharacter: {
-				Read<uint32_t>(mInStream, command.value);
-
 				RejectPendingBasicAttack(client);
-				mGame.SwapCharacter(player, command.value);
+				RejectPendingBasicAttack(client, true);
+				// Refused where the client itself would refuse it (0x9c2b30).
+				mGame.RequestSwap(player, command.value);
 				break;
 			}
 
 			// Ability
 			case ActionCommand::UseCharacterAbility: {
-				Read<ActionCommandAbilityData>(mInStream, command.ability);
-				UseCharacterAbility(client, object, command);
+				if (abilityId != 0) {
+					AnswerAbilityRequest(client, object, command, abilityId, 0);
+				} else {
+					UseCharacterAbility(client, object, command);
+				}
 				break;
 			}
 
 			// Squad ability
 			case ActionCommand::UseSquadAbility: {
-				Read<ActionCommandAbilityData>(mInStream, command.ability);
-
-				//
-				object->SetOrientation(command.data.orientation);
-
-				//
-				CombatData combatData {};
-				combatData.targetId = command.ability.targetId;
-				combatData.cursorPosition = command.ability.cursorPosition;
-				combatData.targetPosition = command.ability.targetPosition;
-
-				auto currentSquadIndex = player->GetCurrentDeckIndex();
-				combatData.abilityId = player->GetAbilityId(0xFF, command.ability.index);
-				combatData.abilityRank = 0;
-
-				combatData.unk[0] = command.ability.rank;
-				combatData.unk[1] = command.ability.unk;
-				combatData.valueFromActionResponse = command.ability.userData;
-
-				// See UseCharacterAbility: an unknown id in the response crashes the client.
-				std::cout << "Squad ability index: " << static_cast<uint32_t>(command.ability.index)
-					<< " ID: 0x" << std::hex << combatData.abilityId << std::dec
-					<< " target: " << combatData.targetId << std::endl;
-
-				if (combatData.abilityId != 0) {
-					const auto answer = mGame.PayForCast(object, combatData.abilityId, combatData.abilityRank, 2000);
-					if (!answer.allowed) {
-						SendActionReject(client, command.data.unk[0], command.data.objectId);
-						break;
-					}
-					RejectPendingBasicAttack(client);
-					mGame.UseAbility(object, combatData);
-
-					AbilityCommandResponse actionResponse {};
-					actionResponse.abilityId = combatData.abilityId;
-					actionResponse.cooldown = answer.cooldownMs;
-					actionResponse.timeImmobilized = 0;
-					actionResponse.userData = command.ability.userData;
-					SendActionCommandResponse(client, actionResponse, command.data.unk[0]);
-				}
+				AnswerSquadRequest(client, object, command, abilityId != 0 ? abilityId : player->GetAbilityId(0xFF, command.ability.index), 0);
 				break;
 			}
 
 			// Catalyst pickup
 			case ActionCommand::CatalystPickup: {
-				Read<ActionCommandCatalystData>(mInStream, command.catalyst);
-
-				mGame.InteractWithObject(player, command.catalyst.objectId);
+				// The client predicts PickUpCrystal for it (0x4e5b90 case 9).
+				AnswerInteraction(client, object, command, command.catalyst.objectId, utils::hash_id("PickUpCrystal"));
 				break;
 			}
 
-			// Cancel current action
+			// Type 10. The client sends it from 0x4dfb20, which its input code calls when a held or
+			// repeating basic attack ends: the button let go (0x44d2e0), a press that starts something
+			// else (0x44d3a0), the switch to a move (0x44d740, 0x44d470). It installs no new request (no
+			// new sync byte, 0x4dfbe0 is not called) and its own handling of it changes nothing
+			// (0x4e5b90 has no case 10), so the swing under way plays on there. Here too: only the basic
+			// still waiting is answered, and the chase for a cast forgotten. It used to end the running
+			// cast (CancelAction), which dropped hits the client was still showing and let the next
+			// swing in early.
 			case ActionCommand::Cancel: {
-				Read<ActionCommandMovementData>(mInStream, command.movement);
-
+				// The client may have predicted the held request already: it does once its hero is free and
+				// the ability ready, and its clock runs behind the server's. Dropped then, the type 2 would
+				// cut that swing (0x4d64d0 case 2 resets its animation), so one the server can answer now is
+				// answered. One that still waits here the client cannot have predicted yet, and the type 10
+				// took its place in the client's queue (0x4dfb20), so it never will: that one is dropped.
+				AnswerPendingIfReady(client, false);
 				RejectPendingBasicAttack(client);
-				mGame.CancelAction(player, object);
+				mGame.EndHeldInput(object);
 				break;
 			}
 
 			// Interactable
 			case ActionCommand::UseInteractableObject: {
-				Read<uint32_t>(mInStream, command.value);
-
-				mGame.InteractWithObject(player, command.value);
+				// The client predicts the object's interactable ability (0x9d8a40: +0x2f0's ability, a door's
+				// or switch's own).
+				const auto target = mGame.GetObjectManager().Get(command.value);
+				const auto* interactable = target ? target->GetInteractableData().get() : nullptr;
+				AnswerInteraction(client, object, command, command.value, interactable ? interactable->GetAbility() : 0);
 				break;
 			}
 
@@ -884,10 +950,6 @@ namespace RakNet {
 			default:
 				break;
 		}
-#if 0
-		PrintDebugStream(mInStream);
-		std::cout << "------------------------" << std::endl;
-#endif
 	}
 
 	// A held basic attack waits this long at most for the swing before it (Darkspin's
@@ -895,6 +957,12 @@ namespace RakNet {
 	constexpr uint64_t PendingBasicAttackLifetimeMs = 3000;
 
 	void Server::UseCharacterAbility(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint64_t expiresAt) {
+		const auto& player = client->GetPlayer();
+		const uint8_t creatureIndex = static_cast<uint8_t>(player->GetCurrentDeckIndex());
+		AnswerAbilityRequest(client, object, command, player->GetAbilityId(creatureIndex, command.ability.index), expiresAt);
+	}
+
+	void Server::AnswerAbilityRequest(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t abilityId, uint64_t expiresAt) {
 		const auto& player = client->GetPlayer();
 
 		// Scripts place shots with this, so it has to be where the hero faces now.
@@ -905,7 +973,7 @@ namespace RakNet {
 		combatData.cursorPosition = command.ability.cursorPosition;
 		combatData.targetPosition = command.ability.targetPosition;
 		const uint8_t creatureIndex = static_cast<uint8_t>(player->GetCurrentDeckIndex());
-		combatData.abilityId = player->GetAbilityId(creatureIndex, command.ability.index);
+		combatData.abilityId = abilityId;
 		combatData.abilityRank = command.ability.rank;
 		combatData.unk[0] = command.ability.rank;
 		combatData.unk[1] = command.ability.unk;
@@ -919,12 +987,26 @@ namespace RakNet {
 			<< " target: " << command.ability.targetId
 			<< " seq: " << static_cast<uint32_t>(command.data.unk[0]) << std::endl;
 		if (combatData.abilityId == 0) {
-			SendActionReject(client, command.data.unk[0], command.data.objectId);
+			RejectRequest(client, command.data.unk[0], command.data.objectId, "no ability");
+			return;
+		}
+
+		// The client sends a held basic up to 250 ms before the action before it lets go of the hero, an
+		// active up to 1 s before (0x4df1f0 against 0x4de940's busy time), and predicts either only once
+		// that is over. Answered sooner, the server would start a cast the client has not predicted: the
+		// reply makes it the client's action at once (0x4dee10, case 1) and its animation cuts the swing
+		// still on screen, while that swing's hit still lands here.
+		const bool basicSlot = command.ability.index == 0;
+		const auto now = utils::get_milliseconds();
+		if (const auto& window = client->GetBusyWindow(); Game::HeroAction::IsBusy(window, object->GetId(), now)) {
+			HoldBasicAttack(client, command, abilityId, expiresAt, std::format("busy sync={} until=+{}", window->sync, window->end - now));
 			return;
 		}
 
 		if (mGame.PursueBeforeCast(object, combatData)) {
 			RejectPendingBasicAttack(client);
+			TraceAction(std::format("reply=8 object={} sync={} ability={} target={}", object->GetId(), command.data.unk[0],
+				combatData.abilityId, combatData.targetId));
 			SendActionPursuit(client, command.data.unk[0], object->GetId());
 
 			// The hero walks to its target first, which is a new action too (0xa149c0).
@@ -941,11 +1023,10 @@ namespace RakNet {
 			// asks again before its swing ends; answered "accepted, ends now", the client pulled the
 			// arm back and swung twice. It waits for the swing instead and replaces any older one, as
 			// Darkspin's pending basic does. Any other refusal is rejected and leaves a waiting one.
-			if (answer.waits && command.ability.index == 0) {
-				RejectPendingBasicAttack(client);
-				client->SetPendingBasicAttack(PendingBasicAttack { command, expiresAt ? expiresAt : mGame.GetTime() + PendingBasicAttackLifetimeMs });
+			if (answer.waits && basicSlot) {
+				HoldBasicAttack(client, command, abilityId, expiresAt, "cooldown");
 			} else {
-				SendActionReject(client, command.data.unk[0], command.data.objectId);
+				RejectRequest(client, command.data.unk[0], command.data.objectId, "refused");
 			}
 			return;
 		}
@@ -953,19 +1034,15 @@ namespace RakNet {
 		// An accepted action replaces a waiting basic attack.
 		RejectPendingBasicAttack(client);
 
-		AbilityCommandResponse actionResponse {};
-		actionResponse.abilityId = combatData.abilityId;
-		actionResponse.cooldown = answer.cooldownMs;
-		actionResponse.timeImmobilized = 0;
-		actionResponse.userData = command.ability.userData;
-		SendActionCommandResponse(client, actionResponse, command.data.unk[0]);
+		const auto request = AcceptRequest(client, object, command, combatData.abilityId, combatData.abilityRank,
+			answer.cooldownMs, answer.manual);
 
 		const auto weaponDamage = player->GetWeaponDamage(creatureIndex);
-		if (const auto& attributes = object->GetAttributeData()) {
+		if (const auto& attributes = object->GetAttributeData(); attributes && player->GetCreatureClass(creatureIndex)) {
 			attributes->SetWeaponDamage(std::get<0>(weaponDamage), std::get<1>(weaponDamage));
 		}
 
-		const bool scripted = mGame.UseAbility(object, combatData);
+		const bool scripted = mGame.UseAbility(object, combatData, request);
 		if (!scripted) {
 			mGame.GetLua().Trace("NOT-RUN ability=" + std::to_string(combatData.abilityId) + " index=" + std::to_string(command.ability.index));
 		}
@@ -974,40 +1051,211 @@ namespace RakNet {
 		}
 	}
 
-	void Server::RejectPendingBasicAttack(const ClientPtr& client) {
-		const auto& pending = client->GetPendingBasicAttack();
+	void Server::AnswerSquadRequest(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t abilityId, uint64_t expiresAt) {
+		//
+		object->SetOrientation(command.data.orientation);
+
+		//
+		CombatData combatData {};
+		combatData.targetId = command.ability.targetId;
+		combatData.cursorPosition = command.ability.cursorPosition;
+		combatData.targetPosition = command.ability.targetPosition;
+
+		combatData.abilityId = abilityId;
+		combatData.abilityRank = 0;
+
+		combatData.unk[0] = command.ability.rank;
+		combatData.unk[1] = command.ability.unk;
+		combatData.valueFromActionResponse = command.ability.userData;
+
+		// See UseCharacterAbility: an unknown id in the response crashes the client.
+		std::cout << "Squad ability index: " << static_cast<uint32_t>(command.ability.index)
+			<< " ID: 0x" << std::hex << combatData.abilityId << std::dec
+			<< " target: " << combatData.targetId << std::endl;
+
+		if (combatData.abilityId == 0) {
+			TraceAction(std::format("unanswered object={} sync={} cause=no squad ability", object->GetId(), command.data.unk[0]));
+			return;
+		}
+
+		// The client sends a squad ability at once, busy or not, and plays it only once its hero is free
+		// (0x4df800: 0x4df5b0 sends, 0x4df650 applies when 0x4df380 says 1), so it waits as an active does.
+		const auto now = utils::get_milliseconds();
+		if (const auto& window = client->GetBusyWindow(); Game::HeroAction::IsBusy(window, object->GetId(), now)) {
+			HoldBasicAttack(client, command, abilityId, expiresAt, std::format("busy sync={} until=+{}", window->sync, window->end - now), true);
+			return;
+		}
+
+		const auto answer = mGame.PayForCast(object, combatData.abilityId, combatData.abilityRank, 2000);
+		if (!answer.allowed) {
+			RejectRequest(client, command.data.unk[0], command.data.objectId, "refused");
+			return;
+		}
+		RejectPendingBasicAttack(client);
+		const auto request = AcceptRequest(client, object, command, combatData.abilityId, combatData.abilityRank,
+			answer.cooldownMs, answer.manual);
+		mGame.UseAbility(object, combatData, request);
+	}
+
+	Game::HeroAction::CastRequest Server::AcceptRequest(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command,
+		uint32_t abilityId, int32_t rank, uint32_t cooldownMs, bool manual) {
+		namespace HeroAction = Game::HeroAction;
+
+		// The step the client predicted with (the userData it sent, 0x4d5a90) and the one to tell it next,
+		// as native 0x9de510 picks them; the step's release is the end of the busy window (0x9e0ae0).
+		const auto& ability = mGame.GetLua().GetAbility(abilityId);
+		const bool basic = ability && ability->IsBasic();
+		HeroAction::Step step;
+		HeroAction::StepTiming timing;
+		if (ability) {
+			step = HeroAction::ChooseStep(ability->GetSequence(), basic, command.ability.userData, utils::random::get<uint32_t>(0u, 0xFFFFu));
+			timing = ability->GetStepTiming(step.play.value_or(0), rank, object->GetId());
+		}
+
+		// The real clock: the cast's waits count from it (WaitUntilTime, from the thread's start), and the
+		// update's clock can be 50 ms behind.
+		const auto now = utils::get_milliseconds();
+		const float attackSpeed = object->GetAttributeValue(Game::AttributeType::AttackSpeedScale);
+
+		HeroAction::Accepted reply;
+		reply.sync = command.data.unk[0];
+		reply.abilityId = abilityId;
+		reply.abilityIndex = command.ability.index;
+		reply.times = HeroAction::MakeReplyTimes(now, timing, basic, attackSpeed, manual, cooldownMs);
+		// No global cooldown: the client's +0x248 stays false (as before).
+		reply.globalCooldownEnd = now;
+		reply.step = step.play.value_or(HeroAction::keepStep);
+		reply.userData = step.next;
+		SendActionAccepted(client, reply);
+
+		// When the client counts its hero free again: the commit, or a channel's minimum time (0x4dec20).
+		const auto freeAt = HeroAction::FreeAt(reply.times, ability ? ability->GetMinimumChannelMs() : std::nullopt);
+		TraceAction(std::format("reply=1 object={} sync={} ability={} index={} step={} userData={} start={} commit=+{} free=+{} cooldown=+{} gcd=+0 basic={} manual={} hit={:.3f} release={:.3f} speed={:.2f}",
+			object->GetId(), reply.sync, abilityId, reply.abilityIndex, static_cast<int32_t>(reply.step), static_cast<int32_t>(reply.userData),
+			now, reply.times.commit - now, freeAt - now, reply.times.cooldownEnd - now, basic, manual, timing.hit, timing.release, attackSpeed));
+
+		if (freeAt > now) {
+			client->SetBusyWindow(HeroAction::BusyWindow { object->GetId(), reply.sync, freeAt, reply.times.commit });
+		} else {
+			client->SetBusyWindow(std::nullopt);
+		}
+
+		return HeroAction::CastRequest { step.play, reply.sync };
+	}
+
+	void Server::HoldBasicAttack(const ClientPtr& client, const ActionCommandData& command, uint32_t abilityId, uint64_t expiresAt, const std::string& cause,
+		bool squad) {
+		// The client's newer request took the older one's place in its queue (0x4dfbe0), so the older one
+		// is answered: it was never predicted.
+		RejectPendingBasicAttack(client, squad);
+		const auto expires = expiresAt ? expiresAt : mGame.GetTime() + PendingBasicAttackLifetimeMs;
+		client->SetPendingBasicAttack(PendingBasicAttack { command, expires, abilityId }, squad);
+		TraceAction(std::format("held object={} sync={} ability={} index={} userData={} cause={}", command.data.objectId, command.data.unk[0], abilityId,
+			command.ability.index, static_cast<int32_t>(command.ability.userData), cause));
+	}
+
+	void Server::RejectRequest(const ClientPtr& client, uint8_t sequence, uint32_t objectId, const std::string& cause) {
+		TraceAction(std::format("reply=2 object={} sync={} userData=-1 cause={}", objectId, sequence, cause));
+		SendActionReject(client, sequence, objectId);
+	}
+
+	void Server::RejectPendingBasicAttack(const ClientPtr& client, bool squad) {
+		const auto& pending = client->GetPendingBasicAttack(squad);
 		if (!pending) {
 			return;
 		}
 		// The client still holds that request's prediction, so it is answered, not dropped.
-		SendActionReject(client, pending->command.data.unk[0], pending->command.data.objectId);
-		client->SetPendingBasicAttack(std::nullopt);
+		const auto sequence = pending->command.data.unk[0];
+		const auto objectId = pending->command.data.objectId;
+		client->SetPendingBasicAttack(std::nullopt, squad);
+		RejectRequest(client, sequence, objectId, "held dropped");
+	}
+
+	void Server::ReleaseHeroRequest(const ClientPtr& client, uint32_t objectId, uint8_t sync, const std::string& cause) {
+		const auto& window = client->GetBusyWindow();
+		const auto now = utils::get_milliseconds();
+		const bool current = window && window->objectId == objectId && window->sync == sync;
+		TraceAction(std::format("reply=4 object={} sync={} cause={} early={}", objectId, sync, cause,
+			current && now < window->commit ? std::format("{}ms", window->commit - now) : std::string("no")));
+		SendActionRelease(client, sync);
+		if (current) {
+			client->SetBusyWindow(std::nullopt);
+		}
+	}
+
+	void Server::AnswerInteraction(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t targetId,
+		uint32_t predictedId) {
+		// Types 9 and 11 are predicted as a request is (0x4e5b90 cases 9 and 0xb -> 0x4d5a90), and the client
+		// counts its hero busy until the answer (0x4de940 while 0x4d5250 has the request), 3 s at most,
+		// deferring every move and request. A clean request: the command's union holds the target there,
+		// not an ability's index and step.
+		const auto& player = client->GetPlayer();
+		ActionCommandData request {};
+		request.data = command.data;
+
+		// The interactable's own ability (an obelisk's) is accepted and cast for it; its type 4 comes from
+		// the cast (nAbility.ReleaseAgent, or its end), as for any request. Its animation goes ungated, as
+		// native nGameObject.SetAnimationState sends it (0xa01670), so the client plays it once more.
+		if (const auto abilityId = mGame.GetInteractionAbility(object, targetId)) {
+			const auto cast = AcceptRequest(client, object, request, abilityId, 1, 0, false);
+			mGame.InteractWithObject(player, object, targetId, cast);
+			return;
+		}
+
+		// The server's own pickup is done at once: accepted with what the client predicted and let go at
+		// once, as Darkspin answers a pickup (Accept, then ReleaseResponse), so the client's pickup animation
+		// plays on (a type 2 resets it, 0x4d64d0 case 2). The reply's ability must be one the client knows
+		// (0x9dac00 is not null-checked), so with none the request is refused.
+		mGame.InteractWithObject(player, object, targetId);
+		if (predictedId != 0 && mGame.GetLua().GetAbility(predictedId)) {
+			const auto cast = AcceptRequest(client, object, request, predictedId, 1, 0, false);
+			ReleaseHeroRequest(client, object->GetId(), cast.sync, "pickup");
+		} else {
+			RejectRequest(client, command.data.unk[0], command.data.objectId, "nothing to use");
+		}
+	}
+
+	bool Server::AnswerPendingIfReady(const ClientPtr& client, bool squad) {
+		const auto& pending = client->GetPendingBasicAttack(squad);
+		if (!pending) {
+			return true;
+		}
+
+		// The hero it was for, which must still be the one out (a check's hero is no deck's) and in the
+		// world: RETURN TO SHIP and the exit undeploy it without a swap (UndeployHero).
+		const auto& player = client->GetPlayer();
+		const auto deployed = player ? player->GetDeployedCharacterObject() : nullptr;
+		const auto object = mGame.GetObjectManager().Get(pending->command.data.objectId);
+		if (!player || !object || (deployed && deployed != object) || object->IsInSquadReserve() || object->GetHealth() <= 0 ||
+			mGame.GetTime() >= pending->expiresAt) {
+			RejectPendingBasicAttack(client, squad);
+			return true;
+		}
+
+		// A squad ability is paid for at rank 0, as AnswerSquadRequest pays for it.
+		if (Game::HeroAction::IsBusy(client->GetBusyWindow(), object->GetId(), utils::get_milliseconds()) ||
+			!mGame.IsCastReady(object, pending->abilityId, squad ? 0 : pending->command.ability.rank)) {
+			return false;
+		}
+
+		// A retry that is refused again keeps the first request's expiry.
+		const auto [command, expiresAt, abilityId] = *pending;
+		client->SetPendingBasicAttack(std::nullopt, squad);
+		if (squad) {
+			AnswerSquadRequest(client, object, command, abilityId, expiresAt);
+		} else {
+			AnswerAbilityRequest(client, object, command, abilityId, expiresAt);
+		}
+		return true;
 	}
 
 	void Server::UpdatePendingBasicAttacks() {
 		for (const auto& [_, client] : mClients) {
-			const auto& pending = client->GetPendingBasicAttack();
-			if (!pending) {
-				continue;
+			// The hero's own request first: the client plays its queued request before its squad ability,
+			// which then waits for that action to end (0x4df800 runs 0x4df1f0 before 0x4df380).
+			if (AnswerPendingIfReady(client, false) && !client->GetPendingBasicAttack()) {
+				AnswerPendingIfReady(client, true);
 			}
-
-			const auto& player = client->GetPlayer();
-			const auto object = player ? player->GetDeployedCharacterObject() : nullptr;
-			if (!object || object->GetId() != pending->command.data.objectId || object->GetHealth() <= 0 ||
-				mGame.GetTime() >= pending->expiresAt) {
-				RejectPendingBasicAttack(client);
-				continue;
-			}
-
-			const auto abilityId = player->GetAbilityId(static_cast<uint8_t>(player->GetCurrentDeckIndex()), 0);
-			if (!mGame.IsCastReady(object, abilityId, pending->command.ability.rank)) {
-				continue;
-			}
-
-			// A retry that is refused again keeps the first request's expiry.
-			const auto [command, expiresAt] = *pending;
-			client->SetPendingBasicAttack(std::nullopt);
-			UseCharacterAbility(client, object, command, expiresAt);
 		}
 	}
 
@@ -1027,6 +1275,17 @@ namespace RakNet {
 				} else if (value == 2) {
 					// Cashout
 					SendChainVoteMessages(client, value);
+					if (Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
+						// 0xA9 2 takes the client to the cash-out state (0x449210). Its data goes when it
+						// asks (subtype 4), or else when it answers this DebugPing from there.
+						client->SetGameState(GameState::ChainCashOut);
+						mCashOutSent.erase(client->GetId());
+						SendDebugPing(client);
+					}
+				} else if (value == 4 && Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
+					// Asks for the cash-out data (packet.md subtype 4).
+					client->SetGameState(GameState::ChainCashOut);
+					SendChainCashOutMessages(client, 0);
 				}
 				break;
 			}
@@ -1199,7 +1458,12 @@ namespace RakNet {
 			}
 
 			case GameState::ChainCashOut: {
-				SendChainCashOutMessages(client, 1);
+				// With the level's end on, once, unless the client asked for it already (ChainPlayerMsgs 4).
+				if (!Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
+					SendChainCashOutMessages(client, 1);
+				} else if (!mCashOutSent.contains(client->GetId())) {
+					SendChainCashOutMessages(client, 0);
+				}
 				break;
 			}
 
@@ -1215,12 +1479,10 @@ namespace RakNet {
 				// mGame.OnPlayerStart(player);
 				// SendChainGame(client, 2);
 
-				// Other stuff
-				cAIDirector director;
-				director.mBossId = 0;
-				director.mbBossSpawned = false;
-
-				SendDirectorState(client, director);
+				// The director's state as it is now, all of it: zero at the level's start, and whatever
+				// the hordes and the boss have set for a player who joins later (a boss already dead too;
+				// its boss id names an object such a player is never sent, PLAN stage 2a).
+				SendDirectorState(client, Game::EncodeDirectorState(mGame.GetDirectorState(), Game::DirectorStateBits::All));
 
 				SendQuickGame(client);
 				// SendTutorial(client);
@@ -1351,8 +1613,10 @@ namespace RakNet {
 		Write<uint64_t>(outStream, mGame.GetTime());
 		// sub_9D79C0 sets these 2 values to +38h and +3Ch
 
-		// Game objective completion time
-		Write<uint64_t>(outStream, mGame.GetTimeElapsed());
+		// Game objective completion time: the HUD clock (0x537ce0 -> simulator+0x10, 0x423130). With the
+		// objectives off it stays as before, the time since the instance started.
+		const bool objectives = Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_OBJECTIVES);
+		Write<uint64_t>(outStream, objectives ? mGame.GetObjectiveTimeMs() : mGame.GetTimeElapsed());
 		Write<uint8_t>(outStream, static_cast<uint8_t>(data.state)); // mov [simulator+18h], value2 (default: 0) is this a boolean?
 		
 		// Game type
@@ -1436,13 +1700,15 @@ namespace RakNet {
 		Send(outStream, client);
 	}
 
-	void Server::SendDirectorState(const ClientPtr& client, const cAIDirector& director) {
+	void Server::SendDirectorState(const ClientPtr& client, const std::vector<uint8_t>& payload) {
 		BitStream outStream(8);
 		outStream.Write(PacketID::DirectorState);
 
-		director.WriteReflection(outStream);
+		for (const uint8_t byte : payload) {
+			Write<uint8_t>(outStream, byte);
+		}
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
 	void Server::SendPlayerCharacterDeploy(const ClientPtr& client, const Game::PlayerPtr& player, uint32_t creatureIndex) {
@@ -1463,7 +1729,7 @@ namespace RakNet {
 		Write<uint32_t>(outStream, creatureIndex);
 		Write<uint32_t>(outStream, characterObject->GetId()); // tObjID, object id
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
 	void Server::SendObjectCreate(const ClientPtr& client, const Game::ObjectPtr& object) {
@@ -1520,10 +1786,10 @@ namespace RakNet {
 			createData.position.WriteTo(outStream);
 		}
 #endif
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
-	void Server::SendObjectUpdate(const ClientPtr& client, const Game::ObjectPtr& object) {
+	void Server::SendObjectUpdate(const ClientPtr& client, const Game::ObjectPtr& object, PacketReliability reliability) {
 		if (!object) {
 			return;
 		}
@@ -1537,7 +1803,7 @@ namespace RakNet {
 
 		// 0x15 data in loop
 
-		Send(outStream, client);
+		Send(outStream, client, reliability);
 	}
 
 	void Server::SendObjectDelete(const ClientPtr& client, const Game::ObjectPtr& object) {
@@ -1551,7 +1817,7 @@ namespace RakNet {
 
 		Write<uint32_t>(outStream, object->GetId());
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
 	void Server::SendObjectDelete(const ClientPtr& client, const std::vector<Game::ObjectPtr>& objects) {
@@ -1568,8 +1834,17 @@ namespace RakNet {
 			}
 		}
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
+
+	// Every ActionCommandResponse goes reliably and in order. The client keeps a request pending until its
+	// answer (type 1 or 2, 3 s at most: 0x4d5a90, 0x4d5250) and its hero busy until the commit unless a
+	// type 4 ends that sooner (0x4d64d0 case 4). Quantum Blink commits 1000 s on (timetorelease 1000) and
+	// lets go with its type 4, so one lost type 4 refused every move and request for that long; nothing
+	// sends an unreliable packet again (ID_SND_RECEIPT_LOSS is not acted on). Ordered, so that a type 4
+	// cannot overtake the type 1 it ends: case 4 matches the sync of the action the type 1 set. Darkspin
+	// sends everything reliable and ordered, which the client takes.
+	constexpr PacketReliability ActionResponseReliability = RELIABLE_ORDERED;
 
 	void Server::SendActionCancel(const ClientPtr& client, uint8_t value, uint32_t otherValue) {
 		BitStream outStream(0x38 + 1);
@@ -1581,7 +1856,7 @@ namespace RakNet {
 		outStream.SetWriteOffset(bits_to_bytes(0x34 + 1));
 		Write<uint32_t>(outStream, otherValue);
 
-		Send(outStream, client);
+		Send(outStream, client, ActionResponseReliability);
 	}
 
 	void Server::SendActionCommandResponse(const ClientPtr& client, uint8_t type) {
@@ -1660,7 +1935,7 @@ namespace RakNet {
 				break;
 		}
 
-		Send(outStream, client);
+		Send(outStream, client, ActionResponseReliability);
 	}
 
 	void Server::SendActionReject(const ClientPtr& client, uint8_t sequence, uint32_t objectId) {
@@ -1682,7 +1957,7 @@ namespace RakNet {
 		Write<uint32_t>(outStream, 0);
 		Write<uint32_t>(outStream, 0xFFFFFFFF);
 
-		Send(outStream, client);
+		Send(outStream, client, ActionResponseReliability);
 	}
 
 	void Server::SendActionPursuit(const ClientPtr& client, uint8_t sequence, uint32_t objectId) {
@@ -1699,33 +1974,26 @@ namespace RakNet {
 			Write<uint64_t>(outStream, 0);
 		}
 
-		Send(outStream, client);
+		Send(outStream, client, ActionResponseReliability);
 	}
 
-	void Server::SendActionCommandResponse(const ClientPtr& client, const AbilityCommandResponse& data, uint8_t sequence) {
-		BitStream outStream(57);
+	void Server::SendActionAccepted(const ClientPtr& client, const Game::HeroAction::Accepted& reply) {
+		// The client reads 0x38 bytes (0x537d90) and takes this for the pending request with the same
+		// sync byte (0x4dee10); game/heroaction.h has the fields and where 0x4d64d0 puts them.
+		const auto bytes = Game::HeroAction::EncodeAccepted(reply);
+		BitStream outStream(1 + bytes.size());
 		outStream.Write(PacketID::ActionCommandResponse);
+		outStream.Write(reinterpret_cast<const char*>(bytes.data()), static_cast<unsigned int>(bytes.size()));
+		Send(outStream, client, ActionResponseReliability);
+	}
 
-		// The client only accepts the response for its pending command if this matches (byte_143FD6E)
-		Write<uint8_t>(outStream, sequence);
-		Write<uint8_t>(outStream, 0x01);
-		Write<uint8_t>(outStream, 0x00); // unused
-		Write<uint8_t>(outStream, 0x00); // unused
-
-		Write<uint32_t>(outStream, data.abilityId);
-		Write<uint32_t>(outStream, 1);
-		Write<uint32_t>(outStream, 0); // unused
-
-		auto time = mGame.GetTime();
-		Write<uint64_t>(outStream, time); // start of the cast ([esi+20h], [esi+24h]) sub_4E1FE0
-		Write<uint64_t>(outStream, time + data.timeImmobilized); // ([esi+28h], [esi+2Ch])
-		Write<uint64_t>(outStream, time + data.cooldown); // arg_0 -> sub_9D7A00_3 (packed as 64 bit)
-		Write<uint64_t>(outStream, time); // arg_0 -> sub_9D7A00_4 (packed as 64 bit)
-
-		Write<uint32_t>(outStream, 0); // unused
-		Write<uint32_t>(outStream, data.userData);
-
-		Send(outStream, client);
+	void Server::SendActionRelease(const ClientPtr& client, uint8_t sequence) {
+		// Type 4 (0x4d64d0 case 4), the whole 0x38 bytes as the native server sends it (0x9bdae0).
+		const auto bytes = Game::HeroAction::EncodeReleased(sequence);
+		BitStream outStream(1 + bytes.size());
+		outStream.Write(PacketID::ActionCommandResponse);
+		outStream.Write(reinterpret_cast<const char*>(bytes.data()), static_cast<unsigned int>(bytes.size()));
+		Send(outStream, client, ActionResponseReliability);
 	}
 
 	void Server::SendObjectJump(
@@ -2030,17 +2298,14 @@ namespace RakNet {
 		Send(outStream, client);
 	}
 
-	void Server::SendAnimationState(const ClientPtr& client, const Game::ObjectPtr& object, uint32_t state, uint64_t timestamp, bool overlay, float scale) {
-		BitStream outStream(8);
+	void Server::SendAnimationState(const ClientPtr& client, const Game::ObjectPtr& object, uint32_t state, uint64_t timestamp, bool overlay, float scale, uint32_t gate) {
+		// 0x53a1f0 reads 0x19 bytes; the last is the gate, which it compares with the hero's action sync
+		// (game/heroaction.h). The native server's nGameObject animation calls send 0 (0xa01670), its
+		// PlayAnimationSequence the request's sync byte (0xa66a50).
+		const auto bytes = Game::HeroAction::EncodeAnimationState(object->GetId(), state, timestamp, overlay, scale, gate);
+		BitStream outStream(1 + bytes.size());
 		outStream.Write(PacketID::SetAnimationState);
-
-		Write<uint32_t>(outStream, object->GetId());
-		Write<uint32_t>(outStream, state);
-		Write<uint64_t>(outStream, timestamp);
-		Write<bool>(outStream, overlay);
-		Write<float>(outStream, scale);
-		Write<uint32_t>(outStream, 0); // The client's own sender leaves this at zero
-
+		outStream.Write(reinterpret_cast<const char*>(bytes.data()), static_cast<unsigned int>(bytes.size()));
 		Send(outStream, client);
 	}
 
@@ -2052,7 +2317,7 @@ namespace RakNet {
 		Write<uint32_t>(outStream, state);
 		Write<uint64_t>(outStream, timestamp);
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
 	void Server::SendGamePrepareForStart(const ClientPtr& client) {
@@ -2225,8 +2490,19 @@ namespace RakNet {
 			}
 
 			case 1: {
-				float secondsUntilDeployment = 30.0f;
-				// add some timer to force start game
+				// The vote's countdown (0x449290 -> 0x527950). With the level's end on it counts down from
+				// the first time it is asked for, so asking again does not restart it. INFERRED: 30 s, as
+				// before; what the original allowed, and what happened when it ran out, is not known, and
+				// nothing happens then.
+				constexpr uint64_t voteMilliseconds = 30'000;
+				float secondsUntilDeployment = voteMilliseconds / 1000.f;
+				if (Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
+					const auto now = mGame.GetTime();
+					if (mVoteDeadlineMs == 0 || now > mVoteDeadlineMs + voteMilliseconds) {
+						mVoteDeadlineMs = now + voteMilliseconds;
+					}
+					secondsUntilDeployment = now >= mVoteDeadlineMs ? 0.f : (mVoteDeadlineMs - now) / 1000.f;
+				}
 
 				Write<float>(outStream, secondsUntilDeployment);
 				break;
@@ -2240,12 +2516,23 @@ namespace RakNet {
 			}
 		}
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
 	void Server::SendChainCashOutMessages(const ClientPtr& client, uint8_t value) {
-		// Packet size: 0x04
 		BitStream outStream(8);
+		if (Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
+			// The cash-out state reads only ChainCashOut 0xAB, subtype 0 and then 712 bytes (handler
+			// 0x4499d0 -> 0x449410, shown by 0x409f10); other subtypes are drained.
+			outStream.Write(PacketID::ChainCashOutMsgs);
+			Write<uint8_t>(outStream, 0);
+			mGame.GetCashOutData().WriteTo(outStream);
+			Send(outStream, client, StateReliability);
+			mCashOutSent.insert(client->GetId());
+			return;
+		}
+
+		// The old opcode, which the cash-out state never reads.
 		outStream.Write(PacketID::ChainVoteMsgs);
 
 		Write<uint8_t>(outStream, value);
@@ -2254,73 +2541,54 @@ namespace RakNet {
 			// WriteDebugData(outStream, 0x2C8);
 		}
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
-	void Server::SendObjectivesInitForLevel(const ClientPtr& client) {
-		// 100%
+	namespace {
+		// Payloads from game/objectivepackets.h are the client's raw bytes, little-endian already.
+		void WriteBytes(BitStream& stream, const std::vector<uint8_t>& bytes) {
+			if (!bytes.empty()) {
+				stream.Write(reinterpret_cast<const char*>(bytes.data()), static_cast<unsigned int>(bytes.size()));
+			}
+		}
+	}
+
+	void Server::SendObjectivesInitForLevel(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records) {
+		// u8 count, then 56-byte records (reader 0x537aa0).
 		BitStream outStream(8);
 		outStream.Write(PacketID::ObjectivesInitForLevel);
-
-		const auto& objectives = mGame.GetObjectives();
-		uint8_t count = static_cast<uint8_t>(objectives.size());
-
-		Write<uint8_t>(outStream, count);
-		for (uint8_t i = 0; i < count; ++i) {
-			objectives[i].WriteTo(outStream);
-		}
-
-		Send(outStream, client);
+		WriteBytes(outStream, Game::ObjectivePackets::InitForLevel(records));
+		Send(outStream, client, StateReliability);
 	}
 
-	void Server::SendObjectiveUpdate(const ClientPtr& client, uint8_t id, uint32_t voiceover) {
+	void Server::SendObjectiveUpdate(const ClientPtr& client, const Game::ObjectiveUpdate& update) {
+		// 23 bytes (reader 0x536da0). A player byte the client would write out of bounds with gives no
+		// bytes, and then nothing is sent.
+		const auto bytes = Game::ObjectivePackets::Updated(update);
+		if (bytes.empty()) {
+			return;
+		}
+
 		BitStream outStream(8);
 		outStream.Write(PacketID::ObjectiveUpdated);
-
-		const auto& objectives = mGame.GetObjectives();
-		const auto& objective = objectives[id];
-
-		Write<uint32_t>(outStream, objective.id);
-		Write<uint8_t>(outStream, client->GetId()); // player/client id (they are the same)
-		Write<uint8_t>(outStream, static_cast<uint8_t>(objective.medal));
-		Write<uint32_t>(outStream, voiceover);
-		Write<bool>(outStream, false); // show notification
-		Write<uint32_t>(outStream, objective.value);
-		Write<uint32_t>(outStream, 2); // unknown
-		Write<uint32_t>(outStream, 3); // unknown
-
+		WriteBytes(outStream, bytes);
 		Send(outStream, client);
 	}
 
-	void Server::SendObjectivesComplete(const ClientPtr& client) {
+	void Server::SendObjectivesComplete(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records) {
+		// u8 count, the records, then 16 result bytes (reader 0x536ee0).
 		BitStream outStream(8);
 		outStream.Write(PacketID::ObjectivesComplete);
-
-		const auto& objectives = mGame.GetObjectives();
-
-		uint8_t count = static_cast<uint8_t>(objectives.size());
-		uint32_t medals = 0;
-
-		Write<uint8_t>(outStream, count);
-		for (uint8_t i = 0; i < count; ++i) {
-			const auto& objective = objectives[i];
-			objective.WriteTo(outStream);
-
-			medals |= (static_cast<uint32_t>(objective.medal) << (8 * i));
-		}
-
-		Write<uint32_t>(outStream, medals);
-
-		Send(outStream, client);
+		WriteBytes(outStream, Game::ObjectivePackets::Complete(records));
+		Send(outStream, client, StateReliability);
 	}
 
-	void Server::SendObjectiveAdd(const ClientPtr& client, const Objective& objective) {
+	void Server::SendObjectiveAdd(const ClientPtr& client, const Game::ObjectiveRecord& record) {
+		// One record, appended (reader 0x537bf0).
 		BitStream outStream(8);
 		outStream.Write(PacketID::ObjectiveAdd);
-		
-		objective.WriteTo(outStream);
-
-		Send(outStream, client);
+		WriteBytes(outStream, Game::ObjectivePackets::Add(record));
+		Send(outStream, client, StateReliability);
 	}
 
 	void Server::SendPartyMergeComplete(const ClientPtr& client) {
@@ -2381,14 +2649,13 @@ namespace RakNet {
 		Send(outStream, client);
 	}
 
-	void Server::SendQuickGame(const ClientPtr& client) {
+	void Server::SendQuickGame(const ClientPtr& client, uint8_t subtype) {
 		BitStream outStream(8);
 		outStream.Write(PacketID::QuickGameMsgs);
 
-		// honestly im not 100% sure yet, ignore all
-		// if true: [set state Spaceship]
-		bool reset = true;
-		Write<bool>(outStream, reset);
+		// One byte (Dungeon handler 0x451040): 0 fades to the spaceship; others are drained, which is
+		// why the 1 sent on every arrival does nothing.
+		Write<uint8_t>(outStream, subtype);
 
 		Send(outStream, client);
 	}
@@ -2406,7 +2673,7 @@ namespace RakNet {
 		*/
 		Write<uint8_t>(outStream, state);
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
 	void Server::SendJuggernautGame(const ClientPtr& client) {
@@ -2491,7 +2758,7 @@ namespace RakNet {
 
 		Write<uint64_t>(outStream, utils::get_unix_time());
 
-		Send(outStream, client);
+		Send(outStream, client, StateReliability);
 	}
 
 	void Server::SendTestPacket(const ClientPtr& client, MessageID id, const std::vector<uint8_t>& data) {

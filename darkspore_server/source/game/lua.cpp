@@ -4,6 +4,7 @@
 #include "conditionregistry.h"
 
 #include "instance.h"
+#include "levelobjectives.h"
 #include "scriptsource.h"
 #include "objectmanager.h"
 #include "serverevent.h"
@@ -84,6 +85,19 @@
 */
 
 
+namespace {
+	// A script thread that runs this long without waiting is stopped with an error, which ends its
+	// cast and frees the thread. Lua::Update resumes threads on the game thread, so one that never
+	// waits (a Repair cast whose caster was removed) stopped every update and packet for everyone.
+	constexpr int runawayInstructions = 50'000'000;
+
+	void StopRunaway(lua_State* L, lua_Debug*) {
+		// At once again, so a pcall in the script cannot swallow it and loop on.
+		lua_sethook(L, StopRunaway, LUA_MASKCOUNT, 1);
+		luaL_error(L, "ran %d instructions without waiting", runawayInstructions);
+	}
+}
+
 // Game
 namespace Game {
 	// LuaThread
@@ -120,7 +134,9 @@ namespace Game {
 		const auto onFailure = std::move(mOnNextResumeFailure);
 		mOnNextResumeFailure = nullptr;
 
+		watch(true);
 		sol::protected_function_result result = mCoroutine(sol::as_args(results));
+		watch(false);
 		const bool failed = !result.valid();
 		if (failed) {
 			sol::error err = result;
@@ -135,6 +151,16 @@ namespace Game {
 			onFailure();
 		}
 		return done;
+	}
+
+	void LuaThread::watch(bool on) {
+		// Each run gets the whole count again. Off between runs, since C++ also calls functions that
+		// were made on this thread's state, outside any run.
+		if (on) {
+			lua_sethook(lua_state(), StopRunaway, LUA_MASKCOUNT, runawayInstructions);
+		} else {
+			lua_sethook(lua_state(), nullptr, 0, 0);
+		}
 	}
 
 	void LuaThread::report(const char* where, const std::string& error) {
@@ -512,6 +538,7 @@ namespace Game {
 		}
 
 		PreloadModifiers();
+		PreloadTutorials();
 
 		// Some abilities read their modifier's table while they load (Blitz's LightningRogueSupport
 		// reads nModifier_LightningRogueSupport), and that only exists once the modifiers ran.
@@ -521,10 +548,22 @@ namespace Game {
 		}
 		std::cout << "Game ability scripts: " << mAbilities.size() << " registered, " << failed << " failed." << std::endl;
 
+		PreloadObjectives();
+
 		// These only exist once a script has finished running, not when it registers.
 		for (const auto& [_, ability] : mAbilities) {
 			ability->FindNumberedTick();
 		}
+	}
+
+	void Lua::PreloadObjectives() {
+		// Each objective script registers itself under its own name (nObjective.RegisterObjective).
+		auto* objectives = mGame.GetLevelObjectives();
+		if (!objectives) {
+			return;
+		}
+		const auto failed = objectives->LoadScripts();
+		std::cout << "Game objective scripts: " << objectives->GetSystem().CountDefinitions() << " registered, " << failed << " failed." << std::endl;
 	}
 
 	void Lua::PreloadModifiers() {
@@ -556,6 +595,35 @@ namespace Game {
 			++registered;
 		}
 		std::cout << "Game modifier scripts: " << registered << " registered, " << failed << " failed." << std::endl;
+	}
+
+	void Lua::PreloadTutorials() {
+		// The tutorial jobs a level trigger names as its Lua callback (zelems_1's boss trigger runs
+		// nTutorial_SoloSupportUnlock.main). They sit in a folder of their own, under its hash.
+		const std::filesystem::path folder = "data/serverdata/0x24F78AA1";
+		if (!std::filesystem::exists(folder)) {
+			return;
+		}
+
+		size_t loaded = 0;
+		size_t failed = 0;
+		for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+			const auto name = entry.path().filename().string();
+			if (entry.path().extension() != ".lua" || !utils::string_iequals(std::string_view(name).substr(0, 9), "tutorial_")) {
+				continue;
+			}
+
+			sol::protected_function_result result = LoadFile(entry.path().string());
+			if (!result.valid()) {
+				sol::error err = result;
+				std::cout << err.what() << std::endl;
+				++failed;
+			} else {
+				++loaded;
+			}
+		}
+
+		std::cout << "Game tutorial scripts: " << loaded << " loaded, " << failed << " failed." << std::endl;
 	}
 
 	Instance& Lua::GetGame() {
@@ -751,6 +819,21 @@ namespace Game {
 
 		// Last, because this thread is free again and the script can start others.
 		if (cast.valid()) {
+			// A player's request ends with its cast, which lets go of the hero: the native server sends the
+			// type-4 release when an instance of a player's hero ends (0x9e09d0 -> 0x9bdae0), whatever ended
+			// it (its script, a cancel, a swap, death). Once: ReleaseAgent may have sent it already.
+			sol::table context = cast;
+			const sol::optional<uint8_t> sync = context["requestSync"];
+			if (sync && !context.get_or("released", false)) {
+				context["released"] = true;
+				mGame.ReleaseHeroRequest(context.get_or<uint32_t>("requestObject", 0), *sync, "end");
+			}
+			// Its reply told the client when a manual ability's cooldown ends; one that never paid has none.
+			if (sync && !context.get_or("paid", false)) {
+				const sol::optional<sol::table> ability = context["ability"];
+				mGame.EndUnpaidRequest(context.get_or<uint32_t>("requestObject", 0), ability ? ability->get_or<uint32_t>("id", 0) : 0,
+					static_cast<int32_t>(context.get_or("rank", 1)));
+			}
 			sol::function endCast = mState["nAbility"]["EndCast"];
 			if (!SpawnThread()->call<void>(endCast, sol::table(cast))) {
 				// A Deactivate that failed stopped EndCast before the cast's changes came off.
@@ -808,6 +891,9 @@ namespace Game {
 		mRequiresAgent = mSelf.get_or("requiresAgent", false);
 		mHasGlobalCooldown = mSelf.get_or("noGlobalCooldown", false) == false;
 		mShouldPursue = mSelf.get_or("shouldPursue", false);
+		// The field table 0xf895d0 gives minimumChannelTimeMs a default of 1500 (0x5dc); no hero channel sets it.
+		mChannelled = mSelf.get_or("channelled", false);
+		mMinimumChannelMs = static_cast<uint32_t>(std::max(0.0, mSelf.get_or("minimumChannelTimeMs", 1500.0)));
 	}
 
 	const std::string& Ability::GetName() const {
@@ -840,6 +926,13 @@ namespace Game {
 
 	bool Ability::ShouldPursue() const {
 		return mShouldPursue;
+	}
+
+	std::optional<uint32_t> Ability::GetMinimumChannelMs() const {
+		if (!mChannelled) {
+			return std::nullopt;
+		}
+		return mMinimumChannelMs;
 	}
 
 	AbilityCostData Ability::GetCostData(const ObjectPtr& object, int32_t rank) const {
@@ -956,7 +1049,8 @@ namespace Game {
 		}
 	}
 
-	bool Ability::Tick(ObjectPtr object, ObjectPtr target, glm::vec3 cursorPosition, int32_t rank) const {
+	bool Ability::Tick(ObjectPtr object, ObjectPtr target, glm::vec3 cursorPosition, int32_t rank,
+		const std::optional<HeroAction::CastRequest>& request) const {
 		if (!mTickFn) {
 			return false;
 		}
@@ -964,11 +1058,56 @@ namespace Game {
 		// A script can run long after its hero is free, while a shot flies, so it never blocks a new cast.
 		LuaThread* thread = object ? mLua.SpawnThreadFor(object) : mLua.SpawnThread();
 
+		// castTick's request (nAbility.BeginCast): nil for anyone's cast but a player's request.
+		sol::object requestValue = sol::lua_nil;
+		if (request) {
+			sol::table table = sol::state_view(mLua.GetState()).create_table();
+			if (request->step) {
+				table["step"] = *request->step;
+			}
+			table["sync"] = request->sync;
+			requestValue = table;
+		}
+
 		// A copy: sol hands Lua a pointer to a vector passed by reference, and this one is gone once
 		// the script first waits. Quantum Blink read its target there after its wind-up, got
 		// garbage, and slid the hero off the map.
-		thread->call<void>(mEnvironment, mTickFn, mSelf, object, target, glm::vec3(cursorPosition), rank);
+		thread->call<void>(mEnvironment, mTickFn, mSelf, object, target, glm::vec3(cursorPosition), rank, requestValue);
 		return true;
+	}
+
+	HeroAction::Sequence Ability::GetSequence() const {
+		HeroAction::Sequence sequence;
+		sol::state_view state(mLua.GetState());
+		sol::protected_function read = state["AbilityApi"]["Sequence"];
+		sol::protected_function_result result = read(mSelf);
+		if (!result.valid()) {
+			sol::error error = result;
+			mLua.Trace("ERROR sequence ability=" + std::to_string(mId) + " " + error.what());
+			return sequence;
+		}
+		sequence.selection = static_cast<HeroAction::Selection>(result.get<int32_t>(0));
+		sequence.count = std::max<int32_t>(result.get<int32_t>(1), 1);
+		return sequence;
+	}
+
+	HeroAction::StepTiming Ability::GetStepTiming(uint32_t step, int32_t rank, uint32_t agentId) const {
+		HeroAction::StepTiming timing;
+		sol::state_view state(mLua.GetState());
+		sol::protected_function read = state["AbilityApi"]["StepTiming"];
+		sol::protected_function_result result = read(mSelf, step, std::max(1, rank), agentId);
+		if (!result.valid()) {
+			sol::error error = result;
+			mLua.Trace("ERROR timing ability=" + std::to_string(mId) + " " + error.what());
+			return timing;
+		}
+		timing.hit = result.get<float>(0);
+		timing.release = result.get<float>(1);
+		return timing;
+	}
+
+	bool Ability::IsBasic() const {
+		return utils::enum_wrapper { mDescriptors }.test(Descriptors::IsBasic);
 	}
 
 	// Objective
