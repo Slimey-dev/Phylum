@@ -8,6 +8,7 @@
 #include "levelencounters.h"
 #include "lua.h"
 #include "modifiersystem.h"
+#include "npcscaling.h"
 #include "object.h"
 #include "objectmanager.h"
 #include "scriptgaps.h"
@@ -1773,13 +1774,15 @@ namespace {
 		-- comes within distance of its goal (true), or the object is gone or the timeout runs out
 		-- (false). The server places the object at once, so it waits on what the client still walks.
 		-- The fraction and the give-up flag are left out: a counted walk always gets closer.
-		-- It always waits an update first, as the client's does (0xa08d40 ends in lua_yield, 0x8f3fe0, and
+		-- It always waits a game step first, as the client's does (0xa08d40 ends in lua_yield, 0x8f3fe0, and
 		-- tests at the resume, 0xa08610), also for an object that is gone or already there: Repair's and
-		-- ConsumeCorpse's loops have no other wait, and spun the server with a removed agent.
+		-- ConsumeCorpse's loops have no other wait, and spun the server with a removed agent. The client
+		-- wakes a waiting thread once a sim step (0x8f10c0, from the sim update 0x9bf1b0). One Lua update
+		-- (about 1 ms) let a ConsumeCorpse eater at a fading corpse plan a walk some 1000 times a second.
 		function nThread.WaitForNearGoal(id, distance, fraction, timeout, giveUpIfNotCloser)
 			distance = math.max(tonumber(distance) or 0, 0)
 			timeout = tonumber(timeout) or -1
-			nThread.Sleep(0)
+			nThread.Sleep(50)
 			while true do
 				local object = get(id)
 				if not object then
@@ -2109,14 +2112,27 @@ namespace Game {
 		};
 
 		sol::table players = mState["nPlayer"].get_or_create<sol::table>();
-		// INFERRED: the client tests the player's progress against the difficulty (player + 0x125c,
-		// 0xa15fb0); the server keeps that as the chain level's completed flag.
-		players["HasBeatenThisLevel"] = [this](sol::object) {
-			return GetGame().GetChainData().IsCompleted();
+		// Both take a player index as a number, truncated (0xa054c0 and 0xa05120 read it as
+		// lua_tonumber, so anything else is 0, and look it up with 0x9be1b0); no such player gives
+		// false and changes nothing.
+		const auto playerAt = [this](sol::object index) -> PlayerPtr {
+			const auto slot = static_cast<int64_t>(index.is<double>() ? index.as<double>() : 0.0);
+			return slot >= 0 && slot < 4 ? GetGame().GetPlayerByIndex(static_cast<uint8_t>(slot)) : nullptr;
 		};
-		// Squad abilities unlock through the account, which the server does not keep yet.
-		players["UnlockNextAbility"] = [this](sol::object player) {
-			Trace("UNLOCK next ability player=" + std::to_string(player.is<uint32_t>() ? player.as<uint32_t>() : 0) + " skipped=not kept yet");
+		// The player's chain progression against the chain level (0xa054c0), as the client's own
+		// tutorial scripts test it with the same LabsPlayer field.
+		players["HasBeatenThisLevel"] = [this, playerAt](sol::object index) {
+			const auto player = playerAt(index);
+			return player && player->HasBeatenLevel(GetGame().GetChainData().GetLevelIndex());
+		};
+		players["UnlockNextAbility"] = [this, playerAt](sol::object index) {
+			const auto player = playerAt(index);
+			if (!player) {
+				Trace("UNLOCK no player");
+				return;
+			}
+			const auto [before, after] = player->UnlockNextAbility();
+			Trace(std::format("UNLOCK player={} count={}->{}", player->GetId(), before, after));
 		};
 
 		// Graphics states by object id (the obelisks' InteractWithObelisk and InteractHealthObelisk set
@@ -2196,11 +2212,16 @@ namespace Game {
 			return std::format("0x{:08X}", utils::hash_id(name));
 		};
 
-		auto gapLog = std::make_shared<std::ofstream>(mGapLogPath, std::ios::app);
-		auto gaps = std::make_shared<ScriptGaps>(*gapLog);
+		// sol2 names a lambda's metatable by its function and signature only, so two bindings with one
+		// signature in one function share a destructor: the first one registered runs on both. Record
+		// held two shared_ptrs and ScriptTrace holds `this`, so closing the state read past the end of
+		// ScriptTrace's block and freed garbage (the lua_close crash). Bindings capture only `this`, and
+		// the script-bindings-keep-their-own-destructor self-check finds a pair that would clash.
+		mGapLog = std::make_unique<std::ofstream>(mGapLogPath, std::ios::app);
+		mGaps = std::make_unique<ScriptGaps>(*mGapLog);
 		sol::table scriptGaps = mState.create_named_table("ScriptGaps");
-		scriptGaps["Record"] = [gapLog, gaps](const std::string& name) {
-			gaps->Record(name);
+		scriptGaps["Record"] = [this](const std::string& name) {
+			mGaps->Record(name);
 		};
 
 		// The cast's agent hears the events sent to it while it runs (see AbilityEventDelivery).
@@ -2258,6 +2279,13 @@ namespace Game {
 		};
 		tuning["DodgePercentCap"] = [] { return MagicNumbers::Game().dodgePercentCap; };
 		tuning["ResistPercentCap"] = [] { return MagicNumbers::Game().resistPercentCap; };
+		// The level's factor on an enemy's health (client 0xa044d0 -> 0x9e2430). The CitadelBasicShield
+		// passive sizes its shields by it, and objective_HugeDamage its damage threshold (35 x it).
+		sol::table attribute = mState["nAttribute"].get_or_create<sol::table>();
+		attribute["GetHealthMultiplierForDifficulty"] = [this]() {
+			const auto& chain = GetGame().GetChainData();
+			return NpcScaling::HealthMultiplier(DifficultyTuning::Game(), chain.GetLevelIndex(), chain.GetStarLevel());
+		};
 
 		modifierEngine["AdoptThread"] = [this](sol::this_state L, uint32_t id) {
 			const auto thread = GetThread(L);

@@ -117,3 +117,33 @@ TEST_CASE("ObjectivesComplete is the records and then sixteen result bytes") {
 
 	CHECK(ObjectivePackets::Complete({}).size() == 1 + 16);
 }
+
+// The vote's end-of-level panel shows bytes 1-3 of each player's four as that player's medal columns
+// (0x536ee0 stores them, 0x43ed00 reads them). INFERRED order: gold, silver, bronze.
+TEST_CASE("ObjectivesComplete's result bytes are each player's 0, gold, silver and bronze") {
+	MedalCounts medals;
+	medals.gold = { 1, 4, 0, 300 };
+	medals.silver = { 2, 5, 0, 0 };
+	medals.bronze = { 3, 6, 0, 0 };
+	const auto bytes = ObjectivePackets::Complete({ Obelisks() }, medals);
+
+	REQUIRE(bytes.size() == 1 + 56 + 16);
+	const std::vector<uint8_t> results(bytes.end() - 16, bytes.end());
+	// Player-major, as the reader takes four bytes a player.
+	CHECK(results == std::vector<uint8_t> { 0, 1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0, 255, 0, 0 });
+}
+
+TEST_CASE("each player's medals are counted from the records, a group objective's from player 0") {
+	ObjectiveRecord group;
+	group.id = finishLevelQuickly;
+	group.state = { 4, 0, 0, 0 };
+	// Obelisks: gold, silver, bronze and failed for players 0-3.
+	const auto medals = MedalCounts::Count({ Obelisks(), group }, [](uint32_t id) { return id == finishLevelQuickly; });
+
+	CHECK(medals.gold == std::array<uint32_t, 4> { 2, 1, 1, 1 });
+	CHECK(medals.silver == std::array<uint32_t, 4> { 0, 1, 0, 0 });
+	CHECK(medals.bronze == std::array<uint32_t, 4> { 0, 0, 1, 0 });
+
+	const auto plain = MedalCounts::Count({ Obelisks(), group }, nullptr);
+	CHECK(plain.gold == std::array<uint32_t, 4> { 2, 0, 0, 0 });
+}

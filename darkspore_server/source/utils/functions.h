@@ -184,8 +184,24 @@ namespace utils {
 	}
 
 	// Helpers
+	// One seed for the process. Each thread's generator starts from it on its first roll, and again
+	// after seed(). Until seed() is called, that is std::mt19937's default seed.
 	class random {
 		public:
+			static void seed(uint32_t value);
+			static uint32_t current_seed();
+
+			// seed(), and C rand() too. The game's Lua scripts roll math.random, which is rand() in
+			// Lua 5.1, so a played session seeds both. The checks call seed() only: their scripts keep
+			// rand()'s own start, so their verdicts stay where they are.
+			static void seed_session(uint32_t value);
+
+			// Gives this thread its own stream: the process seed mixed with the stream's number. A game
+			// thread takes a new stream when it starts, so each game rolls its own sequence. Streams are
+			// numbered 1, 2, 3 and so on after each seed(), so one seed plays a session's games again.
+			// Returns the stream's number.
+			static uint32_t use_new_stream();
+
 			template<typename T> requires std::is_enum_v<T>
 			static T get(T min, T max) {
 				using Tu = std::underlying_type_t<T>;
@@ -196,18 +212,18 @@ namespace utils {
 			static T get(T min, T max) {
 				if constexpr (sizeof(T) == 1) { // for i8, u8, etc
 					std::uniform_int_distribution<int16_t> distribution(static_cast<int16_t>(min), static_cast<int16_t>(max));
-					return static_cast<T>(distribution(sGenerator));
+					return static_cast<T>(distribution(generator()));
 				} else if constexpr (std::is_floating_point_v<T>) {
 					std::uniform_real_distribution<T> distribution(min, max);
-					return distribution(sGenerator);
+					return distribution(generator());
 				} else if constexpr (std::is_integral_v<T>) {
 					std::uniform_int_distribution<T> distribution(min, max);
-					return distribution(sGenerator);
+					return distribution(generator());
 				}
 			}
 
 		private:
-			static thread_local std::mt19937 sGenerator;
+			static std::mt19937& generator();
 	};
 
 	template<typename T, typename U = std::underlying_type_t<T>> requires std::is_enum_v<T>

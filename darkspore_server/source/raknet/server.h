@@ -282,7 +282,7 @@ namespace RakNet {
 			// The objective packets, with the bytes game/objectivepackets.h builds from the client's readers.
 			void SendObjectivesInitForLevel(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records);
 			void SendObjectiveUpdate(const ClientPtr& client, const Game::ObjectiveUpdate& update);
-			void SendObjectivesComplete(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records);
+			void SendObjectivesComplete(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records, const Game::MedalCounts& medals);
 			void SendObjectiveAdd(const ClientPtr& client, const Game::ObjectiveRecord& record);
 			// payload is Game::EncodeDirectorState's: the field mask and the fields it names.
 			void SendDirectorState(const ClientPtr& client, const std::vector<uint8_t>& payload);

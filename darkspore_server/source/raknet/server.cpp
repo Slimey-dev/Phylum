@@ -156,6 +156,9 @@ namespace RakNet {
 	void Server::start(uint16_t port) {
 		mThread = std::thread([this, port] {
 			CrashReport::GuardThread();
+			// The game's rolls happen on this thread. Its own stream keeps one game from rolling the
+			// same crits, damage and catalysts as the game before it.
+			utils::random::use_new_stream();
 			mSelf = RakNetworkFactory::GetRakPeerInterface();
 			// mSelf->SetTimeoutTime(30000, UNASSIGNED_SYSTEM_ADDRESS);
 			mSelf->SetTimeoutTime(0xFFFFFFFF, UNASSIGNED_SYSTEM_ADDRESS);
@@ -990,6 +993,12 @@ namespace RakNet {
 			RejectRequest(client, command.data.unk[0], command.data.objectId, "no ability");
 			return;
 		}
+		// The client never asks for a locked index (0x4df1f0 refuses it first, -0x2704), so this only
+		// covers a request sent before the count reached it. The native reply for it is not known.
+		if (!player->IsAbilityUnlocked(command.ability.index)) {
+			RejectRequest(client, command.data.unk[0], command.data.objectId, "locked");
+			return;
+		}
 
 		// The client sends a held basic up to 250 ms before the action before it lets go of the hero, an
 		// active up to 1 s before (0x4df1f0 against 0x4de940's busy time), and predicts either only once
@@ -1075,6 +1084,11 @@ namespace RakNet {
 
 		if (combatData.abilityId == 0) {
 			TraceAction(std::format("unanswered object={} sync={} cause=no squad ability", object->GetId(), command.data.unk[0]));
+			return;
+		}
+		// As for a hero's own ability: a squad slot opens only at a count of 5 or more (0x9c2a60).
+		if (const auto& player = client->GetPlayer(); player && !player->IsAbilityUnlocked(command.ability.index)) {
+			RejectRequest(client, command.data.unk[0], command.data.objectId, "locked");
 			return;
 		}
 
@@ -1697,7 +1711,11 @@ namespace RakNet {
 			}
 		}
 
-		Send(outStream, client);
+		// The unlocked count (field 21) is sent once per change and never again: lost, the client would
+		// keep its old count all level and show an unlocked ability locked, or a locked one open that the
+		// server then refuses. So an update that carries it goes reliably, as the level's one-shot state.
+		const bool carriesUnlockedCount = (updateBits & labsPlayerBits::PlayerBits) && player->HasUnlockedCountUpdate();
+		Send(outStream, client, carriesUnlockedCount ? StateReliability : UNRELIABLE_WITH_ACK_RECEIPT);
 	}
 
 	void Server::SendDirectorState(const ClientPtr& client, const std::vector<uint8_t>& payload) {
@@ -2575,11 +2593,11 @@ namespace RakNet {
 		Send(outStream, client);
 	}
 
-	void Server::SendObjectivesComplete(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records) {
-		// u8 count, the records, then 16 result bytes (reader 0x536ee0).
+	void Server::SendObjectivesComplete(const ClientPtr& client, const std::vector<Game::ObjectiveRecord>& records, const Game::MedalCounts& medals) {
+		// u8 count, the records, then each player's four result bytes (reader 0x536ee0).
 		BitStream outStream(8);
 		outStream.Write(PacketID::ObjectivesComplete);
-		WriteBytes(outStream, Game::ObjectivePackets::Complete(records));
+		WriteBytes(outStream, Game::ObjectivePackets::Complete(records, medals));
 		Send(outStream, client, StateReliability);
 	}
 

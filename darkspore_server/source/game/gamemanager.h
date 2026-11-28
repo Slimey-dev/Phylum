@@ -22,6 +22,9 @@ namespace Game {
 			// Game
 			static InstancePtr CreateGame();
 			static void RemoveGame(uint32_t id);
+			// Before exit, while the scheduler still runs: a game left in sGames closes its Lua in static
+			// destruction, after sol2's static names are gone, which reads freed memory.
+			static void RemoveAllGames();
 
 			static InstancePtr GetGame(uint32_t id);
 			static void StartGame(uint32_t id);

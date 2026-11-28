@@ -9,15 +9,41 @@
 
 // Game
 namespace Game {
-	DifficultyTuning::DifficultyTuning(std::vector<float> ratingConversions) : mRatingConversions(std::move(ratingConversions)) {}
+	namespace {
+		// Each value sits one level deeper: <entry><entry>10.0</entry></entry>
+		std::vector<float> ReadTable(const pugi::xml_node& root, const char* name) {
+			std::vector<float> values;
+			for (const auto& entry : root.child(name).children("entry")) {
+				values.push_back(entry.child("entry").text().as_float());
+			}
+			return values;
+		}
+
+		float Row(const std::vector<float>& table, uint32_t difficulty, float empty) {
+			if (table.empty()) {
+				return empty;
+			}
+
+			const size_t last = table.size() - 1;
+			const size_t index = std::min<size_t>(difficulty > 0 ? difficulty - 1 : 0, last);
+			return table[index];
+		}
+	}
+
+	DifficultyTuning::DifficultyTuning(std::vector<float> ratingConversions) {
+		mTables.ratingConversions = std::move(ratingConversions);
+	}
+
+	DifficultyTuning::DifficultyTuning(Tables tables) : mTables(std::move(tables)) {}
 
 	DifficultyTuning DifficultyTuning::FromXml(const pugi::xml_node& root) {
-		// Each value sits one level deeper: <entry><entry>10.0</entry></entry>
-		std::vector<float> ratingConversions;
-		for (const auto& entry : root.child("RatingConversion").children("entry")) {
-			ratingConversions.push_back(entry.child("entry").text().as_float());
-		}
-		return DifficultyTuning(std::move(ratingConversions));
+		Tables tables;
+		tables.ratingConversions = ReadTable(root, "RatingConversion");
+		tables.healthIncreases = ReadTable(root, "HealthPercentIncrease");
+		tables.damageIncreases = ReadTable(root, "DamagePercentIncrease");
+		tables.starModeHealthMult = root.child("StarModeHealthMult").text().as_float(1.f);
+		tables.starModeDamageMult = root.child("StarModeDamageMult").text().as_float(1.f);
+		return DifficultyTuning(std::move(tables));
 	}
 
 	const DifficultyTuning& DifficultyTuning::Game() {
@@ -35,12 +61,14 @@ namespace Game {
 	}
 
 	float DifficultyTuning::GetRatingConversion(uint32_t difficulty) const {
-		if (mRatingConversions.empty()) {
-			return 0.f;
-		}
+		return Row(mTables.ratingConversions, difficulty, 0.f);
+	}
 
-		const size_t last = mRatingConversions.size() - 1;
-		const size_t index = std::min<size_t>(difficulty > 0 ? difficulty - 1 : 0, last);
-		return mRatingConversions[index];
+	float DifficultyTuning::GetHealthIncrease(uint32_t difficulty) const {
+		return Row(mTables.healthIncreases, difficulty, 1.f);
+	}
+
+	float DifficultyTuning::GetDamageIncrease(uint32_t difficulty) const {
+		return Row(mTables.damageIncreases, difficulty, 1.f);
 	}
 }

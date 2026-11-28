@@ -285,6 +285,7 @@ namespace Game {
 			}
 			else {
 				response.result() = boost::beast::http::status::not_found;
+				response.note() = "no file " + wholePath;
 				return;
 			}
 		}
@@ -522,6 +523,7 @@ namespace Game {
 			std::string path = storagePath + request.uri.resource();
 			if (!std::filesystem::exists(path)) {
 				path = storagePath + "default.png";
+				response.note() = "no file, sent default.png";
 			}
 
 			response.version() |= 0x1000'0000;

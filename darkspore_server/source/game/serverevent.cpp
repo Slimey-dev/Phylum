@@ -83,7 +83,10 @@ namespace Game {
 		reflector.write<11>(mFacing);
 		reflector.write<12>(mOrientation);
 		reflector.write<13>(mTargetPoint);
-		// 14-15 (unused)
+		if (mTextValue != 0) {
+			reflector.write<14>(mTextValue);
+		}
+		// 15 (unused)
 		reflector.write<16>(mIgnoreFlags);
 		// 17-25 (unused)
 		reflector.end();

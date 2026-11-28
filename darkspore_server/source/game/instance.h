@@ -22,11 +22,14 @@
 #include <memory>
 #include <functional>
 
+#include "animationtrace.h"
 #include "castpursuit.h"
 #include "heroaction.h"
 #include "director.h"
 #include "directorspawner.h"
 #include "killtally.h"
+#include "orbdrops.h"
+#include "triggeroccupancy.h"
 #include "levelclock.h"
 #include "levelend.h"
 #include "objectivepackets.h"
@@ -281,8 +284,17 @@ namespace Game {
 			// the objectives are scored and sent, and every client goes on to the chain vote.
 			void CompleteLevel();
 			const LevelEnd& GetLevelEnd() const { return mLevelEnd; }
-			// The last hero death, for the resurrect orbs of the death drop (director+0x498, 0x9faf90).
-			uint64_t GetLastHeroDeathMs() const { return mLastHeroDeathMs; }
+			// The last hero death not yet answered by a resurrect orb (director+0x498, 0x9faf90).
+			uint64_t GetLastHeroDeathMs() const { return mResurrectOrbs.GetLastDeathMs(); }
+			// The resurrect orb rule's state (docs/orbs.md).
+			ResurrectOrbGate& GetResurrectOrbGate() { return mResurrectOrbs; }
+			// The draws of the orb drops; the checks script them. nullptr goes back to the director's.
+			void SetOrbRandomForCheck(DirectorRandom* random) { mOrbRandom = random ? random : &mDirectorRandom; }
+			// For the checks: false holds the orb drops off, as ORB_DROPS false does, so that checks
+			// which are not about orbs run as before them.
+			void SetOrbDropsForCheck(bool on) { mOrbDropsForCheck = on; }
+			// For the checks: every dropped orb dropped ms earlier.
+			void AgeOrbsForCheck(uint64_t ms);
 
 			// A player's squad as the client judges it (living heroes, swap admission).
 			SquadState GetSquadState(const PlayerPtr& player) const;
@@ -302,6 +314,8 @@ namespace Game {
 			void OnObjectDestroy(const ObjectPtr& object);
 			// killerId: who dealt the killing blow, 0 when not known (a script's KillObject).
 			void OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId = 0);
+			// A dead object brought back (a Zelem repair, a resurrect orb): a counted spawn is alive again.
+			void OnObjectRevived(const ObjectPtr& object);
 
 			void OnPlayerStart(const PlayerPtr& player);
 			// OnPlayerStart's end: the objectives, every object and the squad, sent to the player's client.
@@ -392,6 +406,16 @@ namespace Game {
 			void DropCatalyst(const PlayerPtr& player, uint32_t catalystSlot);
 			void DropCatalyst();
 
+			// Orbs (docs/orbs.md): dropped orbs go at their noun's lifetime; a deployed hero inside a health
+			// or mana orb's trigger box picks it up. Run by Update.
+			void UpdateOrbs();
+			// The orbs of a death drop or an obelisk's touch, by the client's rule (0x9ce140).
+			void DropOrbs(const ObjectPtr& object);
+			// How hurt the squads are, for the orb's kind (0x9faae0).
+			SquadVitals GetSquadVitals() const;
+			// ORB_DROPS, unless a check holds the drops off.
+			bool OrbDropsOn() const;
+
 			//
 			void BeamOut(const PlayerPtr& player);
 
@@ -459,6 +483,7 @@ namespace Game {
 			std::unique_ptr<RakNet::Server> mServer;
 			std::unique_ptr<ObjectManager> mObjectManager;
 			std::unique_ptr<Lua> mLua;
+			AnimationTrace mAnimationTrace;
 			std::unique_ptr<ModifierSystem> mModifiers;
 			std::unique_ptr<ScriptTriggerVolumes> mTriggerVolumes;
 			std::unique_ptr<AbilityEventDelivery> mEventDelivery;
@@ -523,7 +548,16 @@ namespace Game {
 			KillTally mKillTally;
 			bool mObjectivesStarted = false;
 			bool mLevelExitCreated = false;
-			uint64_t mLastHeroDeathMs = 0;
+			// The death drop's resurrect orb rule (director +0x488 to +0x4ac), its draws, the dropped orbs'
+			// expiry times and when each player last got an orb's "full" message.
+			ResurrectOrbGate mResurrectOrbs;
+			DirectorRandom* mOrbRandom = &mDirectorRandom;
+			DefaultDirectorRandom mOrbScatterRandom;
+			std::vector<std::pair<uint32_t, uint64_t>> mOrbExpiry;
+			std::map<uint32_t, uint64_t> mOrbFullMs;
+			// Which heroes are in each health or mana orb's trigger box, so a pickup comes on the way in.
+			std::map<uint32_t, TriggerOccupancy> mOrbOccupancy;
+			bool mOrbDropsForCheck = true;
 			// When the deployed hero of each player died, for the swap fallback.
 			std::map<uint8_t, uint64_t> mDeadHeroSince;
 			// A player whose hero is dead gets a living one after this long if it asks for none

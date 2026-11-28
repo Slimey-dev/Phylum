@@ -29,6 +29,12 @@ namespace Game {
 		}
 	}
 
+	void GameManager::RemoveAllGames() {
+		while (!sGames.empty()) {
+			RemoveGame(sGames.begin()->first);
+		}
+	}
+
 	InstancePtr GameManager::GetGame(uint32_t id) {
 		auto it = sGames.find(id);
 		return (it != sGames.end()) ? it->second : nullptr;

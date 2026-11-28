@@ -2,6 +2,8 @@
 // Include
 #include "player.h"
 
+#include "abilityunlocks.h"
+#include "config.h"
 #include "instance.h"
 #include "objectmanager.h"
 
@@ -153,13 +155,42 @@ namespace Game {
 		return characterData.mAbilityRanks[std::clamp<size_t>(abilityIndex, 0, 8)];
 	}
 
-	bool Player::IsAbilityLocked(uint8_t abilityIndex) const {
-		if (abilityIndex < mLockedAbilityMin) {
-			return true;
-		} else if (mLockedAbilityMin == 5) {
-			return (abilityIndex - 6) == mCurrentDeckIndex;
-		}
-		return false;
+	bool Player::IsAbilityUnlocked(uint32_t abilityIndex) const {
+		return AbilityUnlocks::IsUnlocked(mLockedAbilityMin, abilityIndex, static_cast<uint32_t>(mCurrentDeckIndex));
+	}
+
+	int32_t Player::GetUnlockedAbilityCount() const {
+		return mLockedAbilityMin;
+	}
+
+	void Player::ResetAbilityUnlocks() {
+		mLockedAbilityMin = AbilityUnlocks::StartCount(mInstance.GetChainData().GetLevelIndex(), mChainProgression,
+			Config::GetBool(ConfigKey::CONFIG_ABILITY_UNLOCKS), Config::GetBool(ConfigKey::CONFIG_DIRECTOR_ENCOUNTERS));
+		mDataBits.set(PlayerDataBits::LockAbilityMin);
+		SetUpdateBits(PlayerUpdateBits::PlayerBits);
+	}
+
+	std::pair<int32_t, int32_t> Player::UnlockNextAbility() {
+		// The native changes only the count; the server sends it in the player's next update.
+		const int32_t before = mLockedAbilityMin;
+		mLockedAbilityMin = AbilityUnlocks::Next(before);
+		mDataBits.set(PlayerDataBits::LockAbilityMin);
+		SetUpdateBits(PlayerUpdateBits::PlayerBits);
+		return { before, mLockedAbilityMin };
+	}
+
+	bool Player::HasUnlockedCountUpdate() const {
+		return mDataBits.test(PlayerDataBits::LockAbilityMin);
+	}
+
+	bool Player::HasBeatenLevel(uint32_t levelIndex) const {
+		return AbilityUnlocks::HasBeaten(mChainProgression, levelIndex);
+	}
+
+	void Player::SetChainProgression(uint32_t progression) {
+		mChainProgression = progression;
+		mDataBits.set(PlayerDataBits::ChainProgression);
+		SetUpdateBits(PlayerUpdateBits::PlayerBits);
 	}
 
 	bool Player::IsOverdriveCharged() const {
@@ -181,7 +212,7 @@ namespace Game {
 		mTeam = 1;
 		mPlayerOnlineId = mUser->get_id();
 		mLockCamera = false;
-		mLockedAbilityMin = 0xFF; // num abilities shown in hud (including squad abilities)
+		ResetAbilityUnlocks(); // abilities usable on the HUD, squad abilities included
 		mLockedDeckIndexMin = 0xFF; // num creatures shown in squad
 		// mbIsCharged = true;
 
@@ -197,7 +228,6 @@ namespace Game {
 		mDataBits.set(PlayerDataBits::Team);
 		mDataBits.set(PlayerDataBits::PlayerOnlineId);
 		mDataBits.set(PlayerDataBits::LockCamera);
-		mDataBits.set(PlayerDataBits::LockAbilityMin);
 		mDataBits.set(PlayerDataBits::LockDeckIndexMin);
 		mDataBits.set(PlayerDataBits::Level);
 		mDataBits.set(PlayerDataBits::DNA);

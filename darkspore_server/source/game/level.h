@@ -6,6 +6,8 @@
 #include "navmesh.h"
 #include "noun.h"
 
+#include <glm/gtc/quaternion.hpp>
+
 #include <unordered_map>
 #include <memory>
 #include <string_view>
@@ -198,6 +200,9 @@ namespace Game {
 			const std::unique_ptr<TeleporterData>& GetTeleporterData() const;
 			const std::unique_ptr<MarkerInteractableData>& GetInteractableData() const;
 			const std::unique_ptr<SpawnTriggerData>& GetSpawnTrigger() const { return mSpawnTrigger; }
+			// triggerComponent's volume (SharedComponentData + 0x20): a plain trigger zone, such as 1-1's
+			// tutorial unlock zone. Null for none.
+			const std::unique_ptr<TriggerVolumeData>& GetTriggerComponent() const { return mTriggerComponent; }
 			const std::vector<EventListener>& GetEventListeners() const { return mEventListeners; }
 
 			// defaultGfxState's name, or empty ("default opened" for a horde door).
@@ -205,7 +210,12 @@ namespace Game {
 			const std::string& GetName() const { return mName; }
 
 			const glm::vec3& GetPosition() const;
+			// rotDegrees, as the client's marker field is named (0xf84ae0): degrees, not radians.
 			const glm::vec3& GetRotation() const;
+			// The rotation as an orientation. The obelisks and teleporters made from markers turn about z
+			// alone, but five that tilt a few degrees; the order of x and y is glm's, INFERRED (the
+			// client's reader is not found).
+			glm::quat GetOrientation() const;
 
 			const std::string& GetNounName() const;
 
@@ -230,6 +240,7 @@ namespace Game {
 			std::unique_ptr<TeleporterData> mTeleporterData;
 			std::unique_ptr<MarkerInteractableData> mInteractableData;
 			std::unique_ptr<SpawnTriggerData> mSpawnTrigger;
+			std::unique_ptr<TriggerVolumeData> mTriggerComponent;
 			std::vector<EventListener> mEventListeners;
 			std::string mDefaultGfxState;
 

@@ -1,6 +1,7 @@
 
 // Include
 #include "user.h"
+#include "accountid.h"
 #include "instance.h"
 
 #include "game/config.h"
@@ -630,8 +631,7 @@ namespace SporeNet {
 		else {
 			user = std::make_shared<User>(name, username, password);
 
-			srand(time(NULL));
-			user->get_account().id = rand();
+			user->get_account().id = NewAccountId();
 
 			std::string filepath = Game::Config::Get(Game::CONFIG_STORAGE_PATH) + "user/" + username + ".xml";
 			if (std::filesystem::exists(filepath)) {

@@ -40,7 +40,8 @@ namespace Game {
 	// LevelEncounters
 	// A level's hordes and its boss fight: the spawnTrigger volumes of the director's horde and boss
 	// markers, the doors, gates and spawners that listen for their events, the encounters they start,
-	// and DirectorState for the HUD (docs/director.md). The instance hands it the chosen markersets
+	// and DirectorState for the HUD (docs/director.md). Also the level's plain trigger zones
+	// (triggerComponent), whose Lua runs the tutorial unlocks. The instance hands it the chosen markersets
 	// once, then updates it every tick. The rules live in LevelTriggers, LevelEvents and
 	// HordeEncounter; this class only joins them to the world.
 	class LevelEncounters final : private LevelTriggerHandler {
@@ -74,6 +75,8 @@ namespace Game {
 			const LevelTriggers& GetTriggers() const;
 			// The trigger made from a marker's spawnTrigger, 0 for none.
 			uint32_t GetTriggerOf(uint32_t markerId) const;
+			// The trigger made from a marker's triggerComponent, 0 for none.
+			uint32_t GetZoneTriggerOf(uint32_t markerId) const;
 			// The encounter a horde or boss marker starts, null for none.
 			const HordeEncounter* GetEncounter(uint32_t markerId) const;
 			// The objects made for the doors, by marker.
@@ -144,6 +147,8 @@ namespace Game {
 			std::map<uint32_t, std::string> mScopes;
 			std::map<uint32_t, Encounter> mEncounters;
 			std::map<uint32_t, Gate> mGates;
+			// The plain trigger zones (triggerComponent), by marker: their trigger handles.
+			std::map<uint32_t, uint32_t> mZones;
 			std::vector<uint32_t> mDoorMarkers;
 			std::map<uint32_t, uint32_t> mDoors;
 			std::vector<AfterCreate> mAfterCreate;

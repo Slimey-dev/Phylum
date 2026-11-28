@@ -78,6 +78,14 @@ namespace Game {
 		mOwnerObject = object;
 	}
 
+	uint8_t Attributes::GetSourcePlayerIndex() const {
+		return mSourcePlayerIndex;
+	}
+
+	void Attributes::SetSourcePlayerIndex(uint8_t playerIndex) {
+		mSourcePlayerIndex = playerIndex;
+	}
+
 	void Attributes::WriteTo(RakNet::BitStream& stream) const {
 		using RakNet::bytes_to_bits;
 		using RakNet::ReallocateStream;

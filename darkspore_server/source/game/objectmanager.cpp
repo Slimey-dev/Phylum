@@ -208,7 +208,7 @@ namespace Game {
 			}
 
 			object->SetPosition(marker->GetPosition());
-			object->SetOrientation(marker->GetRotation());
+			object->SetOrientation(marker->GetOrientation());
 			object->SetMarkerId(marker->GetId());
 
 			object->SetScale(isTeleporter ? 0.f : marker->GetScale());
@@ -219,6 +219,9 @@ namespace Game {
 				interactableData->SetAbility(utils::hash_id(markerInteractableData->GetAbility()));
 				interactableData->SetUsesAllowed(markerInteractableData->GetUsesAllowed());
 				interactableData->SetTimesUsed(0);
+				// The marker's interactable replaces the noun's whole, its challengeValue too (100 on 1-1's
+				// health obelisks, where the noun has 150; 0 on its boss obelisks).
+				interactableData->SetChallengeValue(markerInteractableData->GetChallengeValue());
 			}
 
 			object->OnActivate();
@@ -331,7 +334,11 @@ namespace Game {
 
 	void ObjectManager::Update(float deltaTime) {
 		mOctTree->Update();
-		for (const auto& object : mActiveObjects) {
+		// A tick can make objects (a kill from a passive's tick drops orbs), and an insert that rehashed
+		// the set mid-loop skipped some ticks and ran others twice. Loop over a copy: objects made in
+		// this update tick from the next one.
+		const std::vector<ObjectPtr> ticking(mActiveObjects.begin(), mActiveObjects.end());
+		for (const auto& object : ticking) {
 			object->OnTick(deltaTime);
 			if (object->NeedUpdate()) {
 				mGame.SendObjectUpdate(object);

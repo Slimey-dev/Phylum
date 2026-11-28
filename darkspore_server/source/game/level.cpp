@@ -245,9 +245,14 @@ namespace Game {
 			if (auto gfxStateNode = componentDataNode.child("defaultGfxState")) {
 				mDefaultGfxState = utils::xml_get_text_node(gfxStateNode, "name");
 			}
+
+			// triggerComponent (+0x20): a plain trigger zone, its volume as a spawnTrigger's.
+			if (auto volumeNode = componentDataNode.child("triggerComponent").child("triggerVolume")) {
+				mTriggerComponent = std::make_unique<TriggerVolumeData>();
+				mTriggerComponent->Read(volumeNode);
+			}
 			/*
 			SharedComponentData->add("combatant", nullable_type, std::tuple(0x1C, CombatantDef));
-			SharedComponentData->add("triggerComponent", nullable_type, std::tuple(0x20, TriggerVolumeComponentDef));
 			SharedComponentData->add("spaceshipSpawnPoint", nullable_type, std::tuple(0x24, SpaceshipSpawnPointDef));
 			*/
 		}
@@ -267,6 +272,10 @@ namespace Game {
 
 	const glm::vec3& Marker::GetRotation() const {
 		return mRotation;
+	}
+
+	glm::quat Marker::GetOrientation() const {
+		return glm::quat(glm::radians(mRotation));
 	}
 
 	const std::string& Marker::GetNounName() const {

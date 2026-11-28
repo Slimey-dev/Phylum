@@ -40,14 +40,18 @@ namespace HTTP {
 		return mKeepAlive;
 	}
 
-	void Response::send(Session& session) {
+	std::string& Response::note() {
+		return mNote;
+	}
+
+	unsigned Response::send(Session& session) {
 		uint32_t realVersion = mVersion & 0xFFFFFFF;
 		if (mVersion & 0x1000'0000) {
 			boost::beast::error_code error;
 			boost::beast::http::file_body::value_type body;
 			body.open(mBody.c_str(), boost::beast::file_mode::scan, error);
 			if (error == boost::beast::errc::no_such_file_or_directory) {
-				std::cout << "Could not find file " << mBody << std::endl;
+				mNote = "no file " + mBody;
 				boost::beast::http::response<boost::beast::http::string_body> response{
 					boost::beast::http::status::not_found, realVersion
 				};
@@ -57,9 +61,9 @@ namespace HTTP {
 				response.body() = "The resource '" + mBody + "' was not found.";
 				response.prepare_payload();
 				session.send(std::move(response));
-				return;
+				return 404;
 			} else if (error) {
-				std::cout << "Something error finding file " << mBody << std::endl;
+				mNote = "cannot open " + mBody + ": " + error.message();
 				boost::beast::http::response<boost::beast::http::string_body> response{
 					boost::beast::http::status::internal_server_error, realVersion
 				};
@@ -70,7 +74,7 @@ namespace HTTP {
 				response.body() = "An error occurred: '" + error.message() + "'";
 				response.prepare_payload();
 				session.send(std::move(response));
-				return;
+				return 500;
 			}
 
 			const auto size = body.size();
@@ -90,6 +94,7 @@ namespace HTTP {
 			response.keep_alive(mKeepAlive);
 			response.content_length(size);
 			session.send(std::move(response));
+			return static_cast<unsigned>(mResult);
 		} else {
 			boost::beast::http::response<boost::beast::http::string_body> response { mResult, realVersion };
 			for (const auto& [field, value] : mFields) {
@@ -104,6 +109,7 @@ namespace HTTP {
 			response.body() = mBody;
 			response.content_length(mBody.length());
 			session.send(std::move(response));
+			return static_cast<unsigned>(mResult);
 		}
 	}
 

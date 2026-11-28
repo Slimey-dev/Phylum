@@ -35,6 +35,9 @@ namespace Game {
 			// The orb drop's scale (0x9ce140 multiplies challengeValue by it). Same rules.
 			float GetOrbDifficultyScale(uint32_t difficulty) const;
 
+			// The scale as the death drop takes it (0x9ce140): 1.0 past the table's end (OrbScaleAt).
+			float GetOrbScale(uint32_t difficulty) const;
+
 		private:
 			std::vector<float> mOrbDifficultyScale;
 			std::vector<int32_t> mHordeDifficultyWave;

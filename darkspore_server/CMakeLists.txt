@@ -180,6 +180,14 @@ add_executable(recap_tests
     tests/hordeencounter_test.cpp
     tests/hordegroup_test.cpp
     tests/assetid_test.cpp
+    tests/abilityunlocks_test.cpp
+    tests/npcscaling_test.cpp
+    tests/orbdrops_test.cpp
+    tests/bindingdestructors_test.cpp
+    tests/random_test.cpp
+    tests/animationtrace_test.cpp
+    tests/requestlog_test.cpp
+    tests/accountid_test.cpp
     source/game/scriptsource.cpp
     source/game/scriptgaps.cpp
     source/game/projectilesweep.cpp
@@ -190,6 +198,7 @@ add_executable(recap_tests
     source/game/damageevents.cpp
     source/game/actionevents.cpp
     source/game/difficultytuning.cpp
+    source/game/npcscaling.cpp
     source/game/abilitycost.cpp
     source/game/hitroll.cpp
     source/game/attackerdamage.cpp
@@ -227,10 +236,16 @@ add_executable(recap_tests
     source/game/squadstate.cpp
     source/game/directorstate.cpp
     source/game/directortuning.cpp
+    source/game/orbdrops.cpp
     source/game/hashednames.cpp
     source/game/leveltriggers.cpp
     source/game/levelevents.cpp
     source/game/hordeencounter.cpp
+    source/game/abilityunlocks.cpp
+    source/game/bindingdestructors.cpp
+    source/game/animationtrace.cpp
+    source/http/requestlog.cpp
+    source/sporenet/accountid.cpp
     source/utils/casepath.cpp
     source/game/level.cpp
     source/game/collision.cpp

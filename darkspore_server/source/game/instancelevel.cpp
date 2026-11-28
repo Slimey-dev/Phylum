@@ -250,22 +250,14 @@ namespace Game {
 		mChainData.SetProgression(static_cast<uint8_t>(mChainData.GetProgression() + 1));
 		mChainData.SetLevelResults(mLevelResults);
 
-		mCashOutData.mGoldMedals.fill(0);
-		mCashOutData.mSilverMedals.fill(0);
-		mCashOutData.mBronzeMedals.fill(0);
-		for (const auto& record : records) {
-			const auto* definition = mLevelObjectives->GetSystem().Find(record.id);
-			for (size_t player = 0; player < ObjectiveRecord::players; ++player) {
-				// A group objective's medal is player 0's (0x43ed00).
-				const auto state = static_cast<ObjectiveStatus>(record.state[definition && definition->groupObjective ? 0 : player]);
-				switch (state) {
-					case ObjectiveStatus::Gold: ++mCashOutData.mGoldMedals[player]; break;
-					case ObjectiveStatus::Silver: ++mCashOutData.mSilverMedals[player]; break;
-					case ObjectiveStatus::Bronze: ++mCashOutData.mBronzeMedals[player]; break;
-					default: break;
-				}
-			}
-		}
+		// Each player's medals go to the cash-out and to the vote panel's medal columns (ObjectivesComplete).
+		const auto medals = MedalCounts::Count(records, [this](uint32_t id) {
+			const auto* definition = mLevelObjectives ? mLevelObjectives->GetSystem().Find(id) : nullptr;
+			return definition && definition->groupObjective;
+		});
+		mCashOutData.mGoldMedals = medals.gold;
+		mCashOutData.mSilverMedals = medals.silver;
+		mCashOutData.mBronzeMedals = medals.bronze;
 		mCashOutData.mDna = 50;
 		mCashOutData.mPlanetsCompleted = mChainData.GetProgression();
 		mCashOutData.mUniqueChances.fill(50);
@@ -276,7 +268,7 @@ namespace Game {
 		}
 		for (const auto& [_, client] : mServer->GetClients()) {
 			if (!records.empty()) {
-				mServer->SendObjectivesComplete(client, records);
+				mServer->SendObjectivesComplete(client, records, medals);
 			}
 			// ChainGame subtype 0: the client fades to the chain vote (Dungeon handler 0x450e20 -> 0x4506a0).
 			mServer->SendChainGame(client, 0);
@@ -321,7 +313,7 @@ namespace Game {
 	void Instance::OnHeroDeath(const ObjectPtr& hero) {
 		const auto now = utils::get_milliseconds();
 		// The death drop may then turn a health orb into a resurrect orb (director+0x498, 0x9faf90).
-		mLastHeroDeathMs = now;
+		mResurrectOrbs.OnHeroDeath(now);
 
 		for (const auto& [_, player] : mPlayers) {
 			if (player->GetDeployedCharacterObject() != hero) {
@@ -461,8 +453,9 @@ namespace Game {
 	}
 
 	bool Instance::PickUpResurrectOrb(uint32_t orbId) {
-		// The share of its health a resurrect orb brings a hero back with (0x1164b04).
-		constexpr float resurrectOrbShare = 0.25f;
+		// The share of its health a resurrect orb brings a hero back with (ResurrectOrbPercentage,
+		// 0x1164b04): the director prop file's 0.5, not the compiled 0.25.
+		constexpr float resurrectOrbShare = OrbTuning {}.resurrectOrbPercentage;
 		// The "full" message goes out at most this often (0x9bce10).
 		constexpr uint64_t fullMessageMs = 2000;
 
@@ -511,6 +504,8 @@ namespace Game {
 			pickup.mServerEventDef = utils::hash_id("resurrect_orb_pickup.ServerEventDef");
 			pickup.mObjectId = deployed->GetId();
 			pickup.mTargetPoint = orb->GetPosition();
+			// The amount healed, shown with the event (0xa082c0 fills +0x58).
+			pickup.mTextValue = healed;
 			SendServerEvent(pickup);
 			SendLabsPlayerUpdate(player);
 			if (mLua) {

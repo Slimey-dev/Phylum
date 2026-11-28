@@ -11,8 +11,9 @@ Multiplayer, PvP and public hosting are out of scope.
 - Run the game's own scripts and data. Do not rewrite game rules that the files already contain.
 - `scriptapi.cpp` only translates. Real behaviour goes in C++, in small classes with one job.
 - Every change passes `verify.ps1`, which runs the build, unit tests, script check, flight tests and script contract check.
-  On Linux, until `verify.sh` exists: the build, `recap_tests`, and `recap_server --check-scripts` from the
-  game's `Server` folder with `AI_MOBS` false in its `config.xml` (with mob AI on, some checks fail spuriously).
+  On Linux, `scripts/linux/verify.sh` does the same: the build, `recap_tests`, and `recap_server --check-scripts`
+  in a temporary folder with `AI_MOBS` false (with mob AI on, some checks fail spuriously). The check exits 0;
+  139 or 134 is a crash. The contract step needs `--listing`.
 - Add tests with new logic. The game is for judging look and feel, not routine checks.
 - Name server crashes from dumps and the linker map. Do not guess.
 - Never add game files to the repository.
@@ -128,7 +129,14 @@ Make one level, 1-1, play properly.
         creatures left out (`KillTally`)
   - [ ] Survivor hordes (0x9faeb0), and the boss levels' own encounters (ZelemBoss: `FirstAggro_ZelemBoss` needs
         `nGameSimulator.StartCinematic`)
-  - [ ] Difficulty scaling of spike budgets and enemy health and damage
+  - [x] Difficulty scaling of enemy health and damage (`NpcScaling`, `ENEMY_SCALING`, `docs/damage.md`):
+        health as the client's 0x9e2d20, NPC heals as 0x9e5d10, hits by DamagePercentIncrease
+        (INFERRED). A snapshot keeps its source player as 0x9e3140 does, so a hero's pets are not
+        scaled. Spike budgets do not read DifficultyTuning (its client readers are 0x9e1eb0,
+        0x9e2430, 0x9e2d20 and 0x9e5a20)
+    - [ ] Open: the damage table per player count (IgnorePlayerCount exists), and what writes the star
+          level (game+0xc). `nGameObject.HealDamage` with fewer than 6 arguments scales in the client
+          (0xa026bc), not here. A pet's heal gets the primary stat term in the client (0x9e53d0), not here
 - [ ] Use `directortuning` and `difficultytuning` for pacing and scaling (the exported DirectorTuning
       is misnamed: it holds OrbDifficultyScale and HordeDifficultyWave, read by `DirectorTuning`, whose
       waves the hordes use; the health and damage tables are in DifficultyTuning)
@@ -139,12 +147,25 @@ Make one level, 1-1, play properly.
   - [ ] Trace whether the client sends a swap while its hero is dead; drop the 10 s fallback swap if it does
   - [ ] What the server did after a squad wipe besides ChainGame 1 (timing, loot, the GameOver server event)
   - [ ] Swap cooldowns: the client refuses a slot whose deploy deadline is ahead, which the server never sets
-- [ ] Health obelisks and orb drops (the client's death drop is at 0x9ce140: challengeValue times
-      OrbDifficultyScale, health or mana weighted by how hurt the players are, at most 3 resurrect orbs;
-      the obelisks of the chosen variant are made, and touching one runs its own ability). Until this,
-      no resurrect orb ever drops (`DropLoot` makes only health orbs), so a fallen hero stays dead for
-      the level: the drop rule is 0x9faf90 over `Instance::GetLastHeroDeathMs`, with the director prop
-      file's 0x14cb0c8-0x14cb0d0 tuning
+- [x] Health obelisks and orb drops (`docs/orbs.md`, behind `ORB_DROPS`; play-test pending): an enemy's
+      death and a health obelisk's touch drop orbs by the client's rule (0x9ce140: challengeValue times
+      OrbDifficultyScale, one Below(100) roll per 100 points; health or mana weighted by how hurt the
+      squads are, 0x9fb360; a resurrect orb in place of a health orb by 0x9faf90, at most 3), with the
+      director prop file's tuning; a hero walking into a health or mana orb picks it up; a resurrect orb
+      is touched and brings the first dead hero back with 50 %; dropped orbs go after 30 s. A health or
+      mana orb is picked up when a hero enters its box (onEnter Orb_Pickup), not while it stays inside
+  - [ ] Which deaths the server counted toward ResurrectOrbKilled (INFERRED: every enemy with an NPC
+        class that is not a pet; hordes, captains and the boss included)
+  - [ ] Whether dropDelay defers the drop (0x9ce8d0 stores a combatant's drop; every 1-1 class has 0)
+  - [ ] The lob from the drop point to the landing point (0xa2ef00, 2.5 m high, 0.5 s): the orbs are put
+        where they land; also the ring's start angle and shuffle (0x9cbde0, 0x9cbb60)
+  - [ ] The drop for classes with no dropType list (INFERRED: every type) and the catalyst, loot and
+        DNA parts of 0x9ce140; `nGameObject.DropStuffForObject` without types means every type in the
+        client (0xa035e0), but no game script calls it so, and the binding still gives none
+  - [ ] Read the director prop file (0x3b01d7f6) instead of constants
+  - [ ] Whether health and mana orbs heal the whole group, how much (INFERRED: 10 % of the maximum,
+        the client never reads HealthOrbPercentage), and whether a full hero leaves the orb
+  - [ ] Whether the client times out orbs by itself at their noun lifetime
 - [ ] Replace placeholder enemy hit reactions
 
 Done when: 1-1 has its full enemy population, enemies fight back, and you can win or lose.
@@ -427,21 +448,56 @@ Fixed:
       `heal-is-sent-as-heal`, `damage-event-names-attacker-and-kill`
 - [x] The ERROR at every level start (Crushing Dread's Deactivate): the squad is sent in reserve, so no
       passive starts before the deploy's swap. Self-check `squad-start-runs-one-passive`
+- [x] Review of the fixes above:
+      - `WaitForNearGoal`'s first wait is one game step (50 ms), not one Lua update (about 1 ms): the
+        client wakes a waiting thread once a sim step (0x8f10c0 from 0x9bf1b0). A ConsumeCorpse eater at
+        a fading corpse planned a walk, a stop and a turn some 1000 times a second (475 loop turns in
+        500 ms against 11 now). Self-checks `near-goal-wait-always-yields`, `near-goal-loop-turns-once-a-step`
+      - A spawn a Zelem repair brings back is alive again in the kill tally (`Instance::OnObjectRevived`
+        from `Object::OnResurrect`); it stayed counted as killed while it fought, so DefeatAllMonsters ran
+        high (36 % became 45 % in the trace). INFERRED that the original un-counted it. Self-check
+        `revived-spawn-is-not-counted-killed`
+      - ObjectivesComplete's per-player bytes carry each player's gold, silver and bronze counts
+        (`MedalCounts`), which the vote panel's summary tab shows (0x43ed00); they were zeros. The order is
+        INFERRED. Self-check `vote-panel-gets-each-players-medals`, doctests in `objectivepackets_test.cpp`
+      - The vote data's panel rows start with the player index (0x75+0x19p, 0x43e9a0); it was written last,
+        at the next row's index byte, so row 1 was named after player 0. This holds for the level's own rows
+        and for the stand-in rows sent without results. Self-check `vote-rows-name-their-player` reads both
+      - `ObjectManager::Update` ticks a copy of the active set. A tick can make objects (a kill from a
+        passive's tick now drops orbs), and an insert that rehashed the set mid-loop skipped some ticks and
+        ran others twice (31 of 39 objects wrong when one tick made 400). Objects made in an update tick
+        from the next one. Self-check `objects-made-in-a-tick-wait-their-turn`
+      - Left: `KillTally::OnRemoved` has no caller (no path removes a living director spawn); the vote
+        data's second row block from 0xED likely has the same layout (INFERRED, not changed)
 
 Left, with what to watch in the next play test:
-- [ ] Ability unlocks (proven that the server unlocks all from the start; medium). The client keeps an
-      unlocked-ability count (LabsPlayer field 21, client player +0x1370; Phylum's `mLockedAbilityMin`,
-      sent as 0xFF): 0x9c2a60 lets index i be used when i < count, `nPlayer.UnlockNextAbility` (0xa05120)
-      adds one and makes anything above 5 a 9. 1-1's `nTutorial_RandomUnlock` (TriggerZone.Noun-3, a 20 m
-      sphere at 648,-11,15, 2 s dwell, once) unlocks index 3 (HUD ability 2) and `nTutorial_SoloSupportUnlock`
-      the squad ability at the boss, both only on an unbeaten level. To build: the count and
-      `UnlockNextAbility` on `Player` (rename `IsAbilityLocked`, which is the client's unlocked test inverted),
-      the plain `triggerComponent` markers as level triggers (`level.cpp` reads only `spawnTrigger`), the
-      binding, and a type-2 answer for a locked index. Held back because the starting count (3 for a first
-      1-1 run) is inferred, this account (level 100, chain_progression 0) would lose ability 2 and the squad
-      ability in 1-1, and it does not explain the missing animation: the client never sends a locked
-      index, and every request in the trace got its reply, cast and animation (Lightning Ball once, at
-      07:30:46). Ask which hero and button showed nothing; look for that request's `ACTION` line
+- [x] Ability unlocks: the server now keeps the client's unlocked-ability count (LabsPlayer field 21,
+      client player +0x1370, `AbilityUnlocks`, `docs/director.md` "Ability unlocks"). An unbeaten 1-1
+      starts at 3 (INFERRED; the native values are not in the client); 1-1's TriggerZone.Noun-3 (a plain
+      `triggerComponent`, now a level trigger) runs `nTutorial_RandomUnlock`, whose `UnlockNextAbility`
+      (0xa05120) makes it 4 and opens HUD ability 2 six seconds after the 2 s dwell; the boss trigger's job
+      makes it 5, the deployed hero's own squad ability. "Beaten" is the player's chain progression
+      against the level's index (0xa054c0). A locked index gets a type-2 reject (`cause=locked`).
+      `ABILITY_UNLOCKS` false (or `DIRECTOR_ENCOUNTERS` false) keeps everything unlocked. As in the client
+      (0xa15fb0), the zone's job gives no answer, so walking out and back in unlocks again. 1-2 (zelems_3)
+      starts at 5, only the deployed hero's own squad ability, until its zone partway through
+      (BossSpawnScriptClient.Noun-1, `nTutorial_SupportUnlock`) makes it 9. An update that carries the
+      count goes reliably (`StateReliability`): it is sent once per change. Self-checks
+      `unlock-zone-unlocks-ability-two`, `unlock-zone-fires-again-on-reentry`,
+      `boss-start-unlocks-own-squad-ability`, `support-zone-unlocks-squad-abilities`,
+      `locked-index-is-refused`, `ability-unlocks-off-keeps-all`; doctests `abilityunlocks_test.cpp` and
+      the triggerComponent case in `marker_test.cpp`. Watch in play: with this account
+      (chain_progression 0) HUD ability 2 and the squad ability are locked until the zone and the boss.
+      The 1-1 zone is about halfway through the level, at (648, -11), just past the first horde's doors
+      near (608, -2); `UNLOCK player=0 count=3->4` comes about 8 s after reaching it. In 1-2,
+      `UNLOCK player=0 count=5->9` about 6 s after reaching its zone at (687, -1603), by the teleporter at
+      (645, -1612), not at the boss
+- [ ] Ability unlocks, follow-up: the native field-21 start values per level and progress; the account's
+      chain_progression is never raised at LevelComplete, so every 1-1 run replays the tutorial unlocks
+      (saving it writes the account, its own item). The play test's missing cast animation is not this:
+      the client never sends a locked index, and every request in the trace got its reply, cast and
+      animation (Lightning Ball once, at 07:30:46). Ask which hero and button showed nothing; look for
+      that request's `ACTION` line
 - [ ] Director wanderers and spikes appear about 25 m from the heroes with no entrance
       (`directorWanderHitRadius`, `directorSpikeTriggerRadius`, both Darkspin's fallback, not client
       values). If mobs still pop in on screen now that the alert no longer beams in visible ones, raise
@@ -457,36 +513,92 @@ Left, with what to watch in the next play test:
 - [ ] CombatEvent flag 0x200: the native builder (0x9e4d90) sets it from bit 4 of an argument whose meaning
       is not known (Phylum's IsBasic is 2), so it is not sent. Damage's shown number is int(HP before) -
       int(HP after), inferred from the native heal
-- [ ] Enemies have their bare class health (Reparatron 18, Hybrid 22): the level and difficulty scaling
-      (0x9e2d20, DifficultyTuning) is not ported, so they die in 2-3 hits
-- [ ] NPC animation states are not traced (`SendAnimationState` traces only heroes); an `ANIM` line for
-      NPCs would show which mob got gen_aggro_sp_beam_in
+- [x] Enemies have their bare class health (Reparatron 18, Hybrid 22): now scaled as 0x9e2d20 does. At
+      1-1 that makes them weaker (x0.6: Hybrid 13.2, Reparatron 10.8), as in the client; from 1-4 on they
+      are tougher (2-1 x1.28, 3-1 x1.9). Their 1-1 hits are unchanged (DamagePercentIncrease 1.0)
+- [x] NPC animation states are not traced (`SendAnimationState` traces only heroes); an `ANIM` line for
+      NPCs would show which mob got gen_aggro_sp_beam_in. An NPC's line names its noun and is written
+      when its state changes or for an overlay, with the sends left out counted (`repeats=K`); a hero's
+      lines are as before (`AnimationTrace`, self-check `npc-animation-is-traced`). The state is
+      `utils::hash_id` of the animation's name: gen_aggro_sp_beam_in is `state=3983746628`
 - [ ] `LuaGetGame` builds a `sol::state_view` per binding call (two registry refs taken and dropped): not a
       leak, but the most expensive part of each `GetObject`; the Instance could sit under a registry key
-- [ ] The HTTP server does not log template_png or creature_png requests, so a failed image download
-      never shows in the server log
+- [x] The HTTP server does not log template_png or creature_png requests, so a failed image download
+      never shows in the server log. Every failed request is a `[HTTP] 404 GET /path: why` line now, and
+      so is a creature image that fell back to default.png; successes are counted by kind and printed at
+      1, 10, 100 and so on (`HTTP::RequestLog`). A line names the request by its path and the api's
+      method only, never the rest of the query: the Register page sends its password there
+- [ ] The vote screen's summary tab: each player's row should show its own gold, silver and bronze
+      counts, once. If the three columns look swapped, send 1, 2, 3 to read their order
 
 ## Server health
 
 Bugs and gaps noticed along the way that belong to no stage. Pick them up between stages.
 
-- [ ] Seed `utils::random`: its generator is never seeded, so every game rolls the same crits,
-      catalysts and damage (the director already has its own seeded generator)
-- [ ] The server crashes (segfault or abort) when stopped with Ctrl-C
-- [ ] `--check-scripts` crashes at exit in `lua_close`, freeing the `ScriptGaps.Record` closure, after
+- [x] Seed `utils::random`: its generator is never seeded, so every game rolls the same crits,
+      catalysts and damage (the director already has its own seeded generator). Seeded now: the server
+      takes `RANDOM_SEED` from `config.xml`, or a new seed when it is empty or 0, and prints
+      `Random seed: N` at start, so a session's rolls can be played again. Each game's thread takes its
+      own stream of that seed when it starts (`utils::random::use_new_stream`, numbered 1, 2, 3 in the
+      order games start), so one game does not roll what the game before it rolled. The seed also goes
+      to C `rand()`, which is the game scripts' `math.random` in Lua 5.1, and a sign-up no longer
+      reseeds `rand()` with the time (`SporeNet::NewAccountId`). `--check-scripts` and
+      `--check-heroes` seed only `utils::random`, with std::mt19937's default (5489), the seed the
+      unseeded generator had, so their verdicts did not move (`tests/random_test.cpp`,
+      `tests/accountid_test.cpp`). Limits: `rand()` is one stream for the whole process, so two games
+      at once share it, and a replay needs the same games in the same order
+- [x] The server crashes (segfault or abort) when stopped with Ctrl-C. From the core: `~RoomManager`
+      destroys `mRoomCategories` before `mRooms`, and the last room's category ran
+      `RoomCategory::~RoomCategory`, which erased itself from the map already gone. The room, category
+      and view destructors no longer call back into the manager, which owns them; the same callback let
+      a room dropped late remove the room that took its id (self-check
+      `dropped-room-keeps-its-successor`). `OnExit` also stops every game first. Ctrl-C exits 0 now
+- [x] `--check-scripts` crashes at exit in `lua_close`, freeing the `ScriptGaps.Record` closure, after
       every report is written; the d5dbbaf4b build does it too. It exits 139 (segfault) or 134 (abort,
       "double free or corruption", in the same `luaH_free` under `close_state`), which varies from run to
-      run since the encounter checks; neither is a regression
-- [ ] "Creating account…" never finishes in the client, though the account is saved
+      run since the encounter checks; neither is a regression. Three causes, named from a core and
+      AddressSanitizer: (1) sol2 names a lambda's metatable by its function and signature only, so
+      `ScriptGaps.Record` (two shared_ptrs) and `ScriptTrace` (`this`) shared one destructor, which read
+      past `ScriptTrace`'s block and released garbage. This ran whenever a game's Lua closed, so every
+      game's end corrupted the heap in play too. Record captures only `this` now. The self-check
+      `script-bindings-keep-their-own-destructor` reports bindings of different sizes under one
+      destructor, other than 13 it lists whose captures (`this` and the idOf, aiOf and objectOf helpers)
+      have nothing to destroy; same-sized types under one destructor it cannot see. (2) The helper
+      `GlobalLua` was a static, closed after sol2's own static names were gone; it is never destroyed
+      now. (3) The check's games stayed in `GameManager`'s static map, with the same problem;
+      `GameManager::RemoveAllGames` stops them before exit. The check exits 0 now
+- [ ] "Creating account…" never finishes in the client, though the account is saved. Not fixed; the
+      likely cause, INFERRED and not yet seen in play: the client opens the dialog at its web host +
+      `/web/sporelabsgame/register` (0x4a10e0). That host defaults to darkspore.com, and the server's
+      `liferay_host` is `SERVER_HOST` with no port; RecapHooks sends either to the server on 8081. So the
+      page's origin has no :8081. Its script calls `http://{{host}}/recap/api`, and the server fills
+      `{{host}}` with `SERVER_HOST:SERVER_HTTP_PORT` (127.0.0.1:8081), another origin. The browser sends the request,
+      so the account is saved, but hides the answer (status 0, no CORS header). The page's error handler
+      parses the empty body with JSON.parse, which throws, so it never leaves "Creating account…".
+      Next: the `[HTTP]` log now shows the registration's 200 (`recap/api api.game.registration: 1
+      served`). If it does and the page still hangs, fill `{{host}}` from the request's Host header, or
+      answer /recap/api with `Access-Control-Allow-Origin`
 - [ ] The hub chat shows "Network connection was lost" from a service the server does not answer
 - [x] Noun `assetId` is written in hex but read as decimal, so it is always 0 (`utils/functions.h:68`):
       read as hex now (`utils::parse_hex_id`); it left the squad HUD without portraits (1-1 play test below)
 - [ ] Marker `assetOverrideId` has the same base-10 read (`level.cpp`, 4 nonzero overrides in all markersets).
       Fixing it changes those props to their authored look, so it is a change of its own
-- [ ] `0x3681d755!GlobalDefinitions.lua not found` at start, from the helper Lua state that only compiles abilities
-- [ ] Marker rotations are degrees but are given to glm as radians in `ObjectManager::Create(marker)`
+- [x] `0x3681d755!GlobalDefinitions.lua not found` at start, from the helper Lua state that only compiles abilities.
+      The helper no longer runs global.lua; each game's Lua runs it with the searcher that finds it
+      (self-check `helper-lua-runs-no-game-script`)
+- [x] Marker rotations are degrees but are given to glm as radians in `ObjectManager::Create(marker)`.
+      The client names the field `rotDegrees` (0xf84ae0), and the data runs from -180 to 180.
+      `Marker::GetOrientation` converts it, and every user takes it (self-check
+      `marker-objects-face-their-degrees`, `tests/marker_test.cpp`). Objects that turn: health obelisks
+      (161 of 162 markers turned), boss obelisks (235 of 238), SecurityTeleporter (21 of 35, not drawn),
+      BossSecurityTeleporter (12 of 35), LevelExitPoint (6 of 11) and Teleporter.Noun (5 of 14). Doors,
+      encounter leaders and spikes already converted. In 1-1, 6 health and 9 boss obelisks now face their
+      authored yaw. All but 5 of these markers turn about z alone (the 5 tilt a few degrees); for them
+      the order of x and y is glm's, INFERRED, since the client's reader was not found
 - [ ] Two self-checks fail since before the Linux work: `thorns-hits-melee-attacker-back`, `wreath-orbs-strike-and-end`
-- [ ] A Linux `verify.sh` doing what `scripts/windows/verify.ps1` does (build, tests, script check, flight, contract)
+- [x] A Linux `verify.sh` doing what `scripts/windows/verify.ps1` does (build, tests, script check, flight, contract):
+      `scripts/linux/verify.sh`. The contract step runs only with `--listing`, as on Windows; Linux has no
+      luac for the game's 32-bit, float-number bytecode to make that listing
 - [ ] Run the data repair (`phase_gambits.py`, `serverdata_fix.py`) after the server's first extraction by itself,
       not only from `install.sh`, and give `serverdata_fix.py` tests
 - [ ] Linux: fullscreen crashes under XWayland and gamescope freezes the intro, so only windowed works

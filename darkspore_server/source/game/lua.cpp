@@ -314,21 +314,24 @@ namespace Game {
 	}
 
 	// GlobalLua
-	decltype(GlobalLua::sInstance) GlobalLua::sInstance;
-
 	GlobalLua::~GlobalLua() {
 		//
 	}
 
+	// Never destroyed. A static sol::state closes during static destruction, after sol2's own static
+	// names (usertype_traits<T>::metatable()) are gone, and its usertype __gc then reads freed strings.
+	// The helper only holds compiled bytecode, so there is nothing to close at exit.
 	GlobalLua& GlobalLua::Instance() {
-		return sInstance;
+		static GlobalLua* instance = new GlobalLua();
+		return *instance;
 	}
 
 	void GlobalLua::Initialize() {
 		LuaBase::Initialize();
 
-		// Load defaults & abilities
-		LoadFile("data/serverdata/lua/global.lua");
+		// The helper only compiles the abilities, for each game's Lua to load. The game's scripts,
+		// global.lua first, run in each game's own Lua (Lua::Initialize), whose require finds them.
+		// Here global.lua's require had no such searcher: "GlobalDefinitions.lua not found".
 		LoadAbilities();
 	}
 

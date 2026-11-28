@@ -62,6 +62,19 @@ namespace Game {
 			});
 		}
 
+		// A marker's trigger volume as a level trigger the marker owns.
+		LevelTriggerSpec SpecFor(const Marker& marker, const TriggerVolumeData& volume) {
+			LevelTriggerSpec spec;
+			spec.area = LevelTriggerArea(volume, marker.GetPosition(), marker.GetRotation());
+			spec.activation = volume.GetActivationType();
+			spec.dwellSeconds = volume.GetTimeToActivate();
+			spec.onceOnly = volume.IsTriggerOnceOnly();
+			spec.ownerId = marker.GetId();
+			spec.enter = { volume.GetOnEnter(), volume.GetEvents().GetOnEnter(), volume.GetLuaCallbackOnEnter() };
+			spec.exit = { volume.GetOnExit(), volume.GetEvents().GetOnExit(), volume.GetLuaCallbackOnExit() };
+			return spec;
+		}
+
 	}
 
 	// LevelEncounters
@@ -86,20 +99,24 @@ namespace Game {
 				mGates[id] = Gate { id, marker->GetTeleporterData()->GetDestinationId(), 0 };
 			}
 
+			// A plain trigger zone (triggerComponent), such as 1-1's tutorial unlock. Made whether the
+			// data marks it serverOnly or not: the server's own nTutorial_RandomUnlock sits on one that
+			// is not. A zone whose Lua is the client's finds no function here and does nothing.
+			if (const auto& zone = marker->GetTriggerComponent(); zone && !mZones.contains(id)) {
+				const auto spec = SpecFor(*marker, *zone);
+				const uint32_t handle = mTriggers.Add(spec);
+				mZones.emplace(id, handle);
+				mGame.GetLua().Trace(std::format("ZONE marker={} markerset={} trigger={} activation={} dwell={} once={} enter={}/{}/{}",
+					id, name, handle, static_cast<uint32_t>(spec.activation), spec.dwellSeconds, spec.onceOnly,
+					spec.enter.native, spec.enter.event, spec.enter.lua));
+			}
+
 			if (!IsEncounterMarker(*marker) || mEncounters.contains(id)) {
 				continue;
 			}
 
 			const auto& spawnTrigger = *marker->GetSpawnTrigger();
-			const auto& volume = spawnTrigger.GetTriggerVolume();
-			LevelTriggerSpec spec;
-			spec.area = LevelTriggerArea(volume, marker->GetPosition(), marker->GetRotation());
-			spec.activation = volume.GetActivationType();
-			spec.dwellSeconds = volume.GetTimeToActivate();
-			spec.onceOnly = volume.IsTriggerOnceOnly();
-			spec.ownerId = id;
-			spec.enter = { volume.GetOnEnter(), volume.GetEvents().GetOnEnter(), volume.GetLuaCallbackOnEnter() };
-			spec.exit = { volume.GetOnExit(), volume.GetEvents().GetOnExit(), volume.GetLuaCallbackOnExit() };
+			const auto spec = SpecFor(*marker, spawnTrigger.GetTriggerVolume());
 
 			Encounter encounter;
 			encounter.markerId = id;
@@ -134,8 +151,6 @@ namespace Game {
 				continue;
 			}
 
-			// The marker's rotation is in degrees (ObjectManager::Create takes it as radians).
-			object->SetOrientation(glm::quat(glm::radians(marker->GetRotation())));
 			// INFERRED: an open door lets heroes through, as OpenDoor leaves it (mbHasCollision 0).
 			object->SetHasCollision(false);
 			// Its default graphics state goes as SetObjectGfxState once the client has the door, the
@@ -195,6 +210,11 @@ namespace Game {
 	uint32_t LevelEncounters::GetTriggerOf(uint32_t markerId) const {
 		const auto it = mEncounters.find(markerId);
 		return it != mEncounters.end() ? it->second.trigger : 0;
+	}
+
+	uint32_t LevelEncounters::GetZoneTriggerOf(uint32_t markerId) const {
+		const auto it = mZones.find(markerId);
+		return it != mZones.end() ? it->second : 0;
 	}
 
 	const HordeEncounter* LevelEncounters::GetEncounter(uint32_t markerId) const {
@@ -473,7 +493,7 @@ namespace Game {
 	void LevelEncounters::SpawnLeader(Encounter& encounter) {
 		auto& state = *encounter.state;
 		const auto& marker = mMarkers[encounter.markerId];
-		const auto object = encounter.leaderNoun ? mGame.SpawnCreature(encounter.leaderNoun, marker->GetPosition(), glm::quat(glm::radians(marker->GetRotation()))) : nullptr;
+		const auto object = encounter.leaderNoun ? mGame.SpawnCreature(encounter.leaderNoun, marker->GetPosition(), marker->GetOrientation()) : nullptr;
 		state.SetLeader(object ? object->GetId() : 0);
 		if (object) {
 			mAfterCreate.push_back({ object->GetId(), encounter.markerId, true });

@@ -399,6 +399,17 @@ namespace Game {
 		return mTargetable;
 	}
 
+	uint32_t NonPlayerClass::GetDropTypes() const {
+		if (mDropTypes.empty()) {
+			return 0xFFFFFFFFu;
+		}
+		uint32_t types = 0;
+		for (const auto type : mDropTypes) {
+			types |= static_cast<uint32_t>(type);
+		}
+		return types;
+	}
+
 	bool NonPlayerClass::IsPet() const {
 		return mIsPet;
 	}
@@ -851,6 +862,31 @@ namespace Game {
 			if (auto orbitNode = node.child("orbit")) {
 				mOrbitData = std::make_unique<OrbitData>();
 				mOrbitData->Read(orbitNode);
+			}
+
+			mLifetime = utils::xml_get_text_node<float>(node, "lifetime");
+			if (auto interactableNode = node.child("SharedComponentData").child("interactable")) {
+				NounInteractable interactable;
+				interactable.ability = utils::xml_get_text_node(interactableNode, "interactableAbility");
+				interactable.usesAllowed = utils::xml_get_text_node<int32_t>(interactableNode, "numUsesAllowed");
+				interactable.challengeValue = utils::xml_get_text_node<int32_t>(interactableNode, "challengeValue");
+				mInteractable = std::move(interactable);
+			}
+			if (auto triggerNode = node.child("triggerVolume"); triggerNode && utils::xml_get_text_node<uint32_t>(triggerNode, "shape") == 1) {
+				NounTriggerBox box;
+				box.onEnter = utils::xml_get_text_node(triggerNode, "onEnter");
+				box.center = ReadVec3(triggerNode.child("offset"));
+				const auto bboxNode = node.child("cSPBoundingBox");
+				if (utils::xml_get_text_node<bool>(triggerNode, "useGameObjectDimensions") && bboxNode) {
+					const auto min = ReadVec3(bboxNode.child("min"));
+					const auto max = ReadVec3(bboxNode.child("max"));
+					box.center += (min + max) * 0.5f;
+					box.halfSize = (max - min) * 0.5f;
+				} else {
+					box.halfSize = 0.5f * glm::vec3(utils::xml_get_text_node<float>(triggerNode, "boxWidth"),
+						utils::xml_get_text_node<float>(triggerNode, "boxLength"), utils::xml_get_text_node<float>(triggerNode, "boxHeight"));
+				}
+				mTriggerBox = std::move(box);
 			}
 
 			mHasLocomotion = utils::xml_get_text_node<bool>(node, "hasLocomotion");

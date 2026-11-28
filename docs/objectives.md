@@ -62,6 +62,10 @@ At level start (`Instance::StartLevelObjectives`, after the obelisks are placed)
 starts and runs its Init; then every arriving client gets ObjectivesInitForLevel with the records as
 Init left them.
 
+HugeDamage's Init needs `nAttribute.GetHealthMultiplierForDifficulty` (docs/damage.md, "Enemy
+scaling"): its threshold is 35 x the level's health factor, 21 at 1-1. Only the Daily level
+objectives list it.
+
 Each running objective has its own context, as each client objective has its own thread (instance +8,
 0xa1ee80): Init, HandleEvent and ObjectiveStatus all see one private table. That table is **nil until
 the script makes it** (`nThreadData.GetPrivateTable`, 0x9ff350). The obelisk objectives depend on it:
@@ -110,6 +114,13 @@ spawn records in the client, whose record pool is compiled out. INFERRED (`KillT
 and summons do not count (the client leaves horde and boss records out, 0x9fadc0). The director spawns
 as heroes come near, so parts of the level nobody reached do not count.
 
+A killed spawn that is brought back (a Zelem repair minion's resurrect heal, which reaches
+`Object::OnResurrect`) is alive again in the tally (`Instance::OnObjectRevived`), and its next death
+counts again. It stayed counted as killed while it fought, so the percent and the medal ran high.
+INFERRED: the client's 0x9fb070 works the percent out from the state at each call, and its live-health
+count (0x9fa8c0) hints that it followed who is alive now; whether the original server un-counted a
+revive is not known. Self-check `revived-spawn-is-not-counted-killed`.
+
 ### Packets
 
 Layouts from the client readers; the tests check the bytes (`tests/objectivepackets_test.cpp`).
@@ -119,11 +130,20 @@ Layouts from the client readers; the tests check the bytes (`tests/objectivepack
 | ObjectivesInitForLevel 0xB7 | u8 n, n records | 0x537aa0 |
 | ObjectiveAdd 0xCA | one record | 0x537bf0 |
 | ObjectiveUpdated 0xB8 | u32 id, u8 player (0-3 or 0xFF), u8 state, u32 voiceover, u8 show, i32 data[3] (23 bytes) | 0x536da0 |
-| ObjectivesComplete 0xB9 | u8 n, n records, 16 bytes (4 per player) | 0x536ee0 |
+| ObjectivesComplete 0xB9 | u8 n, n records, then per player 0-3: u8 0, u8 gold, u8 silver, u8 bronze | 0x536ee0 |
 | GameState 0x8A | u64 game time, u64 objective ms, u8, u32 game type, u32 | 0x537ce0 |
 
 A record is u32 id, u8 state[4], i32 data[4][3]: 56 bytes. The client does not check the update's
 player byte (4-254 write outside the record), so the server never builds such an update.
+
+ObjectivesComplete's last 16 bytes are four per player. The client stores them at list+0x454+4p (a
+u32), +0x464+p, +0x468+p and +0x46c+p, and nothing else writes them but the clears. The vote's
+end-of-level panel (0x43ed00, PlanetResults.swf's RequestLevelResults) shows the last three as that
+player's three medal columns on its summary tab (reads at 0x43f7e5, 0x43f872, 0x43f8fc). The server
+sends each player's gold, silver and bronze counts there, the ones the cash-out gets
+(`MedalCounts`). INFERRED: the order. The same panel gives the level's own totals as gold, silver,
+bronze (0x43fc3e, 0x43fcb2, 0x43fd28). The first byte has no reader found and is sent as 0. They
+were all 0 before, so every row showed 0 medals. Self-check `vote-panel-gets-each-players-medals`.
 
 ObjectiveUpdated goes out only when a script writes with send set (the client's send is an empty stub,
 0x6a2250, so what retail put in it is INFERRED): the state stays in progress (the medals come with
@@ -184,6 +204,12 @@ ability BeamOut.
    the client in the level, without Game Over, or with the dead hero. The chain is marked completed, one level further on, with each player's
    kills and damage (the vote's end-of-level panel, record +0x4d+0x29) and the medal counts for the
    cash-out. DNA, XP and the loot chances keep their old fixed values (stage 5).
+   Each of the panel's rows is 0x19 bytes from record+0x75: the player index first, then kills, an
+   unknown u32 and four floats (0x43e9a0; its loop at 0x43ec90 reads the index). The panel shows a row
+   only for an index that names a player. The server wrote the index last, at the next row's index
+   byte, so row 1 was named after player 0 and row 0 after an unwritten byte. The stand-in rows, sent
+   when there are no level results (the BeamOut path with `LEVEL_END` off), had the same fault and use
+   the same layout now. Self-check `vote-rows-name-their-player` reads both.
 5. **Cash-out.** The cash-out state reads only ChainCashOut **0xAB** subtype 0 with 712 bytes
    (0x4499d0). It is now sent with that opcode when the client asks for it (ChainPlayerMsgs subtype 4),
    not with ChainVote's opcode on every DebugPing.
@@ -226,8 +252,8 @@ ability BeamOut.
   slot's deploy deadline ahead (never set yet), 6 the deployed slot or no hero there. A swap does not
   need the deployed hero alive. Refusals are traced (`SWAP refused`).
 - **A hero dies**: the Death event (StayAlive counts it), the time is kept for the death drop's
-  resurrect orbs (director+0x498, 0x9faf90; `Instance::GetLastHeroDeathMs`), and its labs record goes
-  to 0 at once.
+  resurrect orbs (director+0x498, 0x9faf90; `ResurrectOrbGate`, `docs/orbs.md`), and its labs record
+  goes to 0 at once.
 - **The body stays**, even after a critical killing blow, which deletes a mob's body: its player still
   holds it, the next hero comes in where it lies and a resurrect orb brings it back.
 - **Swapping from a dead hero**: the new hero comes in where the body lies (the original's
@@ -240,29 +266,34 @@ ability BeamOut.
   button, Exit, takes the client to the spaceship by itself (0x41b510, 0x41b540). There is no retry.
   The chain ends without its rewards (INFERRED) and the director stops.
 - **Resurrect orbs** (`nPlayer.PickUpResurrectOrb`, 0xa082c0): for each player, the first dead hero of
-  the squad comes back with 25 % of its health times (1 + OrbEffectiveness) of the deployed hero
-  (0x9c3270), then resurrect_orb_pickup; with nobody to revive, resurrect_orb_full, at most every 2 s.
+  the squad comes back with 50 % of its health (ResurrectOrbPercentage from the director prop file; the
+  compiled default is 25 %) times (1 + OrbEffectiveness) of the deployed hero (0x9c3270), then
+  resurrect_orb_pickup with the amount; with nobody to revive, resurrect_orb_full, at most every 2 s.
   A revived reserve hero stays in reserve. The client also deploys a revived hero at the orb when it is
-  that player's only living one, which only happens in a group; that is left out. Making orbs drop is
-  the orb task's (PLAN "Health obelisks and orb drops").
+  that player's only living one, which only happens in a group; that is left out. How resurrect orbs
+  drop is in `docs/orbs.md`.
 
 ## Traces
 
 `script-live.txt` lines: `OBJECTIVE start/update/score`, `INTERACT`, `EXIT`, `BOSS defeated/waits/dead`,
 `LEVEL complete/failed`, `HERO dead`, `SWAP refused`, `DEAD-SWAP`, `AUTOSWAP`, `UNDEPLOY`,
-`RESURRECT`, `BEAMOUT`.
+`RESURRECT`, `BEAMOUT`, and the orbs' `ORB drop/pickup/full` (`docs/orbs.md`).
 
 ## The self-check
 
 `recap_server --check-scripts` drives what it can without a client (`script-modifier.txt`):
 `objectives-start-from-scripts` (five objectives start; TouchAllObelisks counts 3 obelisks through the
 nil private table; Init sends nothing), `obelisk-touch-counts-once`, `hero-death-counts-for-stay-alive`,
-`kill-percent-moves-defeat-all-monsters`, `boss-death-opens-the-exit` (BossDead holds only after the
+`kill-percent-moves-defeat-all-monsters`, `revived-spawn-is-not-counted-killed` (a repaired spawn is
+alive again in the tally, and its second death counts), `boss-death-opens-the-exit` (BossDead holds only after the
 boss dies, DirectorState goes out, BeamOut puts its circle at the exit, the exit is never sent),
 `beam-out-modifier-undeploys-the-hero` (BeamOutModifier holds the hero and takes it out of the world),
-`level-complete-scores-and-goes-to-vote` (the clock stops, the medals, ObjectivesComplete and ChainGame)
-and `level-packets-have-the-client-layout` (the server's Write gives the same byte order as the objective
-records, and the cash-out is 1 + 1 + 712 bytes). `interact-answers-the-request` drives a touch of a
+`level-complete-scores-and-goes-to-vote` (the clock stops, the medals, ObjectivesComplete and ChainGame),
+`vote-panel-gets-each-players-medals` (ObjectivesComplete ends with player 0's 0, 2 gold, 1 silver,
+2 bronze), `level-packets-have-the-client-layout` (the server's Write gives the same byte order as the
+objective records, and the cash-out is 1 + 1 + 712 bytes) and `vote-rows-name-their-player` (the vote
+data's row p has index p at 0x75+0x19p and its kills after it, for the level's results and for the
+stand-in rows). `interact-answers-the-request` drives a touch of a
 health obelisk, a crystal pickup and a touch of nothing as the client sends them (type 1 with
 InteractHealthObelisk, commit +600, type 4 from ReleaseAgent 1.3-1.7 s later; type 1 with PickUpCrystal
 and its type 4 at once; type 2). After the level's checks, `level-state-packets-go-reliably` counts how
@@ -282,7 +313,9 @@ check has no player with a squad, so `Instance::BeamOutAtLevelEnd` itself is not
 
 - How many objectives a level got and how they were chosen; whether the HUD medal moved during play.
 - What a retail ObjectiveUpdated carried as state and voiceover.
-- What the four per-player result bytes of ObjectivesComplete mean (sent as 0).
+- The order of ObjectivesComplete's three medal bytes (sent as gold, silver, bronze, INFERRED), and
+  the first byte, which has no reader found (sent as 0). A play test can send 1, 2, 3 to see the order.
+- Whether the original server un-counted a revived spawn in the kill percent (done here, INFERRED).
 - The exact kill-percent counting.
 - What set the boss-complete flag in retail: here the boss fight's end (its leader dead and its wave
   gone), or a script-named boss's death.

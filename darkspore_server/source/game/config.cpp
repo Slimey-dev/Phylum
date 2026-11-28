@@ -74,6 +74,8 @@ namespace Game {
 				mConfig[CONFIG_TEMPLATE_CREATURE_PATH] = value;
 			} else if (name == "TEST_MOB_HEALTH") {
 				mConfig[CONFIG_TEST_MOB_HEALTH] = value;
+			} else if (name == "ENEMY_SCALING") {
+				mConfig[CONFIG_ENEMY_SCALING] = value;
 			} else if (name == "TEST_FREE_MANA") {
 				mConfig[CONFIG_TEST_FREE_MANA] = value;
 			} else if (name == "TEST_ENEMIES_AT_SPAWN") {
@@ -96,6 +98,12 @@ namespace Game {
 				mConfig[CONFIG_DIRECTOR_STATE] = value;
 			} else if (name == "DIRECTOR_FORCE_MARKERSETS") {
 				mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = value;
+			} else if (name == "ABILITY_UNLOCKS") {
+				mConfig[CONFIG_ABILITY_UNLOCKS] = value;
+			} else if (name == "ORB_DROPS") {
+				mConfig[CONFIG_ORB_DROPS] = value;
+			} else if (name == "RANDOM_SEED") {
+				mConfig[CONFIG_RANDOM_SEED] = value;
 			} else if (name == "TEMPLATE_CREATURE_PARTS_PATH") {
 				mConfig[CONFIG_TEMPLATE_CREATURE_PARTS_PATH] = value;
 			} else {
@@ -122,6 +130,7 @@ namespace Game {
 		mConfig[CONFIG_TEMPLATE_CREATURE_PATH] = "data/creature_templates.json";
 		mConfig[CONFIG_TEMPLATE_CREATURE_PARTS_PATH] = "data/creature_parts_templates.json";
 		mConfig[CONFIG_TEST_MOB_HEALTH] = "0";
+		mConfig[CONFIG_ENEMY_SCALING] = "true";
 		mConfig[CONFIG_TEST_FREE_MANA] = "0";
 		mConfig[CONFIG_TEST_ENEMIES_AT_SPAWN] = "0";
 		mConfig[CONFIG_AI_MOBS] = "false";
@@ -133,6 +142,9 @@ namespace Game {
 		mConfig[CONFIG_DIRECTOR_ENCOUNTERS] = "true";
 		mConfig[CONFIG_DIRECTOR_STATE] = "true";
 		mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = "";
+		mConfig[CONFIG_ABILITY_UNLOCKS] = "true";
+		mConfig[CONFIG_ORB_DROPS] = "true";
+		mConfig[CONFIG_RANDOM_SEED] = "0";
 
 		pugi::xml_document document;
 		if (auto parse_result = document.load_file(path.c_str())) {
@@ -209,6 +221,7 @@ namespace Game {
 				case CONFIG_TEMPLATE_CREATURE_PATH: return "TEMPLATE_CREATURE_PATH";
 				case CONFIG_TEMPLATE_CREATURE_PARTS_PATH: return "TEMPLATE_CREATURE_PARTS_PATH";
 				case CONFIG_TEST_MOB_HEALTH: return "TEST_MOB_HEALTH";
+				case CONFIG_ENEMY_SCALING: return "ENEMY_SCALING";
 				case CONFIG_TEST_FREE_MANA: return "TEST_FREE_MANA";
 				case CONFIG_TEST_ENEMIES_AT_SPAWN: return "TEST_ENEMIES_AT_SPAWN";
 				case CONFIG_AI_MOBS: return "AI_MOBS";
@@ -220,6 +233,9 @@ namespace Game {
 				case CONFIG_DIRECTOR_ENCOUNTERS: return "DIRECTOR_ENCOUNTERS";
 				case CONFIG_DIRECTOR_STATE: return "DIRECTOR_STATE";
 				case CONFIG_DIRECTOR_FORCE_MARKERSETS: return "DIRECTOR_FORCE_MARKERSETS";
+				case CONFIG_ABILITY_UNLOCKS: return "ABILITY_UNLOCKS";
+				case CONFIG_ORB_DROPS: return "ORB_DROPS";
+				case CONFIG_RANDOM_SEED: return "RANDOM_SEED";
 				default: return "UNKNOWN";
 			}
 		};

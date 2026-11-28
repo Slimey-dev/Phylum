@@ -9,6 +9,7 @@
 #include "noun.h"
 
 #include <tuple>
+#include <utility>
 
 // Game
 namespace Game {
@@ -92,7 +93,22 @@ namespace Game {
 			uint32_t GetAbilityId(uint8_t creatureIndex, uint8_t abilityIndex) const;
 			std::tuple<float, float> GetWeaponDamage(uint8_t creatureIndex) const;
 			uint32_t GetAbilityRank(uint8_t creatureIndex, uint8_t abilityIndex) const;
-			bool IsAbilityLocked(uint8_t abilityIndex) const;
+			// Whether the client lets this ability index be used (0x9c2a60), from the unlocked count.
+			bool IsAbilityUnlocked(uint32_t abilityIndex) const;
+			// How many abilities are unlocked (LabsPlayer field 21, client player + 0x1370).
+			int32_t GetUnlockedAbilityCount() const;
+			// The count the level starts with (AbilityUnlocks::StartCount), sent in the next update.
+			void ResetAbilityUnlocks();
+			// nPlayer.UnlockNextAbility (0xa05120): one more unlocked, sent in the next update. Gives
+			// the count before and after.
+			std::pair<int32_t, int32_t> UnlockNextAbility();
+			// Whether the next update carries a new unlocked count. It is sent once per change, so the
+			// update that carries it goes reliably (Server::SendLabsPlayerUpdate).
+			bool HasUnlockedCountUpdate() const;
+			// nPlayer.HasBeatenThisLevel (0xa054c0): this player's chain progression against a level.
+			bool HasBeatenLevel(uint32_t levelIndex) const;
+			// The account's chain progression (LabsPlayer field 17); set by hand only by the self-check.
+			void SetChainProgression(uint32_t progression);
 
 			bool IsOverdriveCharged() const;
 
@@ -149,7 +165,9 @@ namespace Game {
 			uint32_t mCurrentCreatureId = 0;
 			uint32_t mAvatarLevel = 0;
 			uint32_t mChainProgression = 0;
-			uint32_t mLockedAbilityMin = 0;
+			// LabsPlayer field 21, client player + 0x1370: how many abilities are unlocked. The name is
+			// the client's own (its reflection's "mLockedAbilityMin"); it is compared signed.
+			int32_t mLockedAbilityMin = 0;
 			uint32_t mLockedDeckIndexMin = 0;
 			uint32_t mDeckScore = 0;
 

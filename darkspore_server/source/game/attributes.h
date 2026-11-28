@@ -321,6 +321,12 @@ namespace Game {
 			ObjectPtr GetOwnerObject() const;
 			void SetOwnerObject(const ObjectPtr& object);
 
+			// The player whose hits and heals these are, kept as the snapshot is taken (0x9e3140 fills
+			// the snapshot's +0x10): a hero's own index, a pet's owner's, else 0xFF. It stays when the
+			// owner is gone. The level scales a hit or heal whose source is 0xFF (NpcScaling).
+			uint8_t GetSourcePlayerIndex() const;
+			void SetSourcePlayerIndex(uint8_t playerIndex);
+
 			void WriteTo(RakNet::BitStream& stream) const;
 			void WriteReflection(RakNet::BitStream& stream) const;
 
@@ -330,6 +336,7 @@ namespace Game {
 			static constexpr uint8_t sClientVisibleAttributeCount = static_cast<uint8_t>(AttributeType::ClientCount) + 2;
 
 			ObjectPtr::weak_type mOwnerObject;
+			uint8_t mSourcePlayerIndex = 0xFF;
 
 			std::vector<std::tuple<uint8_t, float>> mData;
 			std::vector<uint8_t> mErasedData;

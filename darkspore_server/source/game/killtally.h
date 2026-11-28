@@ -31,14 +31,17 @@ namespace Game {
 				}
 			}
 
-			// Brought back (a Zelem repair minion's resurrect): alive again.
+			// Brought back (a Zelem repair minion's resurrect): alive again. Object::OnResurrect calls it
+			// through Instance::OnObjectRevived. INFERRED: the client's 0x9fb070 works the percent out from
+			// the state at each call, but whether the original server un-counted a revive is not known.
 			void OnRevived(uint32_t id) {
 				if (mKilled.erase(id) > 0) {
 					mAlive.insert(id);
 				}
 			}
 
-			// A spawn removed without dying (a script deleting it) no longer counts either way.
+			// A spawn removed without dying (a script deleting it) no longer counts either way. Nothing calls
+			// it yet: no path that removes a living director spawn was found.
 			void OnRemoved(uint32_t id) {
 				mAlive.erase(id);
 			}

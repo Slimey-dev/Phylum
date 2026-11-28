@@ -1215,6 +1215,8 @@ namespace LuaFunction {
 			if (object && object->HasAttributeData()) {
 				attributes = std::make_shared<Game::Attributes>(*object->GetAttributeData());
 				attributes->SetOwnerObject(object);
+				// Whose it is, as the client's snapshot keeps it (0x9e3140): a pet's is its owner's.
+				attributes->SetSourcePlayerIndex(object->GetSourcePlayerIndex());
 			}
 
 			return attributes;
@@ -1362,7 +1364,7 @@ namespace LuaFunction {
 				combatEvent.mTargetId = object->GetId();
 				combatEvent.mDirection = direction.value_or(glm::zero<glm::vec3>());
 
-				const auto range = Game::ScaleForAttacker(
+				const auto range = Game::ScaleForAttacker(game,
 					attacker.get(), attributes, std::make_tuple(damageRange.raw_get_or(1, 0.f), damageRange.raw_get_or(2, 0.f)),
 					damageType, damageSource, damageCoefficient, descriptors);
 				const float healthBefore = object->GetHealth();

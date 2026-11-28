@@ -10,6 +10,7 @@
 #include <array>
 #include <memory>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -315,6 +316,12 @@ namespace Game {
 			float GetAlertRange() const;
 			float GetDropAggroRange() const;
 			float GetDropDelay() const;
+			// How much each extra player adds to its health (0x9e2d20 reads it at +0x64).
+			float GetPlayerCountHealthScale() const { return mPlayerCountHealthScale; }
+
+			// The OR of its dropType list (DropType bits). INFERRED: an empty list is every type, as the
+			// client's nGameObject.DropStuffForObject defaults its types to -1 (0xa035e0).
+			uint32_t GetDropTypes() const;
 
 			bool IsTargetable() const;
 			bool IsPet() const;
@@ -655,6 +662,24 @@ namespace Game {
 		GroundRoll
 	};
 
+	// NounInteractable
+	// A noun's own SharedComponentData/interactable (the resurrect orb's, the obelisks'). A level marker's
+	// interactable replaces it on the objects the marker makes.
+	struct NounInteractable {
+		std::string ability;
+		int32_t usesAllowed = 0;
+		int32_t challengeValue = 0;
+	};
+
+	// NounTriggerBox
+	// A noun's box triggerVolume (shape 1), around the object's position: the health and mana orbs'
+	// (onEnter Orb_Pickup). With useGameObjectDimensions it is the noun's cSPBoundingBox.
+	struct NounTriggerBox {
+		std::string onEnter;
+		glm::vec3 center { 0.f };
+		glm::vec3 halfSize { 0.f };
+	};
+
 	// Noun
 	class Noun {
 		public:
@@ -689,8 +714,18 @@ namespace Game {
 			bool IsCreature() const;
 			bool IsPlayer() const;
 
+			const std::optional<NounInteractable>& GetInteractable() const { return mInteractable; }
+			const std::optional<NounTriggerBox>& GetTriggerBox() const { return mTriggerBox; }
+
+			// Seconds the object lives (the dropped orbs' 30), 0 for no limit.
+			float GetLifetime() const { return mLifetime; }
+
 		private:
 			BoundingBox mBoundingBox;
+
+			std::optional<NounInteractable> mInteractable;
+			std::optional<NounTriggerBox> mTriggerBox;
+			float mLifetime = 0.f;
 
 			std::unique_ptr<DoorData> mDoorData;
 			std::unique_ptr<SwitchData> mSwitchData;

@@ -28,9 +28,24 @@ The process of building the ReCap server with a Docker container can be executed
    ```bash
    ./build.sh
    ```
+4. To build and run every check, as `verify.ps1` does on Windows, run `scripts/linux/verify.sh` from the
+   repository. It builds, runs the unit tests, and runs the script check in a temporary folder, with a
+   copy of the game's `Server/config.xml` (`AI_MOBS` false) and a link to its `Server/data`. The game's
+   folder is only read. Its last line is `verify: PASS` or `verify: FAIL (step)`. `--game-bin DIR` names
+   another `DarksporeBin`, `--listing FILE` adds the script contract check, `--keep` keeps the folder.
 
 ## Tests
-For testing abilities in the real game, set `TEST_MOB_HEALTH` in the server's `config.xml` to give every mob that much health. Zero, the default, leaves them as they are.
+For testing abilities in the real game, set `TEST_MOB_HEALTH` in the server's `config.xml` to give every mob that much health. Zero, the default, leaves it to the game: enemies get the level's health and damage scaling (`docs/damage.md`); `ENEMY_SCALING` false leaves them their bare class values.
+
+The server prints `Random seed: N` at start. Its rolls (crits, damage, catalysts and the like) come
+from that seed, a new one each time, and so do the game scripts' `math.random` rolls. Each game rolls
+its own stream of the seed, so two levels in one session roll differently. Set `RANDOM_SEED` to N to
+play the same rolls again; empty or 0 takes a new one. A replay needs the same levels in the same order.
+`--check-scripts` always rolls from the same fixed seed.
+
+The server log has a `[HTTP]` line for every failed request and for an image that fell back to
+default.png. It names the path and the api's method only, never the rest of the query, which can hold
+a password.
 
 Set `TEST_ENEMIES_AT_SPAWN` to a number (at most 12) to put that many of the level's special enemies in a ring 6 m around the hero's spawn point, so abilities can be tried straight away. Only specials are used: minions placed by hand have stayed invisible or crashed the client. Zero, the default, puts none. The server has no navigation mesh yet, so on a very small island one may stand past the edge.
 

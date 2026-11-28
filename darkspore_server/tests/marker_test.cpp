@@ -6,6 +6,7 @@
 
 #include <pugixml.hpp>
 
+#include <format>
 #include <string>
 
 namespace {
@@ -256,4 +257,73 @@ TEST_CASE("a horde door reads its listeners and default graphics state, a gate i
 	REQUIRE(gate.GetEventListeners().size() == 2);
 	CHECK(gate.GetEventListeners()[0].callback == "ActivateHordeGateTeleporter");
 	CHECK(gate.GetDefaultGfxState().empty());
+}
+
+// A plain trigger zone (SharedComponentData triggerComponent, +0x20), as 1-1's tutorial unlock zone is
+// written: its volume reads as a spawnTrigger's does.
+TEST_CASE("a triggerComponent marker reads its volume") {
+	const std::string xml =
+		"<entry>"
+			"<markerName>TriggerZone.Noun-3</markerName>"
+			"<markerId>1000</markerId>"
+			"<nounDef>TriggerZone.Noun</nounDef>"
+			"<SharedComponentData>"
+				"<triggerComponent>"
+					"<triggerVolume>"
+						"<shape>0</shape>"
+						"<timeToActivate>2.00000</timeToActivate>"
+						"<triggerOnceOnly>true</triggerOnceOnly>"
+						"<triggerIfNotBeaten>false</triggerIfNotBeaten>"
+						"<triggerActivationType>2</triggerActivationType>"
+						"<luaCallbackOnEnter>nTutorial_RandomUnlock.main</luaCallbackOnEnter>"
+						"<sphereRadius>20.00000</sphereRadius>"
+						"<serverOnly>false</serverOnly>"
+					"</triggerVolume>"
+				"</triggerComponent>"
+			"</SharedComponentData>"
+		"</entry>";
+
+	pugi::xml_document document;
+	REQUIRE(document.load_string(xml.c_str()));
+	Game::Marker marker;
+	marker.Read(document.child("entry"));
+
+	const auto& zone = marker.GetTriggerComponent();
+	REQUIRE(zone);
+	CHECK(zone->GetShape() == Game::TriggerVolumeShape::Sphere);
+	CHECK(zone->GetSphereRadius() == 20.f);
+	CHECK(zone->GetTimeToActivate() == 2.f);
+	CHECK(zone->IsTriggerOnceOnly());
+	CHECK_FALSE(zone->TriggersIfNotBeaten());
+	CHECK_FALSE(zone->IsServerOnly());
+	CHECK(zone->GetActivationType() == Game::TriggerVolumeActivationType::FirstPlayerIn);
+	CHECK(zone->GetLuaCallbackOnEnter() == "nTutorial_RandomUnlock.main");
+	CHECK_FALSE(marker.GetSpawnTrigger());
+
+	// A marker without one has none.
+	CHECK_FALSE(ReadTeleporterMarker("SharedComponentData").GetTriggerComponent());
+}
+
+namespace {
+	Game::Marker ReadRotatedMarker(float x, float y, float z) {
+		const std::string xml = std::format(
+			"<entry><markerName>prefab_health_obelisk.Noun-1</markerName><nounDef>prefab_health_obelisk.Noun</nounDef>"
+			"<rotDegrees><x>{}</x><y>{}</y><z>{}</z></rotDegrees></entry>", x, y, z);
+		pugi::xml_document document;
+		REQUIRE(document.load_string(xml.c_str()));
+		Game::Marker marker;
+		marker.Read(document.child("entry"));
+		return marker;
+	}
+}
+
+TEST_CASE("a marker's rotation is in degrees, as the client's rotDegrees field is named") {
+	const auto turned = ReadRotatedMarker(0.f, 0.f, 90.f).GetOrientation() * glm::vec3(0.f, 1.f, 0.f);
+	CHECK(turned.x == doctest::Approx(-1.f).epsilon(0.0001));
+	CHECK(turned.y == doctest::Approx(0.f).epsilon(0.0001));
+	CHECK(turned.z == doctest::Approx(0.f).epsilon(0.0001));
+
+	const auto still = ReadRotatedMarker(0.f, 0.f, 0.f).GetOrientation();
+	CHECK(still.w == doctest::Approx(1.f));
+	CHECK(still.z == doctest::Approx(0.f));
 }

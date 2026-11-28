@@ -3,12 +3,14 @@
 #include "modifiercheck.h"
 
 #include "actionevents.h"
+#include "bindingdestructors.h"
 #include "captainaffixes.h"
 #include "damageevents.h"
 #include "facing.h"
 #include "finitevector.h"
 #include "gambitrunner.h"
 #include "conditionregistry.h"
+#include "config.h"
 #include "director.h"
 #include "hordeencounter.h"
 #include "instance.h"
@@ -29,9 +31,13 @@
 #include "pursuit.h"
 #include "scripttriggervolumes.h"
 
+#include "sporenet/room.h"
 #include "sporenet/user.h"
 
+#include "utils/casepath.h"
 #include "utils/functions.h"
+
+#include <pugixml.hpp>
 
 #include <algorithm>
 #include <array>
@@ -47,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <pugixml.hpp>
 #include <set>
 #include <sstream>
 #include <string>
@@ -525,6 +532,39 @@ namespace {
 			end)
 		end
 
+		-- A tick that counts itself, and one that makes count objects of noun in its first tick (as a kill
+		-- from a passive's tick drops orbs), keeping their ids in made.
+		function ModifierCheckCountTicks(counts, id)
+			return function()
+				counts[id] = (counts[id] or 0) + 1
+			end
+		end
+
+		function ModifierCheckSpawnOnTick(noun, count, made)
+			return function()
+				if made.done then
+					return
+				end
+				made.done = true
+				for i = 1, count do
+					made[i] = nObjectManager.CreateObject(noun, 0, 0, 0)
+				end
+			end
+		end
+
+		-- ConsumeCorpse's loop at a corpse it may not eat: WaitForNearGoal is its only wait. Bounded, and
+		-- it stops once result.stop is set.
+		function ModifierCheckNearGoalLoop(owner, here, result)
+			result.turns = 0
+			nThread.Create(owner, function()
+				while not result.stop and result.turns < 1000 do
+					result.turns = result.turns + 1
+					nThread.WaitForNearGoal(here, 1)
+				end
+				result.ended = true
+			end)
+		end
+
 		-- Scripts that never wait: from their start, and after a first wait.
 		function ModifierCheckSpins()
 			while true do end
@@ -539,6 +579,18 @@ namespace {
 		function ModifierCheckHit(attackerId, targetId, amount)
 			local target = nObjectManager.GetObject(targetId)
 			return target:TakeDamage(nObjectManager.GetObject(attackerId), false, { amount, amount }, 0, 0, 0, 0)
+		end
+
+		-- A hit as an ability script makes it: the source's snapshot, through nGameObject.TakeDamage
+		-- (the melee, projectile and ranged templates pass their agent's snapshot). Outside a cast
+		-- there is no attacker.
+		function ModifierCheckSnapshotHit(sourceId, targetId, amount)
+			local snapshot = nAttribute.CreateAttributeSnapshot_FromObject(sourceId)
+			return nGameObject.TakeDamage(snapshot, targetId, { amount, amount }, 0, 0, 0, 0)
+		end
+
+		function ModifierCheckSnapshotOf(id)
+			return nAttribute.CreateAttributeSnapshot_FromObject(id)
 		end
 
 		-- What fear's GoToPoint reads from its walk.
@@ -576,6 +628,8 @@ namespace {
 			}
 
 			void RunAll() {
+				// The orb drops are held off but in the orb checks, so the other checks run as before them.
+				mGame.SetOrbDropsForCheck(false);
 				const auto slow = utils::hash_id("QuantumSlowModifier");
 				CheckSlowAppliesAndExpires(slow);
 				CheckImmunityRefuses(slow);
@@ -663,9 +717,12 @@ namespace {
 				CheckHeroCancelAnswersReadyRequest();
 				CheckHeroBasicAnimatesAtAgentSpeed();
 				CheckHeroRequestRefusedOutOfWorld();
+				CheckLockedIndexIsRefused();
 				CheckInteractAnswersRequest();
 				CheckStaleCommandResendsStamp();
 				CheckSquadStartRunsOnePassive();
+				CheckEnemyScalingHealthAndHits();
+				CheckOrbDrops();
 				// The level's checks share one instance, whose level ends once: the horde first, while no
 				// boss is dead; the objectives and their level end; then the boss arena, which starts the
 				// level's end over and plays it from the fight's end to LevelComplete.
@@ -684,12 +741,25 @@ namespace {
 				CheckBossArenaSpawnsTheCaptain();
 				mGame.ObservePacketReliability(nullptr);
 				CheckLevelStateGoesReliably(*reliability, *updates);
+				CheckUnlockZoneUnlocksAbilityTwo();
+				CheckSupportZoneUnlocksSquadAbilities();
 				// The encounter checks watch the trace; nothing may call into this checker after it.
 				mLua.SetTraceObserver({});
 
 				sol::protected_function forget = mState["ModifierCheckForgetHelper"];
 				forget();
 				RunEveryScript();
+
+				// After every other check, so their objects and rolls stay as they were.
+				CheckBindingsKeepTheirOwnDestructor();
+				CheckHelperLuaRunsNoGameScript();
+				CheckMarkerObjectsFaceTheirDegrees();
+				CheckNpcAnimationIsTraced();
+				CheckDroppedRoomKeepsItsSuccessor();
+				CheckObjectsMadeInATickWaitTheirTurn();
+				// The orb drops were held off for every check but CheckOrbDrops.
+				mGame.SetOrbDropsForCheck(true);
+				mGame.SetOrbRandomForCheck(nullptr);
 			}
 
 		private:
@@ -1255,6 +1325,26 @@ namespace {
 				Report("kill-percent-moves-defeat-all-monsters", fraction == 0.5f && reported == 25,
 					std::format("fraction={} reported={}", fraction, reported));
 
+				// A killed spawn a Zelem repair brings back (a heal that may resurrect) is alive again, and its
+				// second death counts once more: 2 of 3, 1 of 3, then 2 of 3. It stayed counted as killed while
+				// it fought again. Left at 2 of 3, which is still Bronze for the level's end below.
+				auto revived = Spawn();
+				auto& tally = mGame.GetKillTally();
+				tally.AddSpawn(revived->GetId());
+				revived->Kill();
+				const auto killedBefore = tally.GetKilled();
+				sol::protected_function repair = mState["nGameObject"]["HealDamage"];
+				repair(false, revived->GetId(), 500.f, 0.f, 0, false, true);
+				const bool backUp = revived->GetHealth() > 0;
+				const auto killedAfter = tally.GetKilled();
+				const auto aliveAfter = tally.GetAlive();
+				revived->Kill();
+				const auto killedAgain = tally.GetKilled();
+				Report("revived-spawn-is-not-counted-killed",
+					killedBefore == 2 && backUp && killedAfter == 1 && aliveAfter == 2 && killedAgain == 2,
+					std::format("killedBefore={} backUp={} killedAfter={} aliveAfter={} killedAgain={}", killedBefore, backUp,
+						killedAfter, aliveAfter, killedAgain));
+
 				// The boss's death opens the exit: BossDead holds, DirectorState tells the client, and
 				// LevelExitPoint's BeamOut puts its circle down at the exit. The exit is never sent.
 				const glm::vec3 exitAt { 941.f, 672.3f, 0.2f };
@@ -1307,8 +1397,15 @@ namespace {
 				// LevelComplete: the clock stops, every objective is scored, and the client is sent the
 				// medals and then on to the vote.
 				mPackets->clear();
+				auto completeBytes = std::make_shared<std::vector<uint8_t>>();
+				mGame.ObservePacketBytes([completeBytes](uint8_t id, const std::vector<uint8_t>& bytes) {
+					if (id == static_cast<uint8_t>(RakNet::PacketID::ObjectivesComplete)) {
+						*completeBytes = bytes;
+					}
+				});
 				sol::protected_function complete = mState["nGameSimulator"]["LevelComplete"];
 				complete();
+				mGame.ObservePacketBytes(nullptr);
 				const auto stoppedAt = mGame.GetObjectiveTimeMs();
 				Wait(100);
 				const bool stopped = mGame.GetObjectiveTimeMs() == stoppedAt;
@@ -1324,6 +1421,21 @@ namespace {
 					std::format("stopped={} medalsSent={} vote={} medals={},{},{},{},{}", stopped, medalsSent, vote,
 						medal(finish), medal(monsters), medal(obelisks), medal(healthObelisks), medal(stayAlive)));
 
+				// ObjectivesComplete ends with four bytes per player; the vote's end-of-level panel shows the
+				// last three as that player's medal columns (0x43ed00). Player 0 won 2 gold, 1 silver and
+				// 2 bronze above. They were sent as zeros, so every row showed 0 medals.
+				std::string resultBytes;
+				std::array<uint8_t, Game::ObjectivePackets::resultBytesPerPlayer> playerZero {};
+				if (completeBytes->size() >= Game::ObjectivePackets::resultBytes) {
+					const auto results = completeBytes->end() - Game::ObjectivePackets::resultBytes;
+					std::copy(results, results + playerZero.size(), playerZero.begin());
+					for (auto it = results; it != completeBytes->end(); ++it) {
+						resultBytes += std::format("{}{}", it == results ? "" : ",", *it);
+					}
+				}
+				Report("vote-panel-gets-each-players-medals", playerZero == std::array<uint8_t, 4> { 0, 2, 1, 2 },
+					std::format("resultBytes={}", resultBytes));
+
 				// This exit's BeamOut still waits for heroes at its circle, which is where the boss arena's
 				// own exit stands; ending it (its Deactivate deletes the circle) keeps it from taking the
 				// hero of the boss arena check.
@@ -1336,7 +1448,7 @@ namespace {
 				for (const auto& object : placed) {
 					object->MarkForDeletion();
 				}
-				for (const auto& object : { hero, first, second, boss, leaving, exit }) {
+				for (const auto& object : { hero, first, second, revived, boss, leaving, exit }) {
 					object->MarkForDeletion();
 				}
 			}
@@ -1360,6 +1472,45 @@ namespace {
 				const auto cashOutBytes = cashOut.GetNumberOfBytesUsed();
 				Report("level-packets-have-the-client-layout", sameOrder && cashOutBytes == 1 + 1 + 712,
 					std::format("sameOrder={} cashOutBytes={}", sameOrder, cashOutBytes));
+
+				// The vote's end-of-level panel names row p after the player whose index is at 0x75+0x19p of
+				// the vote data, and reads that row's kills at 0x76+0x19p (0x43e9a0). The index went last in
+				// each row, at the next row's index byte, so row 1 was named after player 0. Both row paths
+				// are read: the level's own results, and the stand-in rows (10+10p kills) sent when there
+				// are none, as on the BeamOut path with LEVEL_END off.
+				const auto readRows = [](const RakNet::ChainVoteData& vote, uint32_t firstKills, uint32_t killStep,
+					std::string& rowsSeen) {
+					RakNet::BitStream voteData(8);
+					vote.WriteTo(voteData);
+					const auto* voteBytes = reinterpret_cast<const uint8_t*>(voteData.GetData());
+					bool rowsNamed = voteData.GetNumberOfBitsAllocated() >= 0x151 * 8;
+					for (uint32_t p = 0; p < 4 && rowsNamed; ++p) {
+						const uint8_t index = voteBytes[0x75 + 0x19 * p];
+						uint32_t kills = 0;
+						std::memcpy(&kills, voteBytes + 0x76 + 0x19 * p, sizeof(kills));
+						rowsSeen += std::format(" {}:{}", index, kills);
+						rowsNamed = index == p && kills == firstKills + killStep * p;
+					}
+					return rowsNamed;
+				};
+
+				RakNet::ChainVoteData vote;
+				vote.SetCompleted(true);
+				std::array<RakNet::PlanetData, 4> rows {};
+				for (uint32_t p = 0; p < rows.size(); ++p) {
+					rows[p].kills = 100 + p;
+				}
+				vote.SetLevelResults(rows);
+				std::string rowsSeen;
+				const bool resultRowsNamed = readRows(vote, 100, 1, rowsSeen);
+
+				RakNet::ChainVoteData standIn;
+				standIn.SetCompleted(true);
+				std::string standInSeen;
+				const bool standInRowsNamed = readRows(standIn, 10, 10, standInSeen);
+
+				Report("vote-rows-name-their-player", resultRowsNamed && standInRowsNamed,
+					std::format("results index:kills{} stand-in index:kills{}", rowsSeen, standInSeen));
 			}
 
 			void CheckDeathStopsWithoutTeleport() {
@@ -2377,9 +2528,11 @@ namespace {
 				target->MarkForDeletion();
 			}
 
-			// WaitForNearGoal always waits an update first, as the client's does (0xa08d40 ends in lua_yield),
-			// also for an object that is gone or already at its goal. It gave false at once for a gone one,
-			// and a Repair cast whose caster had been removed looped on it inside one resume: the 1-1 freeze.
+			// WaitForNearGoal always waits a game step (50 ms) first, as the client's does (0xa08d40 ends in
+			// lua_yield; its scheduler 0x8f10c0 wakes a thread once a sim step), also for an object that is gone
+			// or already at its goal. It gave false at once for a gone one, and a Repair cast whose caster had
+			// been removed looped on it inside one resume: the 1-1 freeze. Waiting one Lua update (about 1 ms)
+			// instead let ConsumeCorpse's loop plan a walk some 1000 times a second.
 			void CheckNearGoalWaitAlwaysYields() {
 				auto owner = Spawn();
 				auto here = Spawn();
@@ -2393,18 +2546,45 @@ namespace {
 				gone.reset();
 				Wait(100);
 
+				// The next Lua update comes about 1 ms later; the game step 50 ms later.
+				const auto step = [this] {
+					std::this_thread::sleep_for(std::chrono::milliseconds(60));
+					mLua.Update();
+				};
 				sol::table result = mState.create_table();
 				sol::protected_function waits = mState["ModifierCheckNearGoalWaits"];
 				waits(owner->GetId(), goneId, here->GetId(), result);
 				const bool waitedForGone = !result.get_or("goneDone", false);
 				mLua.Update();
+				const bool goneWaitsAStep = !result.get_or("goneDone", false);
+				step();
 				const bool goneAfterOne = result.get_or("goneDone", false) && !result.get_or("gone", true);
 				const bool waitedForHere = !result.get_or("hereDone", false);
 				mLua.Update();
+				const bool hereWaitsAStep = !result.get_or("hereDone", false);
+				step();
 				const bool hereAfterTwo = result.get_or("hereDone", false) && result.get_or("here", false);
-				Report("near-goal-wait-always-yields", waitedForGone && goneAfterOne && waitedForHere && hereAfterTwo,
-					std::format("waitedForGone={} goneAfterOne={} waitedForHere={} hereAfterTwo={}", waitedForGone, goneAfterOne,
-						waitedForHere, hereAfterTwo));
+				Report("near-goal-wait-always-yields",
+					waitedForGone && goneWaitsAStep && goneAfterOne && waitedForHere && hereWaitsAStep && hereAfterTwo,
+					std::format("waitedForGone={} goneWaitsAStep={} goneAfterOne={} waitedForHere={} hereWaitsAStep={} hereAfterTwo={}",
+						waitedForGone, goneWaitsAStep, goneAfterOne, waitedForHere, hereWaitsAStep, hereAfterTwo));
+
+				// A loop whose only wait is WaitForNearGoal, at its goal, turns once a game step: about 10 times
+				// in 500 ms of Lua updates every millisecond, where one update a turn gave some 500.
+				sol::table loop = mState.create_table();
+				sol::protected_function loops = mState["ModifierCheckNearGoalLoop"];
+				loops(owner->GetId(), here->GetId(), loop);
+				const auto start = std::chrono::steady_clock::now();
+				while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					mLua.Update();
+				}
+				const auto turns = loop.get_or("turns", 0);
+				loop["stop"] = true;
+				step();
+				const bool ended = loop.get_or("ended", false);
+				Report("near-goal-loop-turns-once-a-step", turns >= 5 && turns <= 12 && ended,
+					std::format("turns={} ended={}", turns, ended));
 				owner->MarkForDeletion();
 				here->MarkForDeletion();
 			}
@@ -2648,6 +2828,516 @@ namespace {
 				}
 				player->SwapCharacter(0);
 				Wait(100);
+			}
+
+			// Enemies get the level's health and damage (NpcScaling, docs/damage.md): at 1-1 a Hybrid has 60
+			// percent of its class's 22 and a Reparatron of its 18 (0x9e2d20), and their hits are as their
+			// scripts give them. At 2-1 a hit is x1.39 (DamagePercentIncrease, as 0x9e5a20 scales an NPC's
+			// heal), except a hero's, a hero's pet's and one that says IgnoreDifficulty; an NPC's heal is
+			// x1.39 too. Whose hit it is comes from the snapshot when there is one (0x9e3140), as ability
+			// scripts pass it. The check's game is at level 0, which scales nothing, so this one sets the
+			// level and puts it back.
+			void CheckEnemyScalingHealthAndHits() {
+				auto& chain = mGame.GetChainData();
+				const auto savedLevel = chain.GetLevelIndex();
+				chain.SetLevelInstance(1);
+				auto& objects = mGame.GetObjectManager();
+				auto hybrid = objects.Create(utils::hash_id("ZelemBasicHybrid.Noun"));
+				auto repair = objects.Create(utils::hash_id("ZelemBasicRepair.Noun"));
+				auto pet = objects.Create(utils::hash_id(petNounName));
+				auto hero = Spawn();
+				auto target = Spawn();
+				if (!hybrid || !repair || !pet || !hero || !target) {
+					chain.SetLevelInstance(savedLevel);
+					Report("enemy-scaling-health-and-hits", false, "no agent");
+					return;
+				}
+
+				const auto near = [](float value, float expected) { return std::abs(value - expected) < 0.01f; };
+				const bool health = near(hybrid->GetMaxHealth(), 13.2f) && near(hybrid->GetHealth(), hybrid->GetMaxHealth()) &&
+					near(repair->GetMaxHealth(), 10.8f) && near(repair->GetHealth(), repair->GetMaxHealth());
+				sol::protected_function multiplier = mState["nAttribute"]["GetHealthMultiplierForDifficulty"];
+				sol::protected_function_result scriptValue = multiplier();
+				const float scriptMultiplier = scriptValue.valid() ? scriptValue.get<float>() : 0.f;
+
+				using Game::Descriptors;
+				const auto melee = static_cast<Descriptors>(static_cast<uint32_t>(Descriptors::IsMelee) |
+					static_cast<uint32_t>(Descriptors::IsBasic) | static_cast<uint32_t>(Descriptors::IsPhysicalDamage));
+				const auto ignoring = static_cast<Descriptors>(static_cast<uint32_t>(melee) | static_cast<uint32_t>(Descriptors::IgnoreDifficulty));
+				const auto range = [&](const Game::Object* attacker, const Game::AttributesPtr& snapshot, Descriptors descriptors) {
+					return Game::ScaleForAttacker(mGame, attacker, snapshot, { 2.f, 6.f }, Game::DamageType::Spacetime,
+						Game::DamageSource::Physical, 0.f, descriptors);
+				};
+				// Snapshots taken as scripts take them (nAttribute.CreateAttributeSnapshot_FromObject).
+				sol::protected_function snapshotOf = mState["ModifierCheckSnapshotOf"];
+				const auto snapshot = [&](const Game::ObjectPtr& object) -> Game::AttributesPtr {
+					sol::protected_function_result result = snapshotOf(object->GetId());
+					if (!result.valid() || !result.get<sol::object>().is<Game::AttributesPtr>()) {
+						return nullptr;
+					}
+					return result.get<Game::AttributesPtr>();
+				};
+
+				// A hero with Tork's pet. The target takes the hits.
+				hero->SetPlayerIndex(0);
+				pet->SetOwnerObject(hero);
+				pet->SetTeam(hero->GetTeam());
+				hybrid->SetAttributeValue(Game::AttributeType::CriticalRating, 0.f);
+				pet->SetAttributeValue(Game::AttributeType::CriticalRating, 0.f);
+				const auto hybridSnapshot = snapshot(hybrid);
+				const auto heroSnapshot = snapshot(hero);
+				const auto petSnapshot = snapshot(pet);
+
+				const auto at1 = range(hybrid.get(), nullptr, melee);
+				chain.SetLevelInstance(5);
+				const auto at5 = range(hybrid.get(), nullptr, melee);
+				const auto ignored = range(hybrid.get(), nullptr, ignoring);
+				const auto fromHero = range(hero.get(), nullptr, melee);
+				const auto hybridSnap = range(nullptr, hybridSnapshot, melee);
+				const auto heroSnap = range(hybrid.get(), heroSnapshot, melee);
+				const auto petSnap = range(pet.get(), petSnapshot, melee);
+				const auto petBare = range(pet.get(), nullptr, melee);
+				// A snapshot keeps whose it is when its owner is gone: a Hybrid's is still an enemy's.
+				const auto goneSnapshot = snapshot(hybrid);
+				if (goneSnapshot) {
+					goneSnapshot->SetOwnerObject(nullptr);
+				}
+				const auto goneSnap = range(nullptr, goneSnapshot, melee);
+
+				// Script hits on a target that cannot dodge, with no critical: one with the Hybrid as the
+				// attacker, one with the Hybrid's snapshot and no attacker, and one with the pet's snapshot.
+				target->SetAttributeValue(Game::AttributeType::PhysicalDefense, 0.f);
+				target->SetAttributeValue(Game::AttributeType::EnergyDefense, 0.f);
+				sol::protected_function hit = mState["ModifierCheckHit"];
+				sol::protected_function snapshotHit = mState["ModifierCheckSnapshotHit"];
+				const auto dealtBy = [&](auto&& deal) {
+					target->SetHealth(target->GetMaxHealth());
+					const float before = target->GetHealth();
+					deal();
+					return before - target->GetHealth();
+				};
+				const float dealt = dealtBy([&] { hit(hybrid->GetId(), target->GetId(), 4.f); });
+				const float dealtSnap = dealtBy([&] { snapshotHit(hybrid->GetId(), target->GetId(), 4.f); });
+				const float dealtPet = dealtBy([&] { snapshotHit(pet->GetId(), target->GetId(), 4.f); });
+
+				// The Hybrid's own melee (ZelemBasicHybridMelee), cast at the target as its brain casts it:
+				// the melee template passes its agent's snapshot and the Hybrid is the attacker. Its damage
+				// is 4 for this cast. Away from the origin, where other checks' creatures may stand.
+				float dealtCast = -1.f;
+				sol::optional<sol::table> meleeScript = mState["nAbility_Zelem_Basic_Hybrid_Melee_Attack"];
+				if (meleeScript) {
+					const sol::object savedDamage = (*meleeScript)["damage"];
+					const auto four = [&] { return mState.create_table_with(1, 4.f, 2, 4.f); };
+					(*meleeScript)["damage"] = mState.create_table_with(1, four(), 2, four(), 3, four());
+					const glm::vec3 base(1200.f, -1200.f, 0.f);
+					hybrid->SetPosition(base);
+					target->SetPosition(base + glm::vec3(0.5f, 0.f, 0.f));
+					hybrid->SetTeam(2);
+					target->SetTeam(1);
+					RakNet::CombatData cast {};
+					cast.abilityId = utils::hash_id("ZelemBasicHybridMelee");
+					cast.abilityRank = 1;
+					cast.targetId = target->GetId();
+					dealtCast = dealtBy([&] {
+						mGame.UseAbility(hybrid, cast);
+						for (int waited = 0; waited < 3000 && hybrid->GetLuaThread(); waited += 100) {
+							Wait(100);
+						}
+					});
+					(*meleeScript)["damage"] = savedDamage;
+				}
+
+				// A heal with no healer's snapshot counts as an NPC's (0x9e5d10): x1.39 too. A pet's does not.
+				const auto heal = [&](const Game::AttributesPtr& from) {
+					target->SetHealth(1.f);
+					return std::get<0>(target->Heal(from, { 4.f, 4.f }, 0.f, Descriptors::IsBasic, true, true));
+				};
+				const float healed = heal(nullptr);
+				const float healedPet = heal(petSnapshot);
+
+				const auto same = [&](const std::tuple<float, float>& got, float low, float high) {
+					return near(std::get<0>(got), low) && near(std::get<1>(got), high);
+				};
+				const auto text = [](const std::tuple<float, float>& got) { return std::format("{:.2f}-{:.2f}", std::get<0>(got), std::get<1>(got)); };
+				const bool hits = same(at1, 2.f, 6.f) && same(at5, 2.78f, 8.34f) && same(ignored, 2.f, 6.f) && same(fromHero, 2.f, 6.f) &&
+					near(dealt, 5.56f) && near(healed, 5.56f) && near(dealtCast, 5.56f);
+				const bool snapshots = hybridSnapshot && heroSnapshot && petSnapshot && goneSnapshot && same(hybridSnap, 2.78f, 8.34f) &&
+					same(goneSnap, 2.78f, 8.34f) && same(heroSnap, 2.f, 6.f) && same(petSnap, 2.f, 6.f) && same(petBare, 2.f, 6.f) &&
+					near(dealtSnap, 5.56f) && near(dealtPet, 4.f) && near(healedPet, 4.f);
+				Report("enemy-scaling-health-and-hits", health && hits && snapshots && near(scriptMultiplier, 0.6f),
+					std::format("savedLevel={} hybrid={:.2f}/{:.2f} repair={:.2f}/{:.2f} script={:.2f} at1={} at5={} ignored={} fromHero={} "
+						"dealt={:.2f} healed={:.2f} cast={:.2f} hybridSnap={} goneSnap={} heroSnap={} petSnap={} petBare={} "
+						"dealtSnap={:.2f} dealtPet={:.2f} healedPet={:.2f}", savedLevel, hybrid->GetHealth(), hybrid->GetMaxHealth(),
+						repair->GetHealth(), repair->GetMaxHealth(), scriptMultiplier, text(at1), text(at5), text(ignored), text(fromHero),
+						dealt, healed, dealtCast, text(hybridSnap), text(goneSnap), text(heroSnap), text(petSnap), text(petBare),
+						dealtSnap, dealtPet, healedPet));
+
+				chain.SetLevelInstance(savedLevel);
+				hero->SetPlayerIndex(0xFF);
+				hybrid->MarkForDeletion();
+				repair->MarkForDeletion();
+				pet->MarkForDeletion();
+				hero->MarkForDeletion();
+				target->MarkForDeletion();
+				Wait(100);
+			}
+
+			// The orb drops (docs/orbs.md), on a squad of three 200-health, 200-mana heroes, the first deployed.
+			// H: while the checks hold the drops off, a kill draws nothing and drops nothing. A: a kill rolls
+			// by its class's challenge (ZelemBasicHybrid 6, times 5: one roll at 30%), and the orb is health
+			// when the squad is hurt, mana when it is not (0x9fb360). B: a deployed hero dies as in play and
+			// the player swaps; its death is put 31 s back and 20 kills are added, so the mob's own death is
+			// the 21st and its health orb is a resurrect orb with its noun's PickUpResurrectOrb. C: touching
+			// it, with LEVEL_OBJECTIVES off, brings the dead hero back with half its health. D: a health orb
+			// heals a hurt hero who walks into it and stays for a full one; hurt while still inside, the hero
+			// takes it only when it comes back in. E: a health obelisk's touch drops by its marker's challenge
+			// (100, times 5: five orbs). F: a dropped orb goes at its noun's lifetime (30 s).
+			void CheckOrbDrops() {
+				const auto player = mGame.GetPlayerByIndex(0);
+				if (!player) {
+					Report("kill-drops-health-orbs-for-the-hurt", false, "no player");
+					return;
+				}
+				const glm::vec3 base(-900.f, 400.f, 0.f);
+				const std::array<const char*, 3> nouns { "PC_SN_Tank.Noun", "PC_TE_Tank2.Noun", "PC_EL_Rogue.Noun" };
+				const auto makeSquad = [&](float deadSlotHealth) {
+					for (uint32_t i = 0; i < nouns.size(); ++i) {
+						Game::Character character;
+						character.SetNoun(utils::hash_id(nouns[i]));
+						character.SetMaxHealth(200.f);
+						character.SetHealth(i == 1 ? deadSlotHealth : 200.f);
+						character.SetMaxMana(200.f);
+						character.SetMana(200.f);
+						player->SetCharacter(std::move(character), i);
+						if (const auto hero = player->GetCharacterObject(i)) {
+							hero->SetPosition(base);
+							hero->SetInSquadReserve(i != 0);
+						}
+					}
+					player->SwapCharacter(0);
+				};
+				const auto endSquad = [&] {
+					for (uint32_t i = 0; i < nouns.size(); ++i) {
+						if (const auto hero = player->GetCharacterObject(i)) {
+							mGame.GetModifiers().EndAll(hero->GetId());
+							hero->MarkForDeletion();
+						}
+						player->SetCharacter(Game::Character(), i);
+					}
+					player->SwapCharacter(0);
+				};
+
+				auto lines = std::make_shared<std::vector<std::string>>();
+				mLua.SetTraceObserver([lines](const std::string& line) {
+					if (line.starts_with("ORB ") || line.starts_with("RESURRECT ")) {
+						lines->push_back(line);
+					}
+				});
+				const auto orbsOf = [&](uint32_t objectId) {
+					std::vector<Game::ObjectPtr> orbs;
+					const auto prefix = std::format("ORB drop object={} orb=", objectId);
+					for (const auto& line : *lines) {
+						if (line.starts_with(prefix)) {
+							const auto id = static_cast<uint32_t>(std::stoul(line.substr(prefix.size())));
+							if (auto orb = mGame.GetObjectManager().Get(id)) {
+								orbs.push_back(std::move(orb));
+							}
+						}
+					}
+					return orbs;
+				};
+				const auto nounOf = [](const Game::ObjectPtr& object) {
+					return object && object->GetNoun() ? object->GetNoun()->GetId() : 0u;
+				};
+				const auto killMob = [&](float units, uint32_t below) {
+					Game::ScriptedDirectorRandom random({ units }, { below });
+					mGame.SetOrbRandomForCheck(&random);
+					auto mob = Spawn();
+					if (!mob) {
+						mGame.SetOrbRandomForCheck(nullptr);
+						return std::make_pair(std::vector<Game::ObjectPtr>(), false);
+					}
+					mob->SetTeam(2);
+					mob->SetPosition(base + glm::vec3(10.f, 0.f, 0.f));
+					mob->Kill();
+					mGame.SetOrbRandomForCheck(nullptr);
+					const bool allDrawn = random.UnitsLeft() == 0 && random.PicksLeft() == 0 && random.Overruns() == 0;
+					return std::make_pair(orbsOf(mob->GetId()), allDrawn);
+				};
+				const auto healthOrb = utils::hash_id("HealthOrb.Noun");
+				const auto manaOrb = utils::hash_id("ManaOrb.Noun");
+				const auto resurrectOrb = utils::hash_id("ResurrectOrb.Noun");
+				// The gate starts as at a level's start, whatever the other checks' deaths and kills did.
+				mGame.GetResurrectOrbGate().Reset();
+
+				// H: held off (RunAll), a kill whose draws would drop an orb draws nothing.
+				{
+					Game::ScriptedDirectorRandom random({ 0.f }, { 0 });
+					mGame.SetOrbRandomForCheck(&random);
+					auto mob = Spawn();
+					size_t held = 0;
+					bool undrawn = false;
+					if (mob) {
+						mob->SetTeam(2);
+						mob->SetPosition(base + glm::vec3(10.f, 0.f, 0.f));
+						mob->Kill();
+						held = orbsOf(mob->GetId()).size();
+						undrawn = random.UnitsLeft() == 1 && random.PicksLeft() == 1;
+					}
+					mGame.SetOrbRandomForCheck(nullptr);
+					Report("orb-drops-held-for-other-checks", mob && held == 0 && undrawn, std::format("orbs={} undrawn={}", held, undrawn));
+				}
+				mGame.SetOrbDropsForCheck(true);
+
+				// A: the deployed hero at 10%: (0.1 + 1 + 1) / 3 = 0.7 health, so health is 3.5 / 5.5 = 0.64 of
+				// the weight and Unit 0.6 is a health orb; at full health it is 0.5, and the same draw is mana.
+				makeSquad(200.f);
+				const auto deployed = player->GetDeployedCharacterObject();
+				if (!deployed) {
+					Report("kill-drops-health-orbs-for-the-hurt", false, "no squad");
+					mLua.SetTraceObserver(nullptr);
+					endSquad();
+					mGame.SetOrbDropsForCheck(false);
+					return;
+				}
+				deployed->SetHealth(20.f);
+				Wait(60);
+				const auto [hurtOrbs, hurtDrawn] = killMob(0.6f, 0);
+				deployed->SetHealth(200.f);
+				Wait(60);
+				const auto [fullOrbs, fullDrawn] = killMob(0.6f, 0);
+				const auto [missOrbs, missDrawn] = killMob(0.f, 30);
+				const bool hurtGood = hurtOrbs.size() == 1 && nounOf(hurtOrbs[0]) == healthOrb && hurtDrawn;
+				const bool fullGood = fullOrbs.size() == 1 && nounOf(fullOrbs[0]) == manaOrb && fullDrawn;
+				const float landed = hurtOrbs.empty() ? -1.f : glm::length(glm::vec2(hurtOrbs[0]->GetPosition() - (base + glm::vec3(10.f, 0.f, 0.f))));
+				Report("kill-drops-health-orbs-for-the-hurt", hurtGood && fullGood && missOrbs.empty() && landed >= 2.4f && landed < 3.2f,
+					std::format("hurt={} kind={} full={} kind={} at30={} landed={:.2f}m", hurtOrbs.size(), hurtOrbs.empty() ? 0 : nounOf(hurtOrbs[0]) == healthOrb,
+						fullOrbs.size(), fullOrbs.empty() ? 0 : nounOf(fullOrbs[0]) == manaOrb, missOrbs.size(), landed));
+				for (const auto& orb : hurtOrbs) {
+					orb->MarkForDeletion();
+				}
+				for (const auto& orb : fullOrbs) {
+					orb->MarkForDeletion();
+				}
+				endSquad();
+				Wait(60);
+
+				// B: slot 1's hero dies deployed (OnHeroDeath), and the player swaps back to slot 0. Unit 0 is not
+				// mana, and the gate opens on the mob's own death: a resurrect orb.
+				makeSquad(200.f);
+				auto& gate = mGame.GetResurrectOrbGate();
+				const auto droppedBefore = gate.Dropped();
+				int64_t deathAgoMs = -1;
+				if (const auto dying = player->GetCharacterObject(1), first = player->GetCharacterObject(0); dying && first) {
+					player->SwapCharacter(1);
+					dying->SetInSquadReserve(false);
+					first->SetInSquadReserve(true);
+					dying->Kill();
+					if (gate.GetLastDeathMs() != 0) {
+						deathAgoMs = static_cast<int64_t>(utils::get_milliseconds()) - static_cast<int64_t>(gate.GetLastDeathMs());
+					}
+					player->SwapCharacter(0);
+					dying->SetInSquadReserve(true);
+					first->SetInSquadReserve(false);
+				}
+				const float deadHealth = player->GetCharacter(1).GetHealth();
+				gate.AgeDeathForCheck(31000);
+				for (int i = 0; i < 20; ++i) {
+					gate.OnKill();
+				}
+				Wait(60);
+				// The mob's own death is the 21st kill since the hero's.
+				const auto [resurrectOrbs, resurrectDrawn] = killMob(0.f, 0);
+				const auto orb = resurrectOrbs.size() == 1 ? resurrectOrbs[0] : nullptr;
+				const auto* orbData = orb ? orb->GetInteractableData().get() : nullptr;
+				const bool resurrectGood = orb && nounOf(orb) == resurrectOrb && orbData && orbData->GetAbility() == utils::hash_id("PickUpResurrectOrb") &&
+					orbData->GetUsesAllowed() == 1 && gate.Dropped() == droppedBefore + 1 && gate.GetLastDeathMs() == 0 && resurrectDrawn;
+				const bool deathSeen = deathAgoMs >= 0 && deathAgoMs < 1000 && deadHealth <= 0.f;
+				Report("dead-squad-member-makes-a-resurrect-orb", resurrectGood && deathSeen,
+					std::format("deathAgo={}ms labs={:.0f} orbs={} resurrect={} ability={} uses={} dropped={} deathCleared={}", deathAgoMs, deadHealth,
+						resurrectOrbs.size(), orb && nounOf(orb) == resurrectOrb,
+						orbData ? orbData->GetAbility() == utils::hash_id("PickUpResurrectOrb") : false, orbData ? orbData->GetUsesAllowed() : -1,
+						gate.Dropped() - droppedBefore, gate.GetLastDeathMs() == 0));
+
+				// C: the deployed hero touches it (ACTION type 11), as the client sends it, with the level
+				// objectives off: a resurrect orb is touched with the orb drops alone.
+				{
+					const auto hero = player->GetDeployedCharacterObject();
+					const auto dead = player->GetCharacterObject(1);
+					auto sent = std::make_shared<std::vector<SentPacket>>();
+					mGame.ObservePacketBytes([sent](uint8_t id, const std::vector<uint8_t>& bytes) {
+						sent->push_back({ id, bytes, utils::get_milliseconds() });
+					});
+					HeroRig rig;
+					rig.sent = sent;
+					bool revived = false;
+					bool accepted = false;
+					bool orbGone = false;
+					float health = -1.f;
+					if (orb && hero && dead) {
+						hero->SetPosition(orb->GetPosition() + glm::vec3(0.5f, 0.f, 0.f));
+						Wait(60);
+						const std::string objectives = Game::Config::Get(Game::ConfigKey::CONFIG_LEVEL_OBJECTIVES);
+						Game::Config::Set(Game::ConfigKey::CONFIG_LEVEL_OBJECTIVES, "false");
+						auto touch = HeroCommand(hero, nullptr, RakNet::ActionCommand::UseInteractableObject, 121, 0);
+						touch.value = orb->GetId();
+						mGame.DriveActionCommand(hero, touch, 0);
+						const auto reply = rig.Reply(1, 121);
+						accepted = reply && Field<uint32_t>(reply->bytes, 0x04) == utils::hash_id("PickUpResurrectOrb");
+						RunHero(2500, [&] { return rig.Reply(4, 121).has_value(); });
+						Game::Config::Set(Game::ConfigKey::CONFIG_LEVEL_OBJECTIVES, objectives);
+						Wait(100);
+						health = dead->GetHealth();
+						revived = std::abs(health - 100.f) <= 1.f && player->GetCharacter(1).GetHealth() > 99.f;
+						orbGone = orb->IsMarkedForDeletion() || !mGame.GetObjectManager().Get(orb->GetId());
+					}
+					mGame.ObservePacketBytes(nullptr);
+					const bool traced = std::any_of(lines->begin(), lines->end(), [](const std::string& line) {
+						return line.starts_with("RESURRECT ") && line.ends_with(" slot=1 health=100");
+					});
+					Report("resurrect-orb-pickup-revives-the-hero", accepted && revived && orbGone && traced,
+						std::format("accepted={} health={:.1f} labs={:.1f} orbGone={} traced={}", accepted, health, player->GetCharacter(1).GetHealth(), orbGone, traced));
+				}
+				endSquad();
+				Wait(60);
+
+				// D: a health orb on a hero at half health; then one on a full hero, who is then hurt inside it,
+				// steps out and comes back in.
+				makeSquad(200.f);
+				{
+					const auto hero = player->GetDeployedCharacterObject();
+					bool healed = false;
+					bool picked = false;
+					bool kept = false;
+					bool keptInside = false;
+					bool takenOnEntry = false;
+					size_t fulls = 0;
+					float after = -1.f;
+					float inside = -1.f;
+					float reentered = -1.f;
+					if (hero) {
+						hero->SetHealth(100.f);
+						auto first = mGame.GetObjectManager().Create(healthOrb);
+						first->SetPosition(hero->GetPosition());
+						Wait(150);
+						after = hero->GetHealth();
+						healed = std::abs(after - 120.f) <= 0.5f;
+						picked = first->IsMarkedForDeletion() || !mGame.GetObjectManager().Get(first->GetId());
+
+						hero->SetHealth(200.f);
+						auto second = mGame.GetObjectManager().Create(healthOrb);
+						second->SetPosition(hero->GetPosition());
+						Wait(500);
+						kept = !second->IsMarkedForDeletion() && hero->GetHealth() == 200.f;
+						fulls = std::count_if(lines->begin(), lines->end(), [&](const std::string& line) {
+							return line == std::format("ORB full object={} orb={}", hero->GetId(), second->GetId());
+						});
+
+						// Hurt while it stays inside: no pickup until it comes back in.
+						hero->SetHealth(100.f);
+						Wait(150);
+						inside = hero->GetHealth();
+						keptInside = !second->IsMarkedForDeletion() && std::abs(inside - 100.f) <= 0.5f;
+						const auto at = hero->GetPosition();
+						hero->SetPosition(at + glm::vec3(10.f, 0.f, 0.f));
+						Wait(60);
+						hero->SetPosition(at);
+						Wait(150);
+						reentered = hero->GetHealth();
+						takenOnEntry = (second->IsMarkedForDeletion() || !mGame.GetObjectManager().Get(second->GetId())) && std::abs(reentered - 120.f) <= 0.5f;
+						second->MarkForDeletion();
+					}
+					Report("health-orb-pickup-heals-and-full-keeps-it", healed && picked && kept && fulls == 1,
+						std::format("health={:.1f} picked={} kept={} fulls={}", after, picked, kept, fulls));
+					Report("full-hero-takes-the-orb-on-its-next-entry", keptInside && takenOnEntry,
+						std::format("inside={:.1f} kept={} reentered={:.1f} taken={}", inside, keptInside, reentered, takenOnEntry));
+				}
+
+				// E: a health obelisk made from a marker as zelems_1_Obelisk_1 places it, touched. The hero is
+				// full again after D, so it picks up none of the orbs that land by it before they are counted.
+				{
+					const auto hero = player->GetDeployedCharacterObject();
+					if (hero) {
+						hero->SetHealth(hero->GetMaxHealth());
+					}
+					const std::string xml =
+						"<entry>"
+							"<markerName>prefab_health_obelisk.Noun</markerName>"
+							"<markerId>2561056523</markerId>"
+							"<nounDef>prefab_health_obelisk.Noun</nounDef>"
+							"<SharedComponentData><interactable>"
+								"<numUsesAllowed>1</numUsesAllowed>"
+								"<interactableAbility>InteractHealthObelisk</interactableAbility>"
+								"<challengeValue>100</challengeValue>"
+							"</interactable></SharedComponentData>"
+						"</entry>";
+					pugi::xml_document document;
+					auto marker = std::make_shared<Game::Marker>();
+					Game::ObjectPtr obelisk;
+					if (document.load_string(xml.c_str())) {
+						marker->Read(document.child("entry"));
+						obelisk = mGame.GetObjectManager().Create(marker);
+					}
+					size_t drops = 0;
+					bool accepted = false;
+					int32_t challenge = -1;
+					if (obelisk && hero) {
+						challenge = obelisk->GetInteractableData() ? obelisk->GetInteractableData()->GetChallengeValue() : -1;
+						obelisk->SetPosition(hero->GetPosition() + glm::vec3(0.f, 1.f, 0.f));
+						auto sent = std::make_shared<std::vector<SentPacket>>();
+						mGame.ObservePacketBytes([sent](uint8_t id, const std::vector<uint8_t>& bytes) {
+							sent->push_back({ id, bytes, utils::get_milliseconds() });
+						});
+						HeroRig rig;
+						rig.sent = sent;
+						Game::ScriptedDirectorRandom random(std::vector<float>(5, 0.f), std::vector<uint32_t>(5, 0));
+						mGame.SetOrbRandomForCheck(&random);
+						auto touch = HeroCommand(hero, nullptr, RakNet::ActionCommand::UseInteractableObject, 122, 0);
+						touch.value = obelisk->GetId();
+						mGame.DriveActionCommand(hero, touch, 0);
+						accepted = rig.Reply(1, 122).has_value();
+						RunHero(2500, [&] { return rig.Reply(4, 122).has_value(); });
+						Wait(100);
+						mGame.SetOrbRandomForCheck(nullptr);
+						mGame.ObservePacketBytes(nullptr);
+						const auto orbs = orbsOf(obelisk->GetId());
+						drops = orbs.size();
+						for (const auto& dropped : orbs) {
+							dropped->MarkForDeletion();
+						}
+						obelisk->MarkForDeletion();
+					}
+					Report("health-obelisk-drops-by-challenge", accepted && challenge == 100 && drops == 5,
+						std::format("accepted={} challenge={} orbs={}", accepted, challenge, drops));
+				}
+
+				// F: a dropped orb, away from the hero, is still there at 29 s and gone at 30 s (the time is
+				// put forward).
+				{
+					const auto [dropped, droppedDrawn] = killMob(0.f, 0);
+					const auto lone = dropped.size() == 1 ? dropped[0] : nullptr;
+					const auto goneNow = [&] {
+						return lone && (lone->IsMarkedForDeletion() || !mGame.GetObjectManager().Get(lone->GetId()));
+					};
+					Wait(60);
+					const bool first = lone && !goneNow();
+					mGame.AgeOrbsForCheck(29000);
+					Wait(60);
+					const bool at29 = lone && !goneNow();
+					mGame.AgeOrbsForCheck(1000);
+					Wait(60);
+					const bool at30 = goneNow();
+					if (lone) {
+						lone->MarkForDeletion();
+					}
+					Report("dropped-orb-goes-at-its-lifetime", first && at29 && at30 && droppedDrawn,
+						std::format("orbs={} stays={} at29={} goneAt30={}", dropped.size(), first, at29, at30));
+				}
+
+				mLua.SetTraceObserver(nullptr);
+				endSquad();
+				Wait(100);
+				mGame.SetOrbDropsForCheck(false);
 			}
 
 			// A channel that ends on StartedNewAction, as Sleeping Cloud's does, survives its own start,
@@ -3282,6 +3972,57 @@ namespace {
 
 				Report(name, accepted && held && heldRefused && freshRefused,
 					std::format("accepted={} held={} heldRefused={} freshRefused={}", accepted, held, heldRefused, freshRefused));
+				StopHero(rig);
+			}
+
+			// An unbeaten 1-1 starts with three abilities unlocked (LabsPlayer field 21). The client never
+			// asks for a locked index (0x4df1f0), but one that comes is refused with a type 2 before anything
+			// is held or paid, for a hero's own ability and a squad ability alike; CanUseAbility gives
+			// -9988 for it, as 0x9e0660 gives -0x2704. An unlocked index is answered as before.
+			void CheckLockedIndexIsRefused() {
+				constexpr const char* name = "locked-index-is-refused";
+				const auto abilityId = utils::hash_id("EnergySentinelBasic");
+				const auto ability = mLua.GetAbility(abilityId);
+				const auto player = mGame.GetPlayerByIndex(0);
+				auto rig = StartHero(glm::vec3(-660.f, 400.f, 0.f));
+				if (!rig.hero || !rig.enemy || !ability || !player) {
+					Report(name, false, std::format("hero={} ability={} player={}", rig.hero != nullptr, ability != nullptr, player != nullptr));
+					StopHero(rig);
+					return;
+				}
+
+				auto& chain = mGame.GetChainData();
+				const uint32_t levelBefore = chain.GetLevelIndex();
+				const uint32_t progressBefore = player->GetUser()->get_account().chainProgression;
+				chain.SetLevelInstance(1);
+				player->SetChainProgression(0);
+				player->ResetAbilityUnlocks();
+				const int32_t count = player->GetUnlockedAbilityCount();
+
+				const int32_t locked = rig.hero->CanUseAbility(ability, 3, 1, rig.enemy, rig.enemy->GetPosition());
+				const int32_t open = rig.hero->CanUseAbility(ability, 2, 1, rig.enemy, rig.enemy->GetPosition());
+
+				const auto lockedLine = [&rig](uint8_t sync) {
+					return std::ranges::count_if(*rig.actions, [sync](const std::string& line) {
+						return line.find("reply=2 object=") != std::string::npos && line.find(std::format(" sync={} ", sync)) != std::string::npos &&
+							line.find("cause=locked") != std::string::npos;
+					});
+				};
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 131, 0, 3), abilityId);
+				const bool ownRefused = rig.Reply(2, 131).has_value() && !rig.Reply(1, 131).has_value() && lockedLine(131) == 1;
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseSquadAbility, 132, 0, 6), abilityId);
+				const bool squadRefused = rig.Reply(2, 132).has_value() && !rig.Reply(1, 132).has_value() && lockedLine(132) == 1;
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 133, 0, 2), abilityId);
+				const bool openAnswered = rig.Reply(1, 133).has_value() && lockedLine(133) == 0;
+
+				Report(name, count == 3 && locked == -9988 && open != -9988 && ownRefused && squadRefused && openAnswered,
+					std::format("count={} canUse3={} canUse2={} index3Refused={} index6Refused={} index2Answered={}",
+						count, locked, open, ownRefused, squadRefused, openAnswered));
+
+				RunHero(1500, [&] { return rig.Reply(4, 133).has_value(); });
+				chain.SetLevelInstance(levelBefore);
+				player->SetChainProgression(progressBefore);
+				player->ResetAbilityUnlocks();
 				StopHero(rig);
 			}
 
@@ -4171,7 +4912,18 @@ namespace {
 				exits->Create(markerset.GetMarkers());
 				const auto exit = exits->GetAgents().size() > exitsBefore ? exits->GetAgents().back() : nullptr;
 
-				mGame.GetChainData().SetCompleted(true);
+				// Every player past 1-1 (nPlayer.HasBeatenThisLevel, 0xa054c0): the player's chain progression
+				// at the level's index. A beaten 1-1 starts with five unlocked, and the job unlocks nothing.
+				auto& chain = mGame.GetChainData();
+				const uint32_t levelBefore = chain.GetLevelIndex();
+				const auto player = mGame.GetPlayerByIndex(0);
+				const uint32_t progressBefore = player ? player->GetUser()->get_account().chainProgression : 0;
+				chain.SetLevelInstance(1);
+				if (player) {
+					player->SetChainProgression(1);
+					player->ResetAbilityUnlocks();
+				}
+				const size_t unlocksBefore = Traced("UNLOCK");
 				hero->SetPlayerIndex(0);
 				hero->SetPosition(bossAt + glm::vec3(20.f, 0.f, 0.f));
 				mPackets->clear();
@@ -4203,10 +4955,11 @@ namespace {
 				const auto& state = encounters->GetDirectorState().Get();
 				const bool stateGood = captain && state.captainSpawned && state.bossHorde && state.hordeSpawned && state.bossId == captain->GetId();
 				const bool lastWave = boss->GetWave() == boss->GetPlan().waves;
+				const bool beatenKept = player && player->GetUnlockedAbilityCount() == 5 && Traced("UNLOCK") == unlocksBefore;
 				Report("boss-arena-spawns-captain", dwelt && started && spawners == 4 && waited >= 1500 && waited <= 2600 && isIllust &&
-					allModifiers && stateGood && lastWave,
-					std::format("dwelt={} started={} spawners={} tutorialWaitedMs={} captain={} lastWave={} directorState={}{}",
-						dwelt, started, spawners, waited, isIllust, lastWave, stateGood, modifiers));
+					allModifiers && stateGood && lastWave && beatenKept,
+					std::format("dwelt={} started={} spawners={} tutorialWaitedMs={} captain={} lastWave={} directorState={} beatenKeepsFive={}{}",
+						dwelt, started, spawners, waited, isIllust, lastWave, stateGood, beatenKept, modifiers));
 
 				// Until the fight is over the exit waits: no BossDead, no BeamOut.
 				const auto bossDeadCondition = [this, &exit] {
@@ -4260,21 +5013,65 @@ namespace {
 					std::format("exit={} waited={} bossStateDead={} beamOut={} heroBeamedOut={} completed={} objectivesThenVote={}",
 						exit ? exit->GetId() : 0, exitWaited, bossStateDead, opened, beamedOut, completed, inOrder));
 
-				// Not every player past the level: the job unlocks the next ability and waits 15 s in all.
-				mGame.GetChainData().SetCompleted(false);
+				// Not every player past the level: the job unlocks the next ability 6 s in and waits 15 s in
+				// all. After 1-1's zone the player has four (index 3); the fifth opens only the deployed
+				// hero's own squad ability (0x9c2a60), which moves with a swap.
+				if (player) {
+					player->SetChainProgression(0);
+					player->ResetAbilityUnlocks();
+					player->UnlockNextAbility();
+				}
+				const int32_t countBefore = player ? player->GetUnlockedAbilityCount() : 0;
 				const size_t activationsBefore = Traced("ACTIVATEHORDESPAWN");
 				const uint64_t calledAt = utils::get_milliseconds();
 				sol::protected_function main = mState["nTutorial_SoloSupportUnlock"]["main"];
 				const sol::protected_function_result called = main(encounters->GetTriggerOf(bossMarker), hero->GetId());
 				RunEncounters(17000, nullptr, [this, activationsBefore] { return Traced("ACTIVATEHORDESPAWN") > activationsBefore; });
 				int64_t after15 = -1;
+				int64_t unlockedAfter = -1;
 				for (const auto& [at, line] : mEncounterTrace) {
 					if (at >= calledAt && line.starts_with("ACTIVATEHORDESPAWN")) {
 						after15 = static_cast<int64_t>(at - calledAt);
 					}
+					if (at >= calledAt && line.starts_with("UNLOCK player=0 count=4->5")) {
+						unlockedAfter = static_cast<int64_t>(at - calledAt);
+					}
 				}
-				Report("tutorial-job-activates-after-15-s", called.valid() && after15 >= 14500 && after15 <= 16000 && Traced("UNLOCK next ability") > 0,
-					std::format("called={} waitedMs={} unlocked={}", called.valid(), after15, Traced("UNLOCK next ability")));
+				Report("tutorial-job-activates-after-15-s", called.valid() && after15 >= 14500 && after15 <= 16000 && unlockedAfter >= 0,
+					std::format("called={} waitedMs={} unlockedAtMs={}", called.valid(), after15, unlockedAfter));
+
+				std::string squadDetails = "no player";
+				bool squadGood = false;
+				if (player) {
+					const uint32_t deck = player->GetCurrentDeckIndex();
+					const uint32_t other = (deck + 1) % 3;
+					const auto open = [&player] {
+						std::string slots;
+						for (uint32_t index : { 3u, 4u, 6u, 7u, 8u }) {
+							slots += player->IsAbilityUnlocked(index) ? '1' : '0';
+						}
+						return slots;
+					};
+					std::string expected = "11000";
+					expected[2 + deck] = '1';
+					const auto before = open();
+					player->SwapCharacter(other);
+					std::string expectedOther = "11000";
+					expectedOther[2 + other] = '1';
+					const auto swapped = open();
+					player->SwapCharacter(deck);
+					squadGood = countBefore == 4 && player->GetUnlockedAbilityCount() == 5 && unlockedAfter >= 5500 && unlockedAfter <= 7000 &&
+						before == expected && swapped == expectedOther;
+					squadDetails = std::format("count={}->{} unlockedAtMs={} deck={} open(3,4,6,7,8)={} afterSwapTo{}={}", countBefore,
+						player->GetUnlockedAbilityCount(), unlockedAfter, deck, before, other, swapped);
+				}
+				Report("boss-start-unlocks-own-squad-ability", squadGood, squadDetails);
+
+				chain.SetLevelInstance(levelBefore);
+				if (player) {
+					player->SetChainProgression(progressBefore);
+					player->ResetAbilityUnlocks();
+				}
 
 				hero->SetPlayerIndex(0xFF);
 				hero->MarkForDeletion();
@@ -4289,7 +5086,439 @@ namespace {
 				mGame.GetObjectManager().Update(0.05f);
 			}
 
+			// 1-1's tutorial unlock zone, TriggerZone.Noun-3: a plain triggerComponent, a 20 m sphere with a 2 s
+			// dwell, first player in, once only. A player hero who stays in it starts nTutorial_RandomUnlock,
+			// which on an unbeaten level waits 2 + 4 s and unlocks the next ability: 3 -> 4, which opens HUD
+			// ability 2 (index 3). The count goes to the client as LabsPlayer field 21 in the next update.
+			// Staying in fires nothing more. The job gives the trigger no answer, so 0xa15fb0 does not mark
+			// it fired: walking out and back in fires it again, and it unlocks once more (4 -> 5, the
+			// deployed hero's own squad ability). With ABILITY_UNLOCKS false the level starts with all nine,
+			// and the job's unlock keeps them.
+			void CheckUnlockZoneUnlocksAbilityTwo() {
+				constexpr const char* markersetName = "zelems_1_design_spawners.Markerset";
+				constexpr uint32_t zoneMarker = 164537526;
+				const glm::vec3 zoneAt(648.42102f, -10.61770f, 14.52107f);
+				constexpr const char* names[] = { "unlock-zone-unlocks-ability-two", "unlock-zone-fires-again-on-reentry",
+					"ability-unlocks-off-keeps-all" };
+
+				auto* encounters = mGame.GetEncounters();
+				const auto player = mGame.GetPlayerByIndex(0);
+				if (encounters && !encounters->GetZoneTriggerOf(zoneMarker)) {
+					Game::Markerset markerset;
+					if (markerset.Load("", markersetName)) {
+						PrepareEncounters();
+						encounters->AddMarkerset(markersetName, markerset);
+					}
+				}
+				const uint32_t zone = encounters ? encounters->GetZoneTriggerOf(zoneMarker) : 0;
+				const auto* spec = zone ? encounters->GetTriggers().Get(zone) : nullptr;
+				auto hero = Spawn();
+				if (!spec || !player || !hero) {
+					for (const auto name : names) {
+						Report(name, false, std::format("zone={} player={} hero={}", zone, player != nullptr, hero != nullptr));
+					}
+					if (hero) {
+						hero->MarkForDeletion();
+					}
+					return;
+				}
+				PrepareEncounters();
+
+				// An unbeaten 1-1.
+				auto& chain = mGame.GetChainData();
+				const uint32_t levelBefore = chain.GetLevelIndex();
+				const uint32_t progressBefore = player->GetUser()->get_account().chainProgression;
+				const uint32_t deck = player->GetCurrentDeckIndex();
+				chain.SetLevelInstance(1);
+				player->SetChainProgression(0);
+				player->ResetAbilityUnlocks();
+				const int32_t start = player->GetUnlockedAbilityCount();
+				const bool lockedAtStart = player->IsAbilityUnlocked(2) && !player->IsAbilityUnlocked(3);
+
+				// The count as each LabsPlayerUpdate carries it, and whether that update went reliably.
+				const auto sentCounts = ObserveUnlockedCounts();
+				const auto fires = [this] { return Traced("LEVELTRIGGER lua=nTutorial_RandomUnlock.main"); };
+				// Sent, and every update that carried it went reliably: it is sent once per change.
+				const auto sent = [&sentCounts](int32_t count) {
+					return std::ranges::any_of(*sentCounts, [count](const auto& entry) { return entry.first == count; }) &&
+						std::ranges::all_of(*sentCounts, [](const auto& entry) { return entry.second; });
+				};
+
+				hero->SetPlayerIndex(0);
+				hero->SetPosition(zoneAt + glm::vec3(3.f, 0.f, 0.f));
+				const size_t firesBefore = fires();
+				RunEncounters(1500);
+				const bool dwelt = fires() == firesBefore;
+				RunEncounters(9000, nullptr, [&] { return player->GetUnlockedAbilityCount() != start; });
+				RunEncounters(100);
+				const int32_t afterZone = player->GetUnlockedAbilityCount();
+				const bool opened = player->IsAbilityUnlocked(3) && !player->IsAbilityUnlocked(6 + deck);
+				const bool traced = Traced("UNLOCK player=0 count=3->4") == 1;
+				const bool sentFour = sent(4);
+				RunEncounters(4000);
+				const size_t firedInside = fires() - firesBefore;
+				Report(names[0], spec->dwellSeconds == 2.f && spec->onceOnly && start == 3 && lockedAtStart && dwelt && afterZone == 4 &&
+					opened && traced && sentFour && firedInside == 1 && player->GetUnlockedAbilityCount() == 4,
+					std::format("dwell={} once={} start={} index3LockedAtStart={} dwelt={} afterZone={} index3Open={} traced={} sentField21={} firesWhileInside={}",
+						spec->dwellSeconds, spec->onceOnly, start, lockedAtStart, dwelt, afterZone, opened, traced, sentFour, firedInside));
+
+				// Out of it (40 m off, past its 20 m) and back in.
+				hero->SetPosition(zoneAt + glm::vec3(40.f, 0.f, 0.f));
+				RunEncounters(300);
+				hero->SetPosition(zoneAt + glm::vec3(3.f, 0.f, 0.f));
+				RunEncounters(9000, nullptr, [&] { return player->GetUnlockedAbilityCount() != 4; });
+				RunEncounters(100);
+				const size_t firedAgain = fires() - firesBefore;
+				const bool squadOpen = player->IsAbilityUnlocked(6 + deck) && !player->IsAbilityUnlocked(6 + (deck + 1) % 3);
+				Report(names[1], firedAgain == 2 && player->GetUnlockedAbilityCount() == 5 && squadOpen && sent(5) &&
+					!encounters->GetTriggers().HasFired(zone),
+					std::format("fires={} count={} ownSquadOpen={} sentField21={} markedFired={}", firedAgain, player->GetUnlockedAbilityCount(),
+						squadOpen, sent(5), encounters->GetTriggers().HasFired(zone)));
+
+				// With the level's encounters off no zone exists, so everything from the start too.
+				const std::string encountersKey = Game::Config::Get(Game::CONFIG_DIRECTOR_ENCOUNTERS);
+				Game::Config::Set(Game::CONFIG_DIRECTOR_ENCOUNTERS, "false");
+				player->ResetAbilityUnlocks();
+				const int32_t noEncountersStart = player->GetUnlockedAbilityCount();
+				Game::Config::Set(Game::CONFIG_DIRECTOR_ENCOUNTERS, encountersKey);
+
+				// Off: everything from the start, and the job's unlock keeps it so.
+				const std::string unlocksKey = Game::Config::Get(Game::CONFIG_ABILITY_UNLOCKS);
+				Game::Config::Set(Game::CONFIG_ABILITY_UNLOCKS, "false");
+				player->ResetAbilityUnlocks();
+				const int32_t offStart = player->GetUnlockedAbilityCount();
+				const size_t unlocksBefore = Traced("UNLOCK player=0 count=9->9");
+				hero->SetPosition(zoneAt + glm::vec3(40.f, 0.f, 0.f));
+				RunEncounters(300);
+				hero->SetPosition(zoneAt + glm::vec3(3.f, 0.f, 0.f));
+				RunEncounters(9000, nullptr, [&] { return Traced("UNLOCK player=0 count=9->9") > unlocksBefore; });
+				Game::Config::Set(Game::CONFIG_ABILITY_UNLOCKS, unlocksKey);
+				bool allOpen = true;
+				for (uint32_t index : { 0u, 1u, 2u, 3u, 4u, 6u, 7u, 8u }) {
+					allOpen = allOpen && player->IsAbilityUnlocked(index);
+				}
+				Report(names[2], noEncountersStart == 9 && offStart == 9 && Traced("UNLOCK player=0 count=9->9") == unlocksBefore + 1 &&
+					player->GetUnlockedAbilityCount() == 9 && allOpen,
+					std::format("noEncountersStart={} start={} unlockRan={} count={} allOpen={}", noEncountersStart, offStart,
+						Traced("UNLOCK player=0 count=9->9") - unlocksBefore, player->GetUnlockedAbilityCount(), allOpen));
+
+				mGame.ObservePacketReliability(nullptr);
+				chain.SetLevelInstance(levelBefore);
+				player->SetChainProgression(progressBefore);
+				player->ResetAbilityUnlocks();
+				hero->SetPlayerIndex(0xFF);
+				hero->MarkForDeletion();
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// Each unlocked count a LabsPlayerUpdate carries (its player reflection's field 21: one byte per
+			// field number, the value, 0xFF at the end), and whether that update went reliably.
+			std::shared_ptr<std::vector<std::pair<int32_t, bool>>> ObserveUnlockedCounts() {
+				auto sentCounts = std::make_shared<std::vector<std::pair<int32_t, bool>>>();
+				mGame.ObservePacketReliability([sentCounts](uint8_t id, const std::vector<uint8_t>& bytes, bool reliable) {
+					if (id != static_cast<uint8_t>(RakNet::PacketID::LabsPlayerUpdate) || bytes.size() < 9 || bytes[0] != 0) {
+						return;
+					}
+					for (size_t at = 3; at + 5 < bytes.size(); ++at) {
+						const uint8_t next = bytes[at + 5];
+						if (bytes[at] == 21 && (next == 0xFF || next == 22 || next == 23)) {
+							sentCounts->emplace_back(Field<int32_t>(bytes, at + 1), reliable);
+							return;
+						}
+					}
+				});
+				return sentCounts;
+			}
+
+			// 1-2's (zelems_3) unlock zone, BossSpawnScriptClient.Noun-1, partway through and not at the boss: a
+			// plain triggerComponent, a 20 m sphere with no dwell, first player in, once only. Its
+			// nTutorial_SupportUnlock waits 2 + 4 s on an unbeaten level and unlocks the next ability: 5 -> 9,
+			// every squad ability. Before it only the deployed hero's own squad ability is open (the count of
+			// 5). A player who has beaten 1-2 starts at 9, and the job unlocks nothing.
+			void CheckSupportZoneUnlocksSquadAbilities() {
+				constexpr const char* name = "support-zone-unlocks-squad-abilities";
+				constexpr const char* markersetName = "zelems_3_design.Markerset";
+				constexpr uint32_t zoneMarker = 2750774706;
+				const glm::vec3 zoneAt(687.50525f, -1602.73035f, 0.03319f);
+
+				// Only the level's two trigger zones (this one and the client's blink), not its boss and hordes.
+				auto* encounters = mGame.GetEncounters();
+				if (encounters && !encounters->GetZoneTriggerOf(zoneMarker)) {
+					const std::string path = utils::find_path_ignoring_case(std::string("data/serverdata/markerset/") + markersetName + ".xml").string();
+					pugi::xml_document document;
+					if (!path.empty() && document.load_file(path.c_str())) {
+						auto markers = document.child("markerset").child("markers");
+						for (auto entry = markers.first_child(); entry;) {
+							const auto next = entry.next_sibling();
+							if (std::string_view(entry.child_value("nounDef")) != "TriggerZone.Noun") {
+								markers.remove_child(entry);
+							}
+							entry = next;
+						}
+						Game::Markerset markerset;
+						markerset.Read(document.child("markerset"));
+						PrepareEncounters();
+						encounters->AddMarkerset(markersetName, markerset);
+					}
+				}
+				const uint32_t zone = encounters ? encounters->GetZoneTriggerOf(zoneMarker) : 0;
+				const auto* spec = zone ? encounters->GetTriggers().Get(zone) : nullptr;
+				const auto player = mGame.GetPlayerByIndex(0);
+				auto hero = Spawn();
+				if (!spec || !player || !hero) {
+					Report(name, false, std::format("zone={} player={} hero={}", zone, player != nullptr, hero != nullptr));
+					if (hero) {
+						hero->MarkForDeletion();
+					}
+					return;
+				}
+				PrepareEncounters();
+
+				// An unbeaten 1-2, as this account's (chain progression 0).
+				auto& chain = mGame.GetChainData();
+				const uint32_t levelBefore = chain.GetLevelIndex();
+				const uint32_t progressBefore = player->GetUser()->get_account().chainProgression;
+				const uint32_t deck = player->GetCurrentDeckIndex();
+				chain.SetLevelInstance(2);
+				player->SetChainProgression(0);
+				player->ResetAbilityUnlocks();
+				const int32_t start = player->GetUnlockedAbilityCount();
+				const bool ownOnly = player->IsAbilityUnlocked(4) && player->IsAbilityUnlocked(6 + deck) &&
+					!player->IsAbilityUnlocked(6 + (deck + 1) % 3) && !player->IsAbilityUnlocked(6 + (deck + 2) % 3);
+
+				const auto sentCounts = ObserveUnlockedCounts();
+				constexpr const char* fireLine = "LEVELTRIGGER lua=nTutorial_SupportUnlock.main";
+				constexpr const char* unlockLine = "UNLOCK player=0 count=5->9";
+				const size_t firesBefore = Traced(fireLine);
+				const size_t unlocksBefore = Traced(unlockLine);
+				hero->SetPlayerIndex(0);
+				hero->SetPosition(zoneAt + glm::vec3(3.f, 0.f, 0.f));
+				RunEncounters(9000, nullptr, [&] { return player->GetUnlockedAbilityCount() != start; });
+				RunEncounters(100);
+				const bool fired = Traced(fireLine) == firesBefore + 1;
+				const bool unlocked = Traced(unlockLine) == unlocksBefore + 1;
+				const auto firedAt = TracedAt(fireLine);
+				const auto unlockedAt = TracedAt(unlockLine);
+				const int64_t waitedMs = firedAt && unlockedAt ? static_cast<int64_t>(*unlockedAt - *firedAt) : -1;
+				bool allOpen = true;
+				for (uint32_t index : { 0u, 1u, 2u, 3u, 4u, 6u, 7u, 8u }) {
+					allOpen = allOpen && player->IsAbilityUnlocked(index);
+				}
+				const bool sentNine = std::ranges::any_of(*sentCounts, [](const auto& entry) { return entry.first == 9; }) &&
+					std::ranges::all_of(*sentCounts, [](const auto& entry) { return entry.second; });
+
+				// Beaten: 9 from the start, and walking out and back in runs the job, which unlocks nothing.
+				player->SetChainProgression(2);
+				player->ResetAbilityUnlocks();
+				const int32_t beatenStart = player->GetUnlockedAbilityCount();
+				// The 1-1 check's ABILITY_UNLOCKS-off case already traced one 9 -> 9.
+				const size_t nineBefore = Traced("UNLOCK player=0 count=9->9");
+				hero->SetPosition(zoneAt + glm::vec3(40.f, 0.f, 0.f));
+				RunEncounters(300);
+				hero->SetPosition(zoneAt + glm::vec3(3.f, 0.f, 0.f));
+				RunEncounters(7000);
+				const bool beatenRan = Traced(fireLine) == firesBefore + 2;
+				const bool beatenQuiet = Traced("UNLOCK player=0 count=9->9") == nineBefore && player->GetUnlockedAbilityCount() == 9;
+
+				Report(name, spec->dwellSeconds == 0.f && spec->onceOnly && start == 5 && ownOnly && fired && unlocked &&
+					waitedMs >= 5500 && waitedMs <= 7000 && player->IsAbilityUnlocked(8) && beatenStart == 9 && beatenRan && beatenQuiet &&
+					allOpen && sentNine,
+					std::format("dwell={} once={} start={} ownSquadOnly={} fired={} unlocked={} waitedMs={} allOpen={} sentField21={} "
+						"beatenStart={} beatenRan={} beatenQuiet={}", spec->dwellSeconds, spec->onceOnly, start, ownOnly, fired, unlocked,
+						waitedMs, allOpen, sentNine, beatenStart, beatenRan, beatenQuiet));
+
+				mGame.ObservePacketReliability(nullptr);
+				chain.SetLevelInstance(levelBefore);
+				player->SetChainProgression(progressBefore);
+				player->ResetAbilityUnlocks();
+				hero->SetPlayerIndex(0xFF);
+				hero->MarkForDeletion();
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
 			// Not a pass or a fail: this finds which scripts need engine functions we do not have yet.
+			// sol2 gives two lambdas of one signature in one function one metatable, so one destructor
+			// runs on both. ScriptGaps.Record held two shared_ptrs and ScriptTrace holds `this`: closing a
+			// game's Lua read past ScriptTrace's block and freed garbage (the --check-scripts exit crash,
+			// and a heap corruption at every game's end). A binding that shares one must hold only `this`
+			// (15 bytes with sol2's slack) or be listed here: these hold `this` and the helper lambdas
+			// idOf, aiOf and objectOf, which hold only `this` or nothing, so their destructors do nothing.
+			// A listed binding whose size changes, or any other one, is reported.
+			void CheckBindingsKeepTheirOwnDestructor() {
+				static const std::map<std::string, size_t> harmless {
+					{ "nGameObject.AddAggroForObject", 31 }, { "nGameObject.GetAggroForObject", 31 },
+					{ "nGameObject.AlertObject", 31 }, { "nGameObject.SetAggroDelegate", 31 },
+					{ "nGameObject.SetGraphicsState", 31 }, { "nGameObject.IgnoreFirstAggro", 23 },
+					{ "nGameObject.OverrideFirstAggro", 23 }, { "nGameObject.GetAggroDelegate", 23 },
+					{ "nGameObject.IsStimulusActive", 23 }, { "nGameObject.FullHealObject", 23 },
+					{ "nGameObject.MakeElite", 23 }, { "nGameObject.UndeployPlayerObject", 23 },
+					{ "nGameObject.DropStuffForObject", 23 },
+				};
+				constexpr size_t thisOnly = sizeof(void*) + alignof(void*) - 1;
+
+				std::string details;
+				for (const auto& group : Game::SharedBindingDestructors(mLua.GetState())) {
+					const bool safe = std::all_of(group.begin(), group.end(), [](const Game::BindingState& binding) {
+						const auto it = harmless.find(binding.name);
+						return binding.size == thisOnly || (it != harmless.end() && it->second == binding.size);
+					});
+					if (!safe) {
+						details += "[" + Game::DescribeBindings(group) + "] ";
+					}
+				}
+				Report("script-bindings-keep-their-own-destructor", details.empty(), details.empty() ? "none" : details);
+			}
+
+			// The helper Lua only compiles the abilities. It ran global.lua, whose require cannot find
+			// GlobalDefinitions.lua there: a "not found" error at every start.
+			void CheckHelperLuaRunsNoGameScript() {
+				std::ostringstream output;
+				auto* console = std::cout.rdbuf(output.rdbuf());
+				auto* errors = std::cerr.rdbuf(output.rdbuf());
+				size_t compiled = 0;
+				{
+					Game::GlobalLua helper;
+					helper.Initialize();
+					compiled = helper.GetLoadedAbilities().size();
+				}
+				std::cout.rdbuf(console);
+				std::cerr.rdbuf(errors);
+
+				const auto text = output.str();
+				const bool quiet = text.find("not found") == std::string::npos;
+				const auto expected = Game::GlobalLua::Instance().GetLoadedAbilities().size();
+				Report("helper-lua-runs-no-game-script", quiet && compiled > 0 && compiled == expected,
+					std::format("quiet={} compiled={} expected={}", quiet, compiled, expected));
+			}
+
+			// A marker's rotation is rotDegrees, as the client names the field (0xf84ae0). Create(marker)
+			// gave it to glm as radians, so every obelisk and teleporter faced the wrong way.
+			void CheckMarkerObjectsFaceTheirDegrees() {
+				pugi::xml_document document;
+				document.load_string(
+					"<entry><markerName>prefab_health_obelisk.Noun-1</markerName><nounDef>prefab_health_obelisk.Noun</nounDef>"
+					"<pos><x>0</x><y>0</y><z>0</z></pos><rotDegrees><x>0</x><y>0</y><z>90</z></rotDegrees><scale>1</scale></entry>");
+				auto marker = std::make_shared<Game::Marker>();
+				marker->Read(document.child("entry"));
+				const auto object = mGame.GetObjectManager().Create(marker);
+				if (!object) {
+					Report("marker-objects-face-their-degrees", false, "no object");
+					return;
+				}
+				// 90 degrees about z turns +y to -x.
+				const auto turned = object->GetOrientation() * glm::vec3(0.f, 1.f, 0.f);
+				Report("marker-objects-face-their-degrees", std::abs(turned.x + 1.f) < 0.001f && std::abs(turned.y) < 0.001f,
+					std::format("turned=({:.3f},{:.3f},{:.3f})", turned.x, turned.y, turned.z));
+				object->MarkForDeletion();
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// The trace had ANIM lines for heroes only, so a mob's animations could not be followed.
+			void CheckNpcAnimationIsTraced() {
+				const auto npc = Spawn();
+				if (!npc) {
+					Report("npc-animation-is-traced", false, "no agent");
+					return;
+				}
+				auto lines = std::make_shared<std::vector<std::string>>();
+				const auto tag = std::format("ANIM object={} ", npc->GetId());
+				mLua.SetTraceObserver([lines, tag](const std::string& line) {
+					if (line.starts_with(tag)) {
+						lines->push_back(line);
+					}
+				});
+				const auto beamIn = utils::hash_id("gen_aggro_sp_beam_in");
+				mGame.SendAnimationState(npc, beamIn);
+				mGame.SendAnimationState(npc, beamIn);
+				mGame.SendAnimationState(npc, utils::hash_id("gen_idle"));
+				mLua.SetTraceObserver({});
+
+				const bool named = !lines->empty() && lines->front().find(" noun=ZelemBasicHybrid.Noun ") != std::string::npos;
+				const bool counted = lines->size() == 2 && lines->back().ends_with(" repeats=1");
+				std::string seen;
+				for (const auto& line : *lines) {
+					seen += " [" + line + "]";
+				}
+				Report("npc-animation-is-traced", named && counted, std::format("lines={}{}", lines->size(), seen));
+				npc->MarkForDeletion();
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// A tick can make objects: a kill from a passive's tick drops orbs. The update looped over the
+			// active set itself, and an insert that rehashed it mid-loop skipped some objects' ticks and
+			// ran others twice. Every object that was there ticks once; the new ones wait for the next.
+			void CheckObjectsMadeInATickWaitTheirTurn() {
+				constexpr int tickers = 40;
+				constexpr int made = 400;
+				auto& manager = mGame.GetObjectManager();
+				sol::table counts = mState.create_table();
+				sol::table madeIds = mState.create_table();
+				sol::protected_function countTicks = mState["ModifierCheckCountTicks"];
+				sol::protected_function spawnOnTick = mState["ModifierCheckSpawnOnTick"];
+
+				std::vector<Game::ObjectPtr> objects;
+				for (int i = 0; i < tickers; ++i) {
+					auto object = manager.Create(utils::hash_id("HealthOrb.Noun"));
+					if (!object) {
+						break;
+					}
+					sol::protected_function tick = countTicks(counts, object->GetId());
+					if (i == tickers / 2) {
+						tick = spawnOnTick(utils::hash_id("HealthOrb.Noun"), made, madeIds);
+					}
+					object->SetTickOverride(tick);
+					objects.push_back(std::move(object));
+				}
+				if (objects.size() != tickers) {
+					Report("objects-made-in-a-tick-wait-their-turn", false, std::format("made {} of {} tickers", objects.size(), tickers));
+					for (const auto& object : objects) {
+						object->MarkForDeletion();
+					}
+					manager.Update(0.05f);
+					return;
+				}
+
+				manager.Update(0.05f);
+				int once = 0, wrong = 0;
+				for (int i = 0; i < tickers; ++i) {
+					if (i == tickers / 2) {
+						continue;
+					}
+					const int ticks = counts.get_or(objects[i]->GetId(), 0);
+					(ticks == 1 ? once : wrong) += 1;
+				}
+				const auto madeCount = madeIds.size();
+
+				for (const auto& object : objects) {
+					object->MarkForDeletion();
+				}
+				for (size_t i = 1; i <= madeCount; ++i) {
+					if (const auto object = manager.Get(madeIds.get_or<uint32_t>(i, 0))) {
+						object->MarkForDeletion();
+					}
+				}
+				manager.Update(0.05f);
+
+				Report("objects-made-in-a-tick-wait-their-turn", wrong == 0 && once == tickers - 1 && madeCount == made,
+					std::format("once={} wrong={} made={}", once, wrong, madeCount));
+			}
+
+			// The manager owns its rooms. A room's destructor removed its id from the manager, so a room
+			// dropped after a new one took its id removed the new one, and at the manager's teardown the
+			// last room's category erased from a map already gone (the Ctrl-C crash).
+			void CheckDroppedRoomKeepsItsSuccessor() {
+				auto rooms = std::make_unique<SporeNet::RoomManager>();
+				auto old = rooms->GetRoom(1);
+				rooms->RemoveRoom(1);
+				const auto fresh = rooms->CreateRoom(1);
+				old.reset();
+				const bool kept = fresh && rooms->GetRoom(1) == fresh;
+				Report("dropped-room-keeps-its-successor", kept, std::format("kept={}", kept));
+				// Without the fix the teardown below may crash, so the verdict is written first.
+				mReport.flush();
+				rooms.reset();
+			}
+
 			void RunEveryScript() {
 				sol::protected_function all = mState["ModifierCheckAll"];
 				sol::table guids = all();

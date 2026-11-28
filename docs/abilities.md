@@ -222,9 +222,14 @@ Approximate:
   walking object on its goal at once, so `Locomotion` counts down the ground distance the client
   still walks, at the object's move speed. The fraction and the give-up flag are not used.
   Like the client's (it ends in `lua_yield`, 0x8f3fe0, and tests at the resume, 0xa08610), it always
-  waits one update before its first test, also for an object that is gone or already there. Repair
-  (`ability_repair.lua`) and ConsumeCorpse loop on it with no other wait: one whose caster was
-  removed spun inside one resume and froze the whole server.
+  waits one game step (50 ms) before its first test, also for an object that is gone or already
+  there. The client's scheduler (0x8f10c0, called once a sim update from 0x9bf1b0) wakes a waiting
+  thread at most once a sim step. Repair (`ability_repair.lua`) and ConsumeCorpse loop on it with no
+  other wait: one whose caster was removed spun inside one resume and froze the whole server. A wait
+  of one Lua update (about 1 ms) was still too short: a ConsumeCorpse eater at a corpse it may not eat
+  (fading, or eaten by enough others) stands at its goal, and its loop planned a walk, a stop and a
+  turn some 1000 times a second. The client's sim step length is not known; 50 ms is the server's
+  game step. Self-checks `near-goal-wait-always-yields`, `near-goal-loop-turns-once-a-step`.
 - `nGameObject.GetRecentDamage(id, cap, seconds, includeAll)` (client 0xa03460, 0xa22cc0) adds up
   the damage the object took in the last seconds and stops at the cap. Like the client, the server
   keeps the last 1024 hits of the game (`RecentDamage`). The client leaves out some marked hits

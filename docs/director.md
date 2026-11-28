@@ -95,6 +95,9 @@ The tuning is the client's prop file (group and instance 0x3b01d7f6 in ServerDat
 | Minions from the section 4, with the next section 8 | 0x14cb07c, 0x14cb080 | e0da6cd6, 9931d732 |
 | Agents from difficulty 7 | 0x1164ba4 | dbae1599 |
 | Start with a special: off | 0x14cafe7 | 65648990 |
+| Orb weights and bases 5, 5, 2, 2 (`docs/orbs.md`) | 0x14cb0c0, 0x14cb0c4, 0x14cb0b8, 0x14cb0bc | 0fa852ca, a280a5fb, c8110459, 0d693b80 |
+| Resurrect orbs: 30 s, at most 3, more than 20 kills | 0x14cb0c8, 0x14cb0cc, 0x14cb0d0 | 6f47f962, a635e885, bd1f8de2 |
+| Orb shares: health 0.1, mana 0.1, resurrect 0.5 | 0x1164afc, 0x1164b00, 0x1164b04 | 0d36bc12, 159956ff, 9e4b6c55 |
 
 ### Where Phylum differs
 
@@ -155,6 +158,10 @@ These have no client code behind them. Each constant is named in `director.cpp`.
 - **The points.** `Instance::ChooseMarkersets` runs once per game. It takes every markerset of
   group "none" and one of each other group by weight, as 0x9d6340 does but with the server's own roll
   (the client's seed is not followed yet); the obelisks are those of the chosen "obelisks" markerset.
+  Each object made from a marker faces the marker's `rotDegrees`, which is in degrees, as the client's
+  field name says (0xf84ae0; `Marker::GetOrientation`). Before, `ObjectManager::Create` took it as
+  radians, so obelisks and teleporters faced the wrong way. The order of x and y, which only 5 of the
+  obelisk and teleporter markers use (a tilt of a few degrees), is glm's (INFERRED).
   `Instance::BuildDirectorSpawner` then makes the wander points from the Wanderer markers and one spike
   set from the Spike markers of each markerset, in the section most of them name, leaving out the spike
   points inside a horde or boss trigger's area.
@@ -173,7 +180,8 @@ These have no client code behind them. Each constant is named in `director.cpp`.
   `DIRECTOR_SPAWNS` in config.xml (true by default) turns the director's spawns off.
 - **Kill percent.** Each wander and spike spawn is added to `Instance::GetKillTally()`, which
   `nGameDirector.GetKillPercent` reads for DefeatAllMonsters (docs/objectives.md). Horde and boss
-  spawns must not be added: the client leaves them out (0x9fadc0).
+  spawns must not be added: the client leaves them out (0x9fadc0). A spawn brought back by a repair
+  is alive again in the tally (`Instance::OnObjectRevived`, INFERRED).
 - **The boss and the level's end.** The director's boss fields (director+0x14 mBossId, +0x10
   mbBossComplete) are `BossState`. The boss fight's end calls `Instance::OnBossDefeated` (below, "How
   the boss fight runs"); a boss a script names with `nGameDirector.SetBossId` ends it by its death; and
@@ -187,13 +195,15 @@ The code is `levelencounters.h` (joining the pieces to the world), `leveltrigger
 trigger volumes), `levelevents.h` (named events and their listeners), `hordeencounter.h` (one horde's
 waves), `directorstate.h` (message 0x8B), `directortuning.h` and `captainaffixes.h`. All but
 `LevelEncounters` and `CaptainAffixes` are pure and unit-tested. `DIRECTOR_ENCOUNTERS` in config.xml
-(true by default) turns hordes, doors, gates and the boss fight off; `DIRECTOR_STATE` (true), set
+(true by default) turns hordes, doors, gates, the boss fight and the level's trigger zones off; `DIRECTOR_STATE` (true), set
 false, stops the hordes' and the fight's DirectorState updates after the level's start (the boss's
 death still goes, since RETURN TO SHIP waits for it). Both are there in case the client misbehaves.
 With `DIRECTOR_ENCOUNTERS` off no boss dies, so the level can only end with `TEST_EXIT_OPEN` on
 (docs/objectives.md).
 `DIRECTOR_FORCE_MARKERSETS` takes the named markersets instead of the roll for their group, for
 testing: `zelems_1_Ai_Horde_1.Markerset` gives 1-1 its first horde, which 5 runs in 9 do not have.
+`ABILITY_UNLOCKS` (true) starts a level with the abilities its tutorial unlocks locked (below,
+"Ability unlocks"); it needs `DIRECTOR_ENCOUNTERS`.
 
 ### What 1-1 has
 
@@ -222,7 +232,7 @@ always loads.
 | `BuildHordeGroup` | 0x9fdd50 (0x9fe270 type 7) | A horde's group (below) |
 | `PickBoss` | 0x9fd260 (0x9fe270 type 8) | The levelConfig and planetConfig boss lists in range, shuffled, the first |
 | `PickCaptain` | 0x9fcb60 list kind 7 | The levelConfig captains in range |
-| `DirectorTuning` | 0xf72660 | HordeDifficultyWave: 4 waves at difficulty 1 to 4, 5 from 5, 6 from 37, 7 from 61. The export calls the table DamagePercentIncrease |
+| `DirectorTuning` | 0xf72660 | HordeDifficultyWave: 4 waves at difficulty 1 to 4, 5 from 5, 6 from 37, 7 from 61. The export calls the table DamagePercentIncrease. OrbDifficultyScale is 5.0 everywhere; the orb drop takes 1.0 past the table (`GetOrbScale`) |
 | `LevelEncounters` door callbacks | 0xa64990, 0xa649c0, 0xa648d0 | OpenDoor and CloseDoor set mbHasCollision and the graphics state "door opened" / "door closed" |
 | gate callbacks | 0xa64ae0, 0xa64aa0, 0xa1cb20, 0xa1c670 | A gate's box volume exists from "horde triggered" to "horde complete"; whatever enters it gets modifier HordeGateTeleporter with the destination marker's x, y, z as float properties |
 | `nGameDirector.ActivateHordeSpawn` | 0xa05920, 0xa16730 | The trigger handle's owner starts its encounter (the client's own, 0xa23560, is a stub) |
@@ -277,9 +287,9 @@ HordeDefeated (0x8047eaf4) at the end.
 1. The hero arrives through the BossSecurityTeleporter. After 2 s in the 60 m sphere the trigger fires:
    `boss triggered` registers the four arena spawners and `nTutorial_SoloSupportUnlock.main(handle,
    hero)` runs on a thread of its own.
-2. The tutorial job waits 6 s and unlocks the next squad ability for every player who has not beaten
-   the level (logged only: unlocks are not kept yet), waits 9 s more and calls
-   `nGameDirector.ActivateHordeSpawn(handle)`: 15 s in all, 2 s when every player has beaten the level.
+2. The tutorial job waits 6 s and unlocks the next ability for every player who has not beaten the
+   level (below, "Ability unlocks"), waits 9 s more and calls `nGameDirector.ActivateHordeSpawn(handle)`:
+   15 s in all, 2 s when every player has beaten the level.
 3. That starts the boss encounter: the leader is `FinalEncounterNoun` (below), DirectorState
    mbBossHorde is set, and the waves run as a horde's.
 4. A captain comes with the last wave at the boss marker; a planet boss with the first. Once the client
@@ -295,6 +305,72 @@ HordeDefeated (0x8047eaf4) at the end.
    into `BossState` only then, so its death alone, with its wave still fighting, does not end the
    level. A boss a script named with `nGameDirector.SetBossId` that still lives (Scaldron's second
    stage) ends it instead, by its own death (INFERRED).
+
+### Ability unlocks
+
+The client keeps how many abilities a player has unlocked: LabsPlayer field 21 (client player +0x1370,
+its reflection calls it mLockedAbilityMin). Nothing in the client works out that count; it only keeps
+what the server sends. The code is `abilityunlocks.h` (pure, unit-tested) and `Player`.
+
+- **The test (0x9c2a60, `AbilityUnlocks::IsUnlocked`).** Index i can be used when i is below the count.
+  At a count of exactly 5, index 6 + the current deck index (LabsPlayer field 1) also can: the deployed
+  hero's own squad ability, which moves with a swap. 9 unlocks everything; the player's constructor
+  sets 9 (0x9c3917). The HUD (0x422820) and the request path (0x4df1f0) use the same test.
+- **The unlock (0xa05120, `nPlayer.UnlockNextAbility(i)`).** The player at index i gets one more, and
+  anything above 5 becomes 9. The server sends the new count in that player's next LabsPlayerUpdate,
+  traced as `UNLOCK player=<i> count=<old>-><new>`. The count is sent once per change and never
+  again, so an update that carries it goes reliably (`RakNet::StateReliability`, as the level's
+  one-shot state in docs/objectives.md). Lost, the client would keep its old count all level: an
+  unlocked button shown locked, or, if the first update were lost, the constructor's 9 with every
+  button open while the server refuses the locked ones.
+- **Beaten (0xa054c0, `nPlayer.HasBeatenThisLevel(i)`).** The player's chain progression (LabsPlayer
+  field 17, the account's chain_progression) at or above the chain level's index, compared signed. 1-1
+  is index 1, so an account at 0 has not beaten it. The client's own blink scripts test the same
+  field, so the server's unlock and the client's blink agree. The director's first-visit pool still
+  uses `ChainVoteData::IsCompleted`.
+- **The start (INFERRED, `AbilityUnlocks::StartCount`).** In 1-1 and 1-2 (zelems_3) a player starts
+  with what their progress has earned: 3 at chain progression 0, 5 once 1-1 is beaten (1 or more), 9
+  once 1-2 is (2 or more); in 1-2 at least 5. Every other level, the Cryos tutorial too, starts at 9,
+  since the server never raises an account's progress. The native server's values are not in the
+  client. With this table each tutorial unlock opens the button its client script blinks, a beaten
+  level starts with what its scripts would have given, and a new account (registered at progress 24)
+  has everything everywhere. `Player::ResetAbilityUnlocks` sets it when the player is made; the chain
+  level is set before that (CreateGame, then the client connects). Since the server never raises
+  chain_progression, an account at 0 replays both tutorials on every run: 1-1 from 3, and 1-2 from 5,
+  where only the deployed hero's own squad ability is open until its zone, partway through.
+- **The zones.** A plain `triggerComponent` marker (SharedComponentData +0x20) is a level trigger in
+  `LevelEncounters`, built as a spawnTrigger's, traced as `ZONE marker=...`. 1-1's
+  `TriggerZone.Noun-3` (20 m at 648, -11, 15, 2 s, first player in) runs `nTutorial_RandomUnlock`: 6 s
+  after it fires, 3 becomes 4, which opens HUD ability 2 (index 3). The zone is about halfway through
+  1-1, just past the first horde's doors near (608, -2), so HUD ability 2 is locked for the first half
+  of the level. The boss trigger's `nTutorial_SoloSupportUnlock` takes 4 to 5, the deployed hero's
+  squad ability. 1-2's `BossSpawnScriptClient.Noun-1` (marker 2750774706, 20 m at 687.5, -1602.7, no
+  dwell, first player in) runs `nTutorial_SupportUnlock`: 6 s after it fires, 5 becomes 9, every squad
+  ability. Despite its name it is not at the boss (3307, -3152): it is partway through the level, by
+  the teleporter at (645, -1612) and Horde 2's area near (726, -1615). The zones are made whether serverOnly or not (INFERRED), since the server's
+  RandomUnlock sits on one that is not. A zone whose Lua is the client's own (RandomUnlockClient and
+  SoloSupportUnlockClient in 1-1, SupportUnlockClient in 1-2) finds no function on the server, which
+  is reported once. On the Cryos tutorial the zones that run server Lua are IntroOverdriveActivate (it
+  does nothing), IntroAbilitySecond (`UnlockNextAbility`, 9 stays 9) and IntroSecondCreatureUnlock,
+  which calls the unbound `nPlayer.UnlockSecondCreature` on every entry (not once only).
+- **Once only.** The client's fire (0xa15fb0) marks a once-only trigger spent only when a native
+  callback or an event took the fire, or its Lua answered true. The tutorial jobs answer nothing, so
+  their zone fires again each time a player walks out and back in, and unlocks again on an unbeaten
+  level. Staying in it fires once. The server does the same.
+- **A locked index.** The client never asks for one (0x4df1f0 returns -0x2704 first). One that comes,
+  before the first update for example, gets a type-2 reject before it is held or paid for, traced as
+  `cause=locked`, for a hero's own ability and a squad ability alike. `Object::CanUseAbility` gives
+  -9988 for it, as 0x9e0660 does. The native reply code is not known.
+- **Config.** `ABILITY_UNLOCKS` (true by default) turns it on. False, or `DIRECTOR_ENCOUNTERS` false
+  (no zones would exist to unlock the rest), starts every level at 9, which is what the server sent
+  before (it sent 0xFF, which the test treats the same). `AbilityUnlocks::StartCount` takes both.
+- **Checks.** Self-checks `unlock-zone-unlocks-ability-two`, `unlock-zone-fires-again-on-reentry`
+  (each also needs every field-21 update to go reliably), `ability-unlocks-off-keeps-all` (both keys),
+  `boss-start-unlocks-own-squad-ability`, `support-zone-unlocks-squad-abilities` (1-2's zone, 5 to 9
+  about 6 s after entry, reliably; a beaten 1-2 starts at 9 and its job unlocks nothing) and
+  `locked-index-is-refused`; doctests in `abilityunlocks_test.cpp` and `marker_test.cpp`.
+- **UnlocksTuning.** serverdata's `UnlocksTuning.UnlocksTuning` holds the 48 account upgrades (each
+  with a LabsUpgrades title, level, cost and image), not ability counts, so it does not give the start.
 
 **Which leader (INFERRED).** Every Zelem levelConfig lists only a captain, and the planet's boss list
 gives ZelemBoss to all of them, so the data alone cannot choose. The walkthrough darkspin documented
@@ -349,8 +425,9 @@ mBossId always reaches the client after the object it names (0x538d50 maps an un
 - That SetObjectGfxState (0xA6) is what 0xa1fec0 sends: its 16 bytes {id, state, time} match.
 - MakeElite applies the class's elite affixes. The client's is a stub, and CaptainCreateModifier is
   the only caller in 1-1.
-- `nPlayer.HasBeatenThisLevel` is the chain level's completed flag; the client tests the player's
-  progress (player + 0x125c) against the difficulty.
+- `nPlayer.HasBeatenThisLevel` takes the chain level index for the client's game + 8 (0xa054c0
+  compares the player's progress with it; the 0..72 range and the tier maths at 0x9bccb0 fit).
+- The ability count each level starts with (above, "Ability unlocks").
 - The shipped `Condition_BossDead` always says no; the engine answers BossDead from `BossState`
   (`EngineConditions`), as `nGameDirector.IsBossDead` does.
 - The boss fight's end is the boss's death for the level's end (`OnBossDefeated`), not the leader's
@@ -371,6 +448,7 @@ mBossId always reaches the client after the object it names (0x538d50 maps an un
   from `levelconfig/0x4119DB14.LevelConfig.xml` when it is filed under its hash.
 - `Marker::GetSpawnTrigger` (spawnTrigger: the volume, deathEvent, challengeOverride, waveOverride),
   `GetEventListeners` (eventListenerDef) and `GetDefaultGfxState` read the rest of a horde's markers.
+- `Marker::GetTriggerComponent` reads a plain trigger zone's volume (triggerComponent, +0x20).
 
 ## Data it depends on
 
@@ -407,13 +485,15 @@ mBossId always reaches the client after the object it names (0x538d50 maps an un
   hordes' and the boss arena's waves: `LevelEncounters::SpawnWave` spawns them itself, 2 m around each
   spawner with no mesh, while the director's wander and spike spawns go through
   `DirectorSpawner::Place` (ScatterSpawn on the mesh; PLAN stage 2).
-- Ability unlocks: the server unlocks every ability from the start, `nPlayer.UnlockNextAbility` only
-  logs, and 1-1's unlock zone (TriggerZone.Noun-3, a plain triggerComponent marker running
-  nTutorial_RandomUnlock) is not read (PLAN, the 1-1 play test).
+- Ability unlocks, what is left: the native start counts (the table is INFERRED); the account's
+  chain_progression is never raised when a level ends, so an account at 0 gets 1-1's tutorial unlocks
+  on every run; a trigger's triggerIfNotBeaten (0xa15fb0, record +0x3d) is not read, and no unlock
+  zone sets it; the Cryos tutorial starts at 9, so its two unlocks change nothing; UnlockOverdrive,
+  UnlockCrystals and the second creature (fields 19, 20, 22) are not built.
 - A late joiner gets no ObjectCreate for the doors, nor for anything else already created
   (`Instance::SendObjectCreate` returns for anything Created; PLAN stage 2a); a per-client create must
   also send each door's collision and graphics state as a horde left them.
-- **Orbs** dropped on death (0x9ce140, 0x9fb360), resurrect orbs among them (0x9faf90).
+- **Orbs**: built (`docs/orbs.md`), apart from the lob and the drop delay.
 - **A way out of a stuck boss fight:** the fight waits for its leader's death, so a leader the heroes
   cannot see or reach holds the level up (PLAN, the captain play-test).
 - **Difficulty scaling** of enemy health and damage (0x9e2d20) and of spike budgets.

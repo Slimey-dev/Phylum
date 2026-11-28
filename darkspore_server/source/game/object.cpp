@@ -15,6 +15,7 @@
 #include "castpayment.h"
 #include "difficultytuning.h"
 #include "magicnumbers.h"
+#include "npcscaling.h"
 #include "statshares.h"
 
 #include "sporenet/part.h"
@@ -1312,6 +1313,13 @@ namespace Game {
 					// Zero leaves mobs as they are. Otherwise they survive being tested on in the real game.
 					if (const auto testHealth = Config::GetU32(ConfigKey::CONFIG_TEST_MOB_HEALTH); testHealth > 0) {
 						health = static_cast<decltype(health)>(testHealth);
+					} else if (Config::GetBool(ConfigKey::CONFIG_ENEMY_SCALING)) {
+						// The level's scaling, as the simulator works it out for an NPC when it runs as the
+						// server (0x9e2d20). The client shows what is sent. Modifiers and elite affixes come
+						// on top. Phylum is solo: one player.
+						const auto& chain = GetGame().GetChainData();
+						health = NpcScaling::MaxHealth(DifficultyTuning::Game(), health, chain.GetLevelIndex(), chain.GetStarLevel(),
+							1, data->GetPlayerCountHealthScale());
 					}
 
 					SetAttributeValue(AttributeType::MaxHealth, health);
@@ -2107,6 +2115,13 @@ namespace Game {
 		mDataBits.set(ObjectDataBits::PlayerControlled);
 	}
 
+	uint8_t Object::GetSourcePlayerIndex() const {
+		const auto& data = mNoun ? mNoun->GetNonPlayerClassData() : nullptr;
+		const auto owner = GetOwnerObject();
+		return NpcScaling::SourcePlayerIndex(mbPlayerControlled, mPlayerIndex, data && data->IsPet(),
+			owner ? std::optional<uint8_t>(owner->GetPlayerIndex()) : std::nullopt);
+	}
+
 	bool Object::IsPlayerControlled() const {
 		return mbPlayerControlled;
 	}
@@ -2227,7 +2242,7 @@ namespace Game {
 		return result;
 	}
 
-	std::tuple<float, float> ScaleForAttacker(
+	std::tuple<float, float> ScaleForAttacker(const Instance& game,
 		const Object* attacker, const AttributesPtr& snapshot, const std::tuple<float, float>& range,
 		DamageType type, DamageSource source, float coefficient, Descriptors descriptors
 	) {
@@ -2280,7 +2295,20 @@ namespace Game {
 		const auto scaled = [&](float amount) {
 			return std::max(0.f, amount * scale + direct);
 		};
-		return { scaled(std::get<0>(range)), scaled(std::get<1>(range)) };
+
+		// An enemy's hit grows with the level, last, as the native heal grows an NPC's heal (0x9e5d10
+		// -> 0x9e5a20). INFERRED: the client has no damage code (NpcScaling::ScalesHit). Whose hit it
+		// is: the snapshot's source player, kept from when it was taken (0x9e3140), else the
+		// attacker's. A hero's pet counts for its owner.
+		float level = 1.f;
+		if (Config::GetBool(ConfigKey::CONFIG_ENEMY_SCALING)) {
+			const uint8_t sourcePlayer = snapshot ? snapshot->GetSourcePlayerIndex() : attacker->GetSourcePlayerIndex();
+			if (NpcScaling::ScalesHit(sourcePlayer, descriptors)) {
+				const auto& chain = game.GetChainData();
+				level = NpcScaling::DamageMultiplier(DifficultyTuning::Game(), chain.GetLevelIndex(), chain.GetStarLevel());
+			}
+		}
+		return { scaled(std::get<0>(range)) * level, scaled(std::get<1>(range)) * level };
 	}
 
 	CombatEventFlags CombatFlagsFor(const DamageResult& result, bool killed) {
@@ -2344,6 +2372,15 @@ namespace Game {
 			}
 
 			value *= multiplier * (healCoefficient + 1.f);
+			// An NPC's heal, or one with no healer, grows with the level and the player count, before
+			// the critical roll (0x9e5d10 -> 0x9ce9b0, 0x9e5a20). The snapshot's source player decides,
+			// so a hero's pet heals as its owner would. Phylum is solo: one player.
+			const uint8_t sourcePlayer = attackerAttributes ? attackerAttributes->GetSourcePlayerIndex() : 0xFF;
+			if (sourcePlayer == 0xFF && Config::GetBool(ConfigKey::CONFIG_ENEMY_SCALING)) {
+				const auto& chain = GetGame().GetChainData();
+				value *= NpcScaling::HealPlayerFactor(1) *
+					NpcScaling::DamageMultiplier(DifficultyTuning::Game(), chain.GetLevelIndex(), chain.GetStarLevel());
+			}
 			if (!ignoreCritical) {
 				critical = CheckCritical(attackerAttributes);
 				if (critical) {
@@ -2424,7 +2461,8 @@ if (health <= 0) {
 		if (IsPlayerControlled()) {
 			const auto& player = GetPlayer();
 			if (player) {
-				if (player->IsAbilityLocked(abilityIndex)) {
+				// 0x9e0660 gives -0x2704 for an index the player has not unlocked (0x9c2a60).
+				if (!player->IsAbilityUnlocked(abilityIndex)) {
 					return -9988;
 				}
 
@@ -2508,6 +2546,8 @@ if (health <= 0) {
 
 		// Passives usually end on death, so it starts again.
 		GetGame().StartPassive(shared_from_this());
+		// A repaired robot fights again, so it no longer counts as killed (DefeatAllMonsters).
+		GetGame().OnObjectRevived(shared_from_this());
 	}
 
 	// Interactable data

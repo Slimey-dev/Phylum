@@ -716,6 +716,9 @@ namespace RakNet {
 	};
 
 	// PlanetData
+	// One player's row of the vote's end-of-level panel: 0x19 bytes, the player index first, then kills,
+	// an unknown u32 and four floats (0x43e9a0 reads the index at block+0, the kills at +1 and the damage
+	// dealt at +9; 0x43ed00 shows the row only for an index that names a player).
 	struct PlanetData {
 		uint32_t kills;
 		uint32_t unk;

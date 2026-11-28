@@ -120,7 +120,91 @@ Not done yet:
   and every stored part has none.
 - The client then caps a stat at the class file's `max` value times a scale (0x9e2020) and at a
   per-attribute table (0x1165128). Most classes set no `max`, so this is left out for now.
-- Mobs keep their class values as they are. The client's rule does not check for heroes, but mob
-  stats also scale with level and difficulty, which is Stage 2.
+- Mobs get their class values, then the level's scaling (see "Enemy scaling" below). The client's
+  rule does not check for heroes.
 - Darkspin uses (Strength − 10) × 5 for health. The client code reads Strength × 5, which is what
   the server uses.
+
+## Enemy scaling
+
+An enemy's health, heals and hits follow the level (`NpcScaling`, from the game's DifficultyTuning
+file, which also has the star values 1.2 and 1.05). The config key `ENEMY_SCALING` turns it off; it
+is on by default.
+
+The inputs:
+- d is the chain's level index: 1 is 1-1, 5 is 2-1. The client gets the same value in
+  GamePrepareForStart and GameStart and keeps it at game+8, capped at 72 (0x9bd4f0). A d past the
+  end of a table takes its last row.
+- star is the chain's star level (game+0xc, 0x9bccf0). Phylum always sends 0.
+- n is the player count. Phylum is solo, so n is 1.
+
+**Health** (0x9e2d20, the simulator's attribute rule for an NPC when it runs as the server):
+
+  max health = class health x (1 + PlayerHealth[n] x playerCountHealthScale)
+               x HealthPercentIncrease[d] x StarModeHealthMult ^ star
+
+- HealthPercentIncrease multiplies; it is not a percent that is added. It is 0.6 at 1-1, so a 1-1
+  Hybrid has 13.2 (class 22) and a Reparatron 10.8 (class 18). It passes 1 at 1-4 (1.03); 2-1 is
+  x1.28, 3-1 x1.9.
+- PlayerHealth is 0, 1, 2, 3 for 1 to 4 players (prop 0xe9eb96d1 in the client's ServerData.package,
+  0x9ce960). playerCountHealthScale comes from the NPC's NonPlayerClass file (1 for most).
+- It is set when the NPC is made (`Object::Initialize`) and goes to the client in the attribute
+  block. Modifiers and elite affixes come on top. `TEST_MOB_HEALTH` replaces it, unscaled.
+- The shipped client does not work it out itself. It makes its simulator in client mode
+  (0x9c2320 -> 0x9c21d0 with 1, kept at simulator+0x1b and read by 0x9bcf80). In that mode an
+  attribute read (0x9e3490) returns the attribute block as the server sent it (0x5399d0 ->
+  0xa1dc80), and a new object shows placeholder health and mana of 100 until then (0x9d8e60). So
+  the health bar shows the server's MaxHealth.
+- There is no captain, elite or rank term. A summon that mirrors its source (0x9e2b40) takes the
+  source's shares instead.
+- Scripts get HealthPercentIncrease[d] x StarModeHealthMult ^ star as
+  `nAttribute.GetHealthMultiplierForDifficulty` (0xa044d0 -> 0x9e2430). The CitadelBasicShield
+  passive sizes its shields by it. objective_HugeDamage sets its damage threshold to 35 x it
+  (21 at 1-1); only the Daily level objectives list HugeDamage.
+
+**Whose hit or heal it is.** A snapshot keeps a source player index (+0x10), filled as it is
+taken (0x9e3140, the client's `nAttribute.CreateAttributeSnapshot_FromObject`, 0xa043a0):
+- a player-controlled object (0x9e4970, obj+0x5c) gets its own index (obj+0x55);
+- else an NPC whose NonPlayerClass is a pet class (`playerPet`, read at +0x78 by 0x9e4ac0) gets
+  its owner's index (owner id at obj+0x50);
+- else 0xFF.
+
+So a hero's pet (BeastSentinelPet, PlasmaSentinelPet, SentryDrone, TurretTrap, HelperMelee,
+RangedElementalPet, SpritePet) counts as its hero. An owned creature whose class is not a pet class
+counts as an enemy. The index stays on the snapshot when its owner is gone. Phylum keeps it on
+`Attributes` (`GetSourcePlayerIndex`, set by `GetAttributeSnapshot`); the rule is
+`NpcScaling::SourcePlayerIndex`.
+
+**Heals** (0x9e5d10). A heal whose snapshot's source index is 0xFF, or with no healer's snapshot,
+is multiplied after the healer's bonuses and before the critical roll by PlayerHeal[n] (1, 1.4,
+1.8, 2.2; prop 0xdd13d570, 0x9ce9b0) and by DamagePercentIncrease[d] x StarModeDamageMult ^ star
+(0x9e5a20). This only happens when the heal's scale flag is set (`Object::Heal`'s
+allowMultipliers). The client's binding (0xa026bc) sets that flag when a script passes fewer than 6
+arguments; Phylum's `nGameObject.HealDamage` leaves it off then. That difference is older than this
+rule and not fixed here.
+
+**Hits** (`ScaleForAttacker`). An enemy's hit range is multiplied, after the attacker's own side, by
+
+  DamagePercentIncrease[d] x StarModeDamageMult ^ star
+
+DamagePercentIncrease is 1.0 at 1-1, so 1-1 hits stay as the scripts give them (Hybrid melee 2-6,
+ranged 7-14, Reparatron arc weld 4-7). At 2-1 they are x1.39. A hit from a hero or a hero's pet
+is not scaled.
+
+INFERRED:
+- The hit rule. The client has no damage code, and 0x9e5a20 is the only client code that reads
+  DamagePercentIncrease, for NPC heals. The scripts' `IgnoreDifficulty` (0x8000) and
+  `IgnorePlayerCount` (0x4000) descriptors show the server scaled hits. The thorns scripts set
+  `IgnoreDifficulty` on the damage they send back.
+- `IgnoreDifficulty` turns the hit rule off. There is no player count term on hits: its table is not
+  known, and solo it would be 1.
+- Whose hit it is: its snapshot's source index, else its attacker's by the same rule. This is the
+  heal's rule (0x9e5d10, 0x9e5a20 read the snapshot's +0x10). A hit with no snapshot and no
+  attacker is not scaled; the heal rule would scale a heal with no snapshot.
+- A heal's primary stat term (0x9e53d0) also reads the snapshot's +0x10 in the client, so a pet's
+  heal gets it there. Phylum still gives that term only to a snapshot whose owner is a hero. Which
+  primary stat a pet's snapshot holds (+0x11) is not traced.
+- Level index 0 (the tutorial, and the script check's game) scales nothing. For heals and hits this
+  is the client's rule (0x9e5a20 gives 1 for d = 0); for health the client's unsigned index would
+  take the last row (x851), which cannot have been meant.
+

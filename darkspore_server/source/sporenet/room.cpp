@@ -60,9 +60,10 @@ namespace SporeNet {
 	// RoomView
 	RoomView::RoomView(RoomManager& manager) : mManager(manager) {}
 
-	RoomView::~RoomView() {
-		mManager.RemoveRoomView(mId);
-	}
+	// The manager owns its views, categories and rooms, and its Remove calls drop them. None of them
+	// calls back into it when it goes: the last one left at the manager's own teardown would erase from
+	// a map already destroyed (the Ctrl-C crash), and a room dropped late would remove its successor.
+	RoomView::~RoomView() = default;
 
 	void RoomView::WriteTo(Blaze::TDF::Packet& packet) const {
 		packet.put_string("DISP", "hello");
@@ -84,9 +85,7 @@ namespace SporeNet {
 	// RoomCategory
 	RoomCategory::RoomCategory(RoomManager& manager) : mManager(manager) {}
 
-	RoomCategory::~RoomCategory() {
-		mManager.RemoveRoomCategory(mId);
-	}
+	RoomCategory::~RoomCategory() = default;
 
 	void RoomCategory::WriteTo(Blaze::TDF::Packet& packet) const {
 		uint32_t viewId;
@@ -126,9 +125,7 @@ namespace SporeNet {
 	// Room
 	Room::Room(RoomManager& manager) : mManager(manager) {}
 
-	Room::~Room() {
-		mManager.RemoveRoom(mId);
-	}
+	Room::~Room() = default;
 
 	void Room::AddUser(const UserPtr& user) {
 		if (user) {

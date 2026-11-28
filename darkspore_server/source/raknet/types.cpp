@@ -1011,6 +1011,8 @@ namespace RakNet {
 
 		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x00));
 
+		Write<uint8_t>(stream, playerIndex);
+
 		Write<uint32_t>(stream, kills);
 		Write<uint32_t>(stream, unk);
 
@@ -1018,8 +1020,6 @@ namespace RakNet {
 		Write<float>(stream, damageTaken);
 		Write<float>(stream, healingDone);
 		Write<float>(stream, healingReceived);
-
-		Write<uint8_t>(stream, playerIndex);
 
 		stream.SetWriteOffset(writeOffset + size);
 	}
@@ -1234,17 +1234,22 @@ namespace RakNet {
 				Write<uint32_t>(stream, 40 + i * 40);
 			}
 			if (mHasLevelResults) {
-				// 0x19 bytes per player: kills, an unknown u32, damage dealt, damage taken, healing done,
-				// healing received, the player index. The index stays the slot's, as the made-up numbers
-				// below have always sent it (what 0xFF would do there is not known).
+				// 0x19 bytes per player from 0x75: the player index, kills, an unknown u32, damage dealt,
+				// damage taken, healing done, healing received. The client reads row p's index at
+				// 0x75+0x19p (0x43e9a0's loop at 0x43ec90) and its kills at 0x76+0x19p. The index was
+				// written last, at 0x8e+0x19p, which is the next row's: the panel named row p+1 after
+				// player p, and row 0 after whatever byte 0x75 held. The index stays the slot's, as the
+				// made-up numbers below have always sent it (what 0xFF would do there is not known).
 				for (int i = 0; i < 4; ++i) {
 					auto result = mChainSummary[i];
 					result.playerIndex = static_cast<uint8_t>(i);
-					stream.SetWriteOffset(writeOffset + bytes_to_bits((i * 0x19) + 0x76));
+					stream.SetWriteOffset(writeOffset + bytes_to_bits((i * 0x19) + 0x75));
 					result.WriteTo(stream);
 				}
 			} else for (int i = 0; i < 4; ++i) {
-				stream.SetWriteOffset(writeOffset + bytes_to_bits((i * 0x19) + 0x76));
+				// The stand-in rows, sent with no level results, have the same layout.
+				stream.SetWriteOffset(writeOffset + bytes_to_bits((i * 0x19) + 0x75));
+				Write<uint8_t>(stream, i);
 				Write<uint32_t>(stream, 10 + i * 10); // pve kills
 				Write<uint32_t>(stream, 5); // unknown
 
@@ -1253,8 +1258,6 @@ namespace RakNet {
 
 				Write<float>(stream, 25); // healing done
 				Write<float>(stream, 5); // healing received
-
-				Write<uint8_t>(stream, i);
 			}
 		}
 
@@ -1278,6 +1281,9 @@ namespace RakNet {
 		*/
 
 		// Previous planet stuff
+		// INFERRED, not looked at in the client: these rows likely have the row layout above from 0xED,
+		// the index first, since that ends them at 0x151, the data's size (this layout ends one past it).
+		// PlanetData::WriteTo now puts the index first, so the disabled path would need to start at 0xED.
 		if (mCompletedLevel) {
 #if 0
 			stream.SetWriteOffset(writeOffset + bytes_to_bits(0xEE));

@@ -1,12 +1,16 @@
 
 // Include
 #include "functions.h"
+
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <array>
 #include <cctype>
+#include <optional>
 
 // utils
 namespace utils {
@@ -108,5 +112,63 @@ namespace utils {
 	}
 
 	// random
-	thread_local std::mt19937 random::sGenerator;
+	namespace {
+		std::atomic<uint32_t> sRandomSeed { std::mt19937::default_seed };
+		// Bumped by each seed(), so every thread's generator knows to start again from the new seed.
+		std::atomic<uint32_t> sRandomGeneration { 0 };
+		// The last stream use_new_stream() gave out since the last seed().
+		std::atomic<uint32_t> sRandomStreams { 0 };
+
+		struct SeededGenerator {
+			std::mt19937 engine;
+			uint32_t generation = 0;
+			std::optional<uint32_t> stream;
+
+			void Reseed(uint32_t seed) {
+				if (stream) {
+					std::seed_seq sequence { seed, *stream };
+					engine.seed(sequence);
+				} else {
+					engine.seed(seed);
+				}
+			}
+		};
+		thread_local SeededGenerator sRandomGenerator;
+	}
+
+	void random::seed(uint32_t value) {
+		sRandomSeed.store(value);
+		sRandomStreams.store(0);
+		sRandomGeneration.fetch_add(1);
+	}
+
+	void random::seed_session(uint32_t value) {
+		seed(value);
+		std::srand(value);
+	}
+
+	uint32_t random::current_seed() {
+		return sRandomSeed.load();
+	}
+
+	uint32_t random::use_new_stream() {
+		auto& generator = sRandomGenerator;
+		generator.generation = sRandomGeneration.load();
+		generator.stream = sRandomStreams.fetch_add(1) + 1;
+		generator.Reseed(sRandomSeed.load());
+		return *generator.stream;
+	}
+
+	std::mt19937& random::generator() {
+		auto& generator = sRandomGenerator;
+		const uint32_t generation = sRandomGeneration.load();
+		if (generator.generation != generation) {
+			// A stream taken before this seed() had its number from the old seed. Keeping it would
+			// not replay, so the thread rolls the plain seed until it takes a new stream.
+			generator.stream.reset();
+			generator.Reseed(sRandomSeed.load());
+			generator.generation = generation;
+		}
+		return generator.engine;
+	}
 }

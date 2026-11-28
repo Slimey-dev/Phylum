@@ -7,6 +7,7 @@
 #include "attributes.h"
 #include "heroaction.h"
 #include "runningcasts.h"
+#include "scriptgaps.h"
 
 #include <fstream>
 #include <glm/glm.hpp>
@@ -200,8 +201,6 @@ namespace Game {
 			void LoadAbilities();
 
 		private:
-			static GlobalLua sInstance;
-
 			std::unordered_map<uint32_t, sol::bytecode> mLoadedAbilities;
 	};
 
@@ -314,6 +313,9 @@ namespace Game {
 			std::string mGapLogPath = "script-missing.txt";
 			std::string mTracePath = "script-live.txt";
 			std::ofstream mTrace;
+			// What ScriptGaps.Record writes to. Owned here, so the binding captures only `this`.
+			std::unique_ptr<std::ofstream> mGapLog;
+			std::unique_ptr<ScriptGaps> mGaps;
 			std::function<void(const std::string&)> mTraceObserver;
 
 			std::unordered_map<lua_State*, LuaThread*> mThreads;

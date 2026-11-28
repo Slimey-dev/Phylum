@@ -10,10 +10,12 @@
 #include "http/uri.h"
 
 #include "game/config.h"
+#include "game/gamemanager.h"
 #include "game/noun.h"
 #include "game/lua.h"
 #include "game/scriptcheck.h"
 
+#include "utils/functions.h"
 #include "utils/net.h"
 
 #include "installer.h"
@@ -24,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <algorithm>
 #include <cctype>
@@ -118,10 +121,33 @@ bool Application::OnInit() {
 	// Config
 	Game::Config::Load("config.xml");
 
+	// The checks roll from std::mt19937's default seed, as they did before the generator was seeded,
+	// and leave rand() (the scripts' math.random) unseeded, so their verdicts stay where they are. A
+	// played session seeds both with the configured seed, or a new one.
+	if (sCheckScripts || sCheckHeroes) {
+		utils::random::seed(std::mt19937::default_seed);
+	} else {
+		uint32_t seed = 0;
+		try {
+			if (!Game::Config::Get(Game::CONFIG_RANDOM_SEED).empty()) {
+				seed = Game::Config::GetU32(Game::CONFIG_RANDOM_SEED);
+			}
+		} catch (const std::exception&) {
+			std::cout << "RANDOM_SEED is not a number; taking a new seed." << std::endl;
+		}
+		if (seed == 0) {
+			seed = std::random_device{}();
+		}
+		utils::random::seed_session(seed);
+		std::cout << "Random seed: " << seed << " (RANDOM_SEED replays it)" << std::endl;
+	}
+
 	if (sCheckScripts) {
 		(void)Game::NounDatabase::Instance();
 		Game::GlobalLua::Instance().Initialize();
 		Game::ScriptCheck::WriteReport("script-report.txt");
+		// The check's games close their Lua here, not in static destruction (see RemoveAllGames).
+		Game::GameManager::RemoveAllGames();
 		exit(0);
 	}
 
@@ -129,6 +155,7 @@ bool Application::OnInit() {
 		(void)Game::NounDatabase::Instance();
 		Game::GlobalLua::Instance().Initialize();
 		Game::ScriptCheck::WriteHeroReport("script-heroes.txt", sHeroFilter);
+		Game::GameManager::RemoveAllGames();
 		exit(0);
 	}
 
@@ -203,6 +230,9 @@ bool Application::OnInit() {
 }
 
 int Application::OnExit() {
+	// First, while the scheduler still exists: Instance::Stop cancels its tasks there. A game left
+	// running (Ctrl-C during a level) would otherwise close its Lua in static destruction.
+	Game::GameManager::RemoveAllGames();
 	mGameAPI.reset();
 	mRedirectorServer.reset();
 	mBlazeServer.reset();

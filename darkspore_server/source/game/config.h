@@ -30,6 +30,9 @@ namespace Game {
 		CONFIG_TEMPLATE_CREATURE_PATH,
 		CONFIG_TEMPLATE_CREATURE_PARTS_PATH,
 		CONFIG_TEST_MOB_HEALTH,
+		// true gives enemies the level's health and damage scaling (NpcScaling, docs/damage.md). false
+		// leaves them their bare class values.
+		CONFIG_ENEMY_SCALING,
 		// 1 lets casts cost no mana, until orbs refill it as in the game
 		CONFIG_TEST_FREE_MANA,
 		// How many of the level's enemies to put around the hero's spawn point, for testing. 0 puts none.
@@ -71,6 +74,18 @@ namespace Game {
 		// Markersets to take instead of the director's roll for their variant group, separated by
 		// commas, for testing ("zelems_1_Ai_Horde_1.Markerset"). Empty rolls every group.
 		CONFIG_DIRECTOR_FORCE_MARKERSETS,
+		// true starts a player with the abilities the level's tutorial has not unlocked yet locked
+		// (LabsPlayer field 21): 1-1 unbeaten starts with three, and its zone and boss scripts unlock
+		// the rest (docs/director.md, ability unlocks). The start counts are INFERRED. It needs
+		// DIRECTOR_ENCOUNTERS, which makes the level's trigger zones. false sends everything unlocked.
+		CONFIG_ABILITY_UNLOCKS,
+		// true drops health, mana and resurrect orbs by the client's rule (0x9ce140) when an enemy dies
+		// or an obelisk is touched, and picks up health and mana orbs (docs/orbs.md); false keeps the old
+		// single health orb and no pickups.
+		CONFIG_ORB_DROPS,
+		// The seed of utils::random, which rolls crits, damage, catalysts and the like. Empty or 0 takes
+		// a new one at each start; the server prints it, so a run's rolls can be played again.
+		CONFIG_RANDOM_SEED,
 		CONFIG_END
 	};
 

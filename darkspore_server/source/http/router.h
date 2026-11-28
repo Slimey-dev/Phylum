@@ -3,6 +3,7 @@
 #define _HTTP_ROUTER_HEADER
 
 // Include
+#include "requestlog.h"
 #include "uri.h"
 
 #include <boost/beast/core.hpp>
@@ -27,11 +28,16 @@ namespace HTTP {
 			uint32_t& version();
 			bool& keep_alive();
 
-			void send(Session& session);
+			// Why a request got what it got, for the log ("no file <path>"). Empty for a plain answer.
+			std::string& note();
+
+			// Returns the status it sent, which is a 404 when its file is missing.
+			unsigned send(Session& session);
 
 		private:
 			std::map<boost::beast::http::field, std::string> mFields;
 			std::string mBody;
+			std::string mNote;
 
 			boost::beast::http::status mResult;
 			boost::beast::http::verb mMethod;
@@ -75,8 +81,12 @@ namespace HTTP {
 			void add(std::string path, std::initializer_list<boost::beast::http::verb> methods, RouteFn function);
 			void add(std::string path, boost::beast::http::verb method, RouteFn function);
 
+			// Every request the servers sharing this router answer.
+			RequestLog& log() { return mLog; }
+
 		private:
 			std::vector<RoutePath> mRoutes;
+			RequestLog mLog;
 	};
 }
 

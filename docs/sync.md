@@ -206,8 +206,13 @@ the hero free, sooner than the commit for a channel), `ACTION held ... index= ca
 `ACTION reply=2 ... cause=` (refused, no ability, held dropped), `ACTION reply=8` (pursue),
 `ACTION reply=4 ... cause=end|ReleaseAgent early=Nms|no` (early: before the commit it announced) and
 `ACTION unpaid object= ability= cooldown=+ms` (a manual request's cast ended unpaid; the cooldown sent).
-ANIM lines carry `gate=`. Self-checks, on the Sentinel's basic (three swings, hit 0.2/0.2/0.3, release
-0.5/0.5/0.9, cooldown 0.5 at the hit), driven as the client sends them (`Instance::DriveActionCommand`):
+ANIM lines carry `gate=`. An NPC's ANIM line also names its noun (`ANIM object=N noun=ZelemBasicHybrid.Noun
+state=S ...`). It is written when the NPC's state changes, and for every overlay; the sends of the
+same state in between are counted on its next line (`repeats=K`). The state is `utils::hash_id` of the
+animation's name: gen_aggro_sp_beam_in is `state=3983746628` (`AnimationTrace`, self-check
+`npc-animation-is-traced`). A hero's lines are as before, one per send.
+Self-checks, on the Sentinel's basic (three swings, hit 0.2/0.2/0.3, release 0.5/0.5/0.9, cooldown 0.5
+at the hit), driven as the client sends them (`Instance::DriveActionCommand`):
 `hero-request-step-gate-commit` (a request with step 1 is answered with step 1 and userData 2, commit
 +500, cooldown +700, index 0; the animation is step 1's with gate = its sync at rate 1; the pose goes
 between the reply and the animation; the release comes at about 500 ms),

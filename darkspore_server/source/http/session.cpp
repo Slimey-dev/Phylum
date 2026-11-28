@@ -129,13 +129,25 @@ namespace HTTP {
 			return response;
 		};
 
+		// Every answer goes through the router's log, so a failed image download shows. The request is
+		// copied first, because the session may read the next one into it once this one is sent.
+		const std::string method(request.method_string());
+		const std::string target(request.target());
+		const auto log = [&router, &method, &target](unsigned status, std::string_view note) {
+			if (const auto line = router.log().Record(method, target, status, note)) {
+				std::cout << *line << std::endl;
+			}
+		};
+
 		// Make sure we can handle the method
 		if (request.method() != boost::beast::http::verb::get && request.method() != boost::beast::http::verb::head && request.method() != boost::beast::http::verb::post) {
+			log(400, "unknown method");
 			return session.send(bad_request("Unknown HTTP-method"));
 		}
 
 		// Request path must be absolute and not contain "..".
 		if (request.target().empty() || request.target()[0] != '/' || request.target().find("..") != boost::beast::string_view::npos) {
+			log(400, "illegal target");
 			return session.send(bad_request("Illegal request-target"));
 		}
 
@@ -143,7 +155,9 @@ namespace HTTP {
 		{
 			Response response;
 			if (router.run(session, response)) {
-				return response.send(session);
+				const auto status = response.send(session);
+				log(status, response.note());
+				return;
 			}
 		}
 
@@ -160,11 +174,13 @@ namespace HTTP {
 
 		// Handle the case where the file doesn't exist
 		if (error == boost::beast::errc::no_such_file_or_directory) {
+			log(404, "no file " + path);
 			return session.send(not_found(request.target()));
 		}
 
 		// Handle an unknown error
 		if (error) {
+			log(500, "cannot open " + path + ": " + error.message());
 			return session.send(server_error(error.message()));
 		}
 
@@ -182,6 +198,7 @@ namespace HTTP {
 			response.content_length(size);
 			response.keep_alive(request.keep_alive());
 
+			log(200, "");
 			return session.send(std::move(response));
 		} else {
 			// Respond to GET request
@@ -196,6 +213,7 @@ namespace HTTP {
 			response.content_length(size);
 			response.keep_alive(request.keep_alive());
 
+			log(200, "");
 			return session.send(std::move(response));
 		}
 	}

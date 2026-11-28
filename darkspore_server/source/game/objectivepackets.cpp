@@ -71,10 +71,40 @@ namespace Game {
 			return bytes;
 		}
 
-		std::vector<uint8_t> Complete(const std::vector<ObjectiveRecord>& records) {
+		std::vector<uint8_t> Complete(const std::vector<ObjectiveRecord>& records, const MedalCounts& medals) {
+			const auto byte = [](uint32_t count) {
+				return static_cast<uint8_t>(std::min<uint32_t>(count, 0xFF));
+			};
 			auto bytes = InitForLevel(records);
-			bytes.insert(bytes.end(), resultBytes, 0);
+			bytes.reserve(bytes.size() + resultBytes);
+			for (size_t player = 0; player < ObjectiveRecord::players; ++player) {
+				bytes.push_back(0);
+				bytes.push_back(byte(medals.gold[player]));
+				bytes.push_back(byte(medals.silver[player]));
+				bytes.push_back(byte(medals.bronze[player]));
+			}
 			return bytes;
 		}
+	}
+
+	MedalCounts MedalCounts::Count(const std::vector<ObjectiveRecord>& records, const std::function<bool(uint32_t)>& groupObjective) {
+		// nObjectiveStatus: 2 bronze, 3 silver, 4 gold.
+		constexpr uint8_t bronzeState = 2;
+		constexpr uint8_t silverState = 3;
+		constexpr uint8_t goldState = 4;
+
+		MedalCounts counts;
+		for (const auto& record : records) {
+			const bool group = groupObjective && groupObjective(record.id);
+			for (size_t player = 0; player < ObjectiveRecord::players; ++player) {
+				switch (record.state[group ? 0 : player]) {
+					case goldState: ++counts.gold[player]; break;
+					case silverState: ++counts.silver[player]; break;
+					case bronzeState: ++counts.bronze[player]; break;
+					default: break;
+				}
+			}
+		}
+		return counts;
 	}
 }

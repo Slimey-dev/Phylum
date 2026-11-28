@@ -24,6 +24,8 @@
 #include "levelexit.h"
 #include "levelencounters.h"
 #include "directorstate.h"
+#include "directortuning.h"
+#include "triggerarea.h"
 
 #include "raknet/server.h"
 #include "sporenet/instance.h"
@@ -377,6 +379,12 @@ namespace Game {
 		//
 	}
 
+	void Instance::OnObjectRevived(const ObjectPtr& object) {
+		if (object) {
+			mKillTally.OnRevived(object->GetId());
+		}
+	}
+
 	void Instance::OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId) {
 		if (!object) {
 			return;
@@ -393,6 +401,22 @@ namespace Game {
 		} else if (const auto player = PlayerOf(killerId); player < mLevelResults.size() && object->GetNoun() && object->GetNoun()->IsCreature()) {
 			// An enemy a player's hero (or its pet) killed, for the end-of-level panel.
 			++mLevelResults[player].kills;
+		}
+
+		// The death drop (0x9ce140 through nGameObject.DropStuffForObject's path, which nothing in the client
+		// starts on a death: EA's server did). INFERRED: every enemy with an NPC class counts as a kill for
+		// the resurrect orb rule, and drops by its class's dropType bits (an empty list drops every type).
+		// Only the orb part is built.
+		if (const auto& deadNoun = object->GetNoun(); !object->IsPlayerControlled() && deadNoun && deadNoun->IsCreature() &&
+			object->GetTeam() != 1) {
+			if (const auto& npcClass = deadNoun->GetNonPlayerClassData(); npcClass && !npcClass->IsPet()) {
+				mResurrectOrbs.OnKill();
+				const auto types = npcClass->GetDropTypes() & static_cast<uint32_t>(DropType::Orbs);
+				if (types != 0 && OrbDropsOn()) {
+					const auto killer = killerId ? mObjectManager->Get(killerId) : nullptr;
+					DropLoot(object, killer ? killer : object, static_cast<DropType>(types));
+				}
+			}
 		}
 
 		// Before the dead one's modifiers end, since they hear it too (modifier_gravityorb_passive).
@@ -702,6 +726,7 @@ namespace Game {
 				return true;
 			});
 
+			UpdateOrbs();
 			UpdateLevelEnd();
 
 			for (const auto& [_, player] : mPlayers) {
@@ -848,8 +873,7 @@ namespace Game {
 							break;
 						}
 						mMarkers[marker->GetId()] = marker;
-						// rotDegrees, which glm takes as radians.
-						spikePoints.push_back({ marker->GetPosition(), glm::quat(glm::radians(marker->GetRotation())) });
+						spikePoints.push_back({ marker->GetPosition(), marker->GetOrientation() });
 						spikeSections.push_back(marker->GetSpawnSection());
 						break;
 
@@ -1660,7 +1684,7 @@ namespace Game {
 			combatEvent.mDirection = glm::normalize(offset);
 		}
 
-		const auto range = ScaleForAttacker(attacker.get(), nullptr, damageRange, DamageType::Life, DamageSource::Physical, 0.f, Descriptors::IsBasic);
+		const auto range = ScaleForAttacker(*this, attacker.get(), nullptr, damageRange, DamageType::Life, DamageSource::Physical, 0.f, Descriptors::IsBasic);
 		const float healthBefore = target->GetHealth();
 		const auto result = target->TakeDamage(
 			nullptr, range, DamageType::Life, DamageSource::Physical, 0.f, Descriptors::IsBasic, 1.f, combatEvent.mDirection
@@ -1783,8 +1807,10 @@ namespace Game {
 		const auto& interactableData = object->GetInteractableData();
 		const auto nounType = object->GetNoun() ? object->GetNoun()->GetType() : NounType::None;
 		const bool pickup = nounType == NounType::Loot || nounType == NounType::Crystal;
+		// A resurrect orb runs its PickUpResurrectOrb with the orb drops, objectives or not.
+		const bool orb = nounType == NounType::ResurrectOrb && OrbDropsOn();
 		if (!interactableData || pickup || !hero || hero->GetHealth() <= 0 || !mLua ||
-			!Config::GetBool(ConfigKey::CONFIG_LEVEL_OBJECTIVES)) {
+			(!orb && !Config::GetBool(ConfigKey::CONFIG_LEVEL_OBJECTIVES))) {
 			return 0;
 		}
 		const auto& ability = mLua->GetAbility(interactableData->GetAbility());
@@ -1958,7 +1984,9 @@ namespace Game {
 
 		const auto& position = object->GetPosition(); // client uses "GetClosestPosition" but no way in hell im implementing that.
 		const auto& footprintRadius = object->GetFootprintRadius();
-		if (utils::enum_helper<DropType>::test(dropType, DropType::Orbs)) {
+		if (utils::enum_helper<DropType>::test(dropType, DropType::Orbs) && OrbDropsOn()) {
+			DropOrbs(object);
+		} else if (utils::enum_helper<DropType>::test(dropType, DropType::Orbs)) {
 			float orbDifficultyScale;
 			if (mChainData.GetLevelIndex() < 72) {
 				orbDifficultyScale = 5.f;
@@ -2033,6 +2061,230 @@ namespace Game {
 
 		if (utils::enum_helper<DropType>::test(dropType, DropType::Loot)) {
 			//
+		}
+	}
+
+	SquadVitals Instance::GetSquadVitals() const {
+		// 0x9faae0: every player's three slots, the deployed hero from its object, a reserve hero from its
+		// labs record (SlotVitals). INFERRED: a slot with no hero is left out.
+		std::vector<HeroVitals> heroes;
+		for (const auto& [_, player] : mPlayers) {
+			const auto deployed = player->GetDeployedCharacterObject();
+			for (uint32_t slot = 0; slot < SquadState::slots; ++slot) {
+				const auto object = player->GetCharacterObject(slot);
+				if (!object) {
+					continue;
+				}
+				if (object == deployed) {
+					heroes.push_back(SlotVitals(true, object->GetHealth(), object->GetMaxHealth(), object->GetMana(), object->GetMaxMana()));
+				} else {
+					const auto& record = player->GetCharacter(slot);
+					heroes.push_back(SlotVitals(false, record.GetHealth(), record.GetMaxHealth(), record.GetMana(), record.GetMaxMana()));
+				}
+			}
+		}
+		return AverageVitals(heroes);
+	}
+
+	bool Instance::OrbDropsOn() const {
+		return mOrbDropsForCheck && Config::GetBool(ConfigKey::CONFIG_ORB_DROPS);
+	}
+
+	void Instance::AgeOrbsForCheck(uint64_t ms) {
+		for (auto& [_, expiry] : mOrbExpiry) {
+			expiry = expiry > ms ? expiry - ms : 0;
+		}
+	}
+
+	void Instance::DropOrbs(const ObjectPtr& object) {
+		// What the drop is worth (0x9ce140): an NPC's class challengeValue, else its interactable's (an
+		// obelisk's, from its marker). With neither there are no orbs (the flag that gives 1000 is never set).
+		int32_t challenge = 0;
+		const auto& noun = object->GetNoun();
+		if (const auto& npcClass = noun ? noun->GetNonPlayerClassData() : nullptr) {
+			challenge = npcClass->GetChallengeValue();
+		} else if (const auto& interactable = object->GetInteractableData()) {
+			challenge = interactable->GetChallengeValue();
+		}
+		const float scale = DirectorTuning::Game().GetOrbScale(mDirectorDifficulty);
+		const auto points = static_cast<int32_t>(static_cast<float>(challenge) * scale);
+		const auto now = utils::get_milliseconds();
+		const OrbTuning tuning;
+		const auto orbs = RollDeathOrbs(challenge, scale, GetSquadVitals(), tuning, mResurrectOrbs, now, *mOrbRandom);
+		if (orbs.empty()) {
+			return;
+		}
+
+		// The drop point is the navmesh point nearest the object (0x9e8d50); the orbs land around it
+		// (0x9cbde0). APPROXIMATE: they are put where they land, without the client's lob (0xa2ef00,
+		// 2.5 m high, 0.5 s).
+		glm::vec3 dropPoint = object->GetPosition();
+		OrbScatter::Snap snap;
+		if (mNavMesh && mNavMesh->IsLoaded()) {
+			const auto layer = mNavMesh->LayerForPoint();
+			if (const auto point = mNavMesh->Project(dropPoint, layer, NavMesh::defaultProjectDistance)) {
+				dropPoint = *point;
+			}
+			snap = [mesh = mNavMesh, layer](const glm::vec3& point) {
+				return mesh->Project(point, layer, NavMesh::defaultProjectDistance);
+			};
+		}
+		OrbScatter scatter(dropPoint, snap);
+
+		for (const auto kind : orbs) {
+			const char* nounName = "HealthOrb.Noun";
+			const char* eventName = "health_orb_drop.ServerEventDef";
+			if (kind == OrbKind::Mana) {
+				nounName = "ManaOrb.Noun";
+				eventName = "mana_orb_drop.ServerEventDef";
+			} else if (kind == OrbKind::Resurrect) {
+				nounName = "ResurrectOrb.Noun";
+				eventName = "resurrect_orb_drop.ServerEventDef";
+			}
+
+			const auto orb = mObjectManager->Create(utils::hash_id(nounName));
+			if (!orb) {
+				continue;
+			}
+			orb->SetPosition(scatter.Next(mOrbScatterRandom));
+			// The resurrect orb is touched: its noun's interactable, PickUpResurrectOrb, once.
+			InteractableData* interactableData = nullptr;
+			if (const auto& orbNoun = orb->GetNoun(); orbNoun && orbNoun->GetInteractable()) {
+				const auto& nounInteractable = *orbNoun->GetInteractable();
+				interactableData = orb->CreateInteractableData().get();
+				interactableData->SetAbility(utils::hash_id(nounInteractable.ability));
+				interactableData->SetUsesAllowed(nounInteractable.usesAllowed);
+				interactableData->SetTimesUsed(0);
+				interactableData->SetChallengeValue(nounInteractable.challengeValue);
+			}
+
+			ServerEvent drop;
+			drop.mServerEventDef = utils::hash_id(eventName);
+			drop.mPosition = dropPoint;
+			drop.mTargetPoint = dropPoint;
+			if (SendObjectCreate(orb) && interactableData) {
+				for (const auto& [_, client] : mServer->GetClients()) {
+					mServer->SendInteractableDataUpdate(client, orb, *interactableData);
+				}
+			}
+			SendServerEvent(drop);
+
+			if (const auto& orbNoun = orb->GetNoun(); orbNoun && orbNoun->GetLifetime() > 0.f) {
+				mOrbExpiry.emplace_back(orb->GetId(), now + static_cast<uint64_t>(orbNoun->GetLifetime() * 1000.f));
+			}
+			if (mLua) {
+				mLua->Trace(std::format("ORB drop object={} orb={} kind={} challenge={} points={}", object->GetId(), orb->GetId(),
+					static_cast<uint32_t>(kind), challenge, points));
+			}
+		}
+	}
+
+	void Instance::UpdateOrbs() {
+		if (!OrbDropsOn()) {
+			return;
+		}
+
+		// INFERRED: the server removes a dropped orb at its noun's lifetime (30 s). Placed orbs have none.
+		const auto now = utils::get_milliseconds();
+		std::erase_if(mOrbExpiry, [this, now](const auto& entry) {
+			const auto orb = mObjectManager->Get(entry.first);
+			if (!orb || orb->IsMarkedForDeletion()) {
+				return true;
+			}
+			if (now < entry.second) {
+				return false;
+			}
+			orb->MarkForDeletion();
+			return true;
+		});
+
+		// A health or mana orb is picked up when a living deployed hero enters its trigger box: onEnter
+		// Orb_Pickup, a native trigger callback (registered by 0xf53c10) that the client leaves to the
+		// server (0x9c98a0 does nothing). The box keeps who is inside as the client's volumes do
+		// (TriggerOccupancy), so a hero who stays inside does not pick it up again until it comes back in.
+		// INFERRED: only a living deployed hero takes an orb; it gets HealthOrbPercentage or
+		// ManaOrbPercentage of the maximum, times 1 + OrbEffectiveness; a hero who is full is told so
+		// (*_orb_full) at most every 2 s, and the orb stays.
+		constexpr float reach = 4.f;
+		constexpr uint64_t fullMessageMs = 2000;
+		const OrbTuning tuning;
+		std::map<uint32_t, std::vector<uint32_t>> inside;
+		std::map<uint32_t, std::pair<PlayerPtr, ObjectPtr>> heroes;
+		for (const auto& [_, player] : mPlayers) {
+			const auto hero = player->GetDeployedCharacterObject();
+			if (!hero || hero->GetHealth() <= 0 || hero->IsMarkedForDeletion() || !hero->HasCombatantData()) {
+				continue;
+			}
+			heroes.emplace(hero->GetId(), std::make_pair(player, hero));
+			for (const auto& orb : mObjectManager->GetObjectsInRadius(BoundingSphere(hero->GetPosition(), reach), { NounType::HealthOrb, NounType::ManaOrb })) {
+				const auto& noun = orb->GetNoun();
+				if (!noun || orb->IsMarkedForDeletion() || !noun->GetTriggerBox() || noun->GetTriggerBox()->onEnter != "Orb_Pickup") {
+					continue;
+				}
+				const auto& box = *noun->GetTriggerBox();
+				if (TriggerArea::Box(orb->GetPosition() + box.center, box.halfSize, glm::vec3(0.f, 1.f, 0.f))
+					.Touches(hero->GetPosition(), hero->GetFootprintRadius())) {
+					inside[orb->GetId()].push_back(hero->GetId());
+				}
+			}
+		}
+		// An orb someone was in hears its exits too.
+		for (const auto& [orbId, _] : mOrbOccupancy) {
+			inside.try_emplace(orbId);
+		}
+
+		for (const auto& [orbId, heroIds] : inside) {
+			const auto orb = mObjectManager->Get(orbId);
+			if (!orb || orb->IsMarkedForDeletion() || !orb->GetNoun()) {
+				mOrbOccupancy.erase(orbId);
+				continue;
+			}
+			const auto entered = mOrbOccupancy[orbId].Update(heroIds).entered;
+			if (heroIds.empty()) {
+				mOrbOccupancy.erase(orbId);
+			}
+			for (const auto heroId : entered) {
+				const auto found = heroes.find(heroId);
+				if (found == heroes.end()) {
+					continue;
+				}
+				const auto& [player, hero] = found->second;
+				const bool health = orb->GetNoun()->GetType() == NounType::HealthOrb;
+				const float effectiveness = hero->GetAttributeValue(AttributeType::OrbEffectiveness);
+				const auto amount = health ?
+					OrbRestore(hero->GetHealth(), hero->GetMaxHealth(), tuning.healthOrbPercentage, effectiveness) :
+					OrbRestore(hero->GetMana(), hero->GetMaxMana(), tuning.manaOrbPercentage, effectiveness);
+				ServerEvent event;
+				event.mObjectId = hero->GetId();
+				event.mTargetPoint = orb->GetPosition();
+				if (!amount) {
+					if (auto& last = mOrbFullMs[hero->GetId()]; now - last >= fullMessageMs) {
+						last = now;
+						event.mServerEventDef = utils::hash_id(health ? "health_orb_full.ServerEventDef" : "mana_orb_full.ServerEventDef");
+						SendServerEvent(event);
+						if (mLua) {
+							mLua->Trace(std::format("ORB full object={} orb={}", hero->GetId(), orb->GetId()));
+						}
+					}
+					continue;
+				}
+
+				if (health) {
+					hero->SetHealth(hero->GetHealth() + *amount);
+				} else {
+					hero->SetMana(hero->GetMana() + *amount);
+				}
+				player->SyncCharacterData();
+				event.mServerEventDef = utils::hash_id(health ? "health_orb_pickup.ServerEventDef" : "mana_orb_pickup.ServerEventDef");
+				event.mTextValue = static_cast<int32_t>(std::lround(*amount));
+				SendServerEvent(event);
+				orb->MarkForDeletion();
+				mOrbOccupancy.erase(orbId);
+				if (mLua) {
+					mLua->Trace(std::format("ORB pickup object={} orb={} {}={}", hero->GetId(), orb->GetId(), health ? "health" : "mana", event.mTextValue));
+				}
+				break;
+			}
 		}
 	}
 
@@ -2212,6 +2464,9 @@ namespace Game {
 	}
 
 	void Instance::SendObjectDelete(const ObjectPtr& object) {
+		if (object) {
+			mAnimationTrace.Forget(object->GetId());
+		}
 		for (const auto& [_, client] : mServer->GetClients()) {
 			mServer->SendObjectDelete(client, object);
 		}
@@ -2221,6 +2476,9 @@ namespace Game {
 		// The clients never had a server-only object.
 		std::vector<ObjectPtr> sent;
 		for (const auto& object : objects) {
+			if (object) {
+				mAnimationTrace.Forget(object->GetId());
+			}
 			if (object && !object->IsServerOnly()) {
 				sent.push_back(object);
 			}
@@ -2337,9 +2595,11 @@ namespace Game {
 			return;
 		}
 
-		if (object->IsPlayerControlled()) {
-			mLua->Trace("ANIM object=" + std::to_string(object->GetId()) + " state=" + std::to_string(state) +
-				" overlay=" + std::to_string(overlay) + " scale=" + std::to_string(scale) + " gate=" + std::to_string(gate));
+		// A hero's every send; an NPC's when its state changes (AnimationTrace).
+		const auto& noun = object->GetNoun();
+		if (const auto line = mAnimationTrace.Line(object->GetId(), noun ? std::string_view(noun->GetName()) : "-",
+				object->IsPlayerControlled(), state, overlay, scale, gate)) {
+			mLua->Trace(*line);
 		}
 
 		// The real clock, not the update's (up to 50 ms behind): the client starts the animation there

@@ -46,8 +46,9 @@ namespace Game {
 
 	// A hit's damage range with the attacker's side applied (see AttackerDamage and docs/damage.md).
 	// The bonuses come from the snapshot, else from the attacker now. The primary stat needs the
-	// attacker's class, so without the attacker it is left out.
-	std::tuple<float, float> ScaleForAttacker(
+	// attacker's class, so without the attacker it is left out. An enemy's hit then grows with the
+	// game's level (NpcScaling::DamageMultiplier, ENEMY_SCALING).
+	std::tuple<float, float> ScaleForAttacker(const Instance& game,
 		const Object* attacker, const AttributesPtr& snapshot, const std::tuple<float, float>& range,
 		DamageType type, DamageSource source, float coefficient, Descriptors descriptors);
 	class ObjectManager;
@@ -100,6 +101,11 @@ namespace Game {
 			int32_t GetUsesAllowed() const;
 			void SetUsesAllowed(int32_t usesAllowed);
 
+			// Server only, never sent: what its drop is worth (0x9ce140 reads the interactable's +0x10 for an
+			// object without an NPC class). The marker's challengeValue, else the noun's.
+			int32_t GetChallengeValue() const { return mChallengeValue; }
+			void SetChallengeValue(int32_t challengeValue) { mChallengeValue = challengeValue; }
+
 			void WriteTo(RakNet::BitStream& stream) const;
 			void WriteReflection(RakNet::BitStream& stream) const;
 
@@ -110,6 +116,7 @@ namespace Game {
 
 			int32_t mTimesUsed = 0;
 			int32_t mUsesAllowed = 0;
+			int32_t mChallengeValue = 0;
 
 			friend class Object;
 	};
@@ -618,6 +625,9 @@ namespace Game {
 			PlayerPtr GetPlayer() const;
 			uint8_t GetPlayerIndex() const;
 			void SetPlayerIndex(uint8_t playerIndex);
+
+			// The player its snapshot counts for: its own index, or a pet's owner's (NpcScaling::SourcePlayerIndex).
+			uint8_t GetSourcePlayerIndex() const;
 
 			bool IsPlayerControlled() const;
 			bool IsImmobilized() const;

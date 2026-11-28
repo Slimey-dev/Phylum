@@ -1,5 +1,6 @@
 // Include
 #include "directortuning.h"
+#include "orbdrops.h"
 
 #include <pugixml.hpp>
 
@@ -68,5 +69,9 @@ namespace Game {
 
 	float DirectorTuning::GetOrbDifficultyScale(uint32_t difficulty) const {
 		return AtDifficulty(mOrbDifficultyScale, difficulty);
+	}
+
+	float DirectorTuning::GetOrbScale(uint32_t difficulty) const {
+		return OrbScaleAt(mOrbDifficultyScale, difficulty);
 	}
 }

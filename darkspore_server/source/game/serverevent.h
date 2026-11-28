@@ -101,6 +101,10 @@ namespace Game {
 			uint32_t mSecondaryObjectId = 0;
 			uint32_t mAttackerId = 0;
 
+			// The number shown with the event (field 14, as ClientEvent's): an orb pickup's amount
+			// (0xa082c0 fills +0x58). Written only when set, so other events are unchanged.
+			int32_t mTextValue = 0;
+
 			uint8_t mEffectIndex = 0;
 
 			bool mRemove = false;
