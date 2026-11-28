@@ -186,7 +186,7 @@ These have no client code behind them. Each constant is named in `director.cpp`.
   mbBossComplete) are `BossState`. The boss fight's end calls `Instance::OnBossDefeated` (below, "How
   the boss fight runs"); a boss a script names with `nGameDirector.SetBossId` ends it by its death; and
   `Instance::OnBossDead` marks it directly. Then the flag sets, DirectorState takes it to every client
-  (whose RETURN TO SHIP is then ready) and the level's exit opens (docs/objectives.md). Nothing spawns,
+  (whose RETURN TO SHIP is then ready; the level's exit opens only with `EXIT_CIRCLE`, docs/objectives.md). Nothing spawns,
   and no horde runs, once the level is won or lost.
 
 ## Hordes and the boss
@@ -299,9 +299,10 @@ HordeDefeated (0x8047eaf4) at the end.
    mbCaptainSpawned (mbBossSpawned for a boss) and mBossId.
 5. When the leader is dead and its wave is gone: "Horde defeated!" and `Instance::OnBossDefeated`.
    That marks the boss dead in `BossState` (the level's end, docs/objectives.md), which sets
-   DirectorState mbBossComplete (`IsBossDead`, the client's RETURN TO SHIP 2 s later) and opens the
-   arena's LevelExitPoint: its BeamOut takes the heroes out and calls LevelComplete. RETURN TO SHIP
-   beams the player's hero out where it stands, the same way (docs/objectives.md). The leader goes
+   DirectorState mbBossComplete (`IsBossDead`, the client's RETURN TO SHIP 2 s later). RETURN TO SHIP
+   beams the player's hero out where it stands and then LevelComplete follows (docs/objectives.md).
+   Only with `EXIT_CIRCLE` on does the arena's LevelExitPoint open too: its BeamOut takes the heroes
+   standing in its circle out the same way. The leader goes
    into `BossState` only then, so its death alone, with its wave still fighting, does not end the
    level. A boss a script named with `nGameDirector.SetBossId` that still lives (Scaldron's second
    stage) ends it instead, by its own death (INFERRED).
@@ -428,8 +429,9 @@ mBossId always reaches the client after the object it names (0x538d50 maps an un
 - `nPlayer.HasBeatenThisLevel` takes the chain level index for the client's game + 8 (0xa054c0
   compares the player's progress with it; the 0..72 range and the tier maths at 0x9bccb0 fit).
 - The ability count each level starts with (above, "Ability unlocks").
-- The shipped `Condition_BossDead` always says no; the engine answers BossDead from `BossState`
-  (`EngineConditions`), as `nGameDirector.IsBossDead` does.
+- The shipped `Condition_BossDead` always says no, so the level's exit stays shut and RETURN TO SHIP
+  is the way out. Only with `EXIT_CIRCLE` on does the engine answer BossDead from `BossState`
+  (`EngineConditions`), as `nGameDirector.IsBossDead` does (docs/objectives.md, "The level's end").
 - The boss fight's end is the boss's death for the level's end (`OnBossDefeated`), not the leader's
   own death.
 

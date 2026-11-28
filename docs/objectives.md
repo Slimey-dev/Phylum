@@ -18,13 +18,20 @@ misbehaves:
 | Key | On | Off |
 | --- | --- | --- |
 | `LEVEL_OBJECTIVES` | the objective scripts run; ObjectivesInitForLevel, ObjectiveUpdated and ObjectivesComplete go out; GameState carries the level clock; touching an obelisk runs its own ability | no objective packet at all; GameState's time is the instance's age, as before; obelisks drop loot the old way |
-| `LEVEL_END` | the LevelExitPoint agent and its BeamOut, RETURN TO SHIP beaming the hero out as the exit does, LevelComplete to the vote, cash-out with its real opcode, the vote countdown kept across asks | the old stand-in: RETURN TO SHIP shows the vote screen with fixed medals |
+| `LEVEL_END` | RETURN TO SHIP beaming the hero out (BeamOutModifier), LevelComplete to the vote, cash-out with its real opcode, the vote countdown kept across asks | the old stand-in: RETURN TO SHIP shows the vote screen with fixed medals |
 | `SQUAD_DEATH` | swaps refused as the client refuses them, a dead hero's body does not beam out, a living hero comes in 10 s after a death if the player picks none, Game Over when every hero is dead | swaps as before, no failure |
 
+`EXIT_CIRCLE` (false by default, and only with `LEVEL_END` on) opens the level's exit when the boss
+dies: the engine answers LevelExitPoint's BossDead from the director's flag, and the exit's BeamOut puts
+the beam-out circle down (below). Off, the shipped `Condition_BossDead.lua` answers, which is always
+false, so the exit stays shut and RETURN TO SHIP is the way out (INFERRED that the original never opened
+it; see "The level's end").
+
 `TEST_EXIT_OPEN` (false by default, and only with `LEVEL_END` on) counts the boss as dead from the
-level's start, so the beam-out circle is at the exit at once (1-1: by the boss arena), for testing the
-level's end without the boss fight. It also sends the boss-complete DirectorState, so the boss music
-and voice line play and RETURN TO SHIP is ready 11 s later.
+level's start, so RETURN TO SHIP is offered at once, for testing the level's end without the boss
+fight; with `EXIT_CIRCLE` on the beam-out circle is at the exit at once too (1-1: by the boss arena).
+It also sends the boss-complete DirectorState, so the boss music and voice line play and RETURN TO
+SHIP is ready 11 s later.
 
 Either way a level ends only once its boss is dead (the boss-complete flag goes out with `LEVEL_END`
 off too, so RETURN TO SHIP still leads to the stand-in). With `DIRECTOR_ENCOUNTERS` off no boss fight
@@ -68,9 +75,13 @@ objectives list it.
 
 Each running objective has its own context, as each client objective has its own thread (instance +8,
 0xa1ee80): Init, HandleEvent and ObjectiveStatus all see one private table. That table is **nil until
-the script makes it** (`nThreadData.GetPrivateTable`, 0x9ff350). The obelisk objectives depend on it:
-they count their obelisks only when GetPrivateTable gives nil. Abilities and modifiers keep the
-adapter's rule (a table is always there).
+the script makes it** (`nThreadData.GetPrivateTable`, 0x9ff350; `CreatePrivateTable`, 0x9ff2b0, makes
+a new one each call). The obelisk objectives depend on it: they count their obelisks only when
+GetPrivateTable gives nil. Casts, modifiers, behaviours and loose threads follow the same rule
+(`scriptapi.cpp`); the one exception is the named table `RequestModifierParams`, which keeps a `{}`
+fallback when the request passed none (INFERRED: the client leaves it nil, 0xa65540, but
+modifier_knockbackwithimmunity reads `.dirX` unchecked). SetInt/GetInt and the Float and GUID pairs
+keep their values apart from the private table, as the client's numbered slots are.
 
 The rules ported from the client (`ObjectiveSystem`):
 
@@ -171,7 +182,8 @@ A group objective's medal is player 0's (0x43ed00). The 1-1 thresholds, from the
 
 ## The level's end
 
-The level ends through game data. The marker **LevelExitPoint** (zelems_1_design_spawners, at 941,
+The level ends through RETURN TO SHIP (step 7) once the boss is dead. The game data also has an exit
+agent, which stays shut unless `EXIT_CIRCLE` is on. The marker **LevelExitPoint** (zelems_1_design_spawners, at 941,
 672, beside SpawnPoint_DirectorBoss) is an AI agent only the server runs: its noun has no network
 component, so it is never sent (`Object::IsServerOnly`). Its phase has one gambit, condition BossDead,
 ability BeamOut.
@@ -186,11 +198,17 @@ ability BeamOut.
    its music and UI variables (0x4e64d0) and plays the boss-defeated voice about 10 s later (0x4e2740);
    nothing in the client ends the level by itself. `nGameDirector.IsBossDead` and `SetBossId` read and
    set the same state.
-2. **The exit opens.** `Condition_BossDead.lua` always returns false, so the engine answers BossDead
-   itself from the flag (`EngineConditions`, INFERRED: the original server's condition read it).
+2. **The exit stays shut.** `Condition_BossDead.lua` always returns false, and Darkspore.exe
+   evaluates conditions only through their Lua (the evaluator 0xa33170 dispatches only to the Lua call
+   0xa330c0, one entry at 0x102a2f4; RegisterCondition 0xa67e10 alone fills the registry), so as
+   shipped the exit never opens. Only 8 of the 24 campaign levels have the marker. INFERRED that the
+   original never opened it: the binary does register `nGameDirector.IsBossDead` (0xa05850), which no
+   shipped script calls, so a live server's script may have differed. With `EXIT_CIRCLE` on, the engine
+   answers BossDead itself from the flag (`EngineConditions`, `Lua::SetExitOpensOnBossDeath`), and
    `LevelExit` checks the agent's gambits once a second, whatever AI_MOBS says, and casts BeamOut once
-   through the normal cast path, so the game's own script runs.
-3. **BeamOut** (Abilities/ability_beamout.lua) creates BeamOutCircleEffect at the exit, waits until at
+   through the normal cast path, so the game's own script runs (steps 3 on). The play test of
+   2026-11-28 evening reported that circle as a teleporter that "should not be there".
+3. **BeamOut** (only with `EXIT_CIRCLE`; Abilities/ability_beamout.lua) creates BeamOutCircleEffect at the exit, waits until at
    least one hero lives and every living hero stands within 6 m, puts BeamOutModifier on each (stop,
    Immobilized, the beam-out animation, `nGameObject.UndeployPlayerObject` after 0.5 s), waits 1 s and
    calls `nGameSimulator.LevelComplete`, which only the server ever had.
@@ -219,12 +237,18 @@ ability BeamOut.
    button (MaxisBeamOut.OnBeamOutClicked, 0x41b9f0 -> 0x4e4f80), at most once per level (game+0x3da8).
    The client makes the button ready only after mbBossComplete has held for 2 s with mbBossHorde, 11 s
    without (0x4e2740 sets hud+0xab, read by 0x41b9a0), when the boss-defeated voice plays. So it is the
-   player's way out at the level's end, not a way to leave early. `Instance::BeamOutAtLevelEnd` does to
-   that player's living hero what the exit does in its circle (BeamOutModifier, so the beam-out plays
-   and the hero is undeployed after 0.5 s), and 1 s after every player with a living hero has beamed
-   out it calls LevelComplete (INFERRED: as the circle, which waits for every living hero). A request
-   before the boss is dead, after the level's end, or from a player with no living hero is traced
-   (`BEAMOUT refused`) and does nothing; the circle still works. QuickGame subtype 0 (a fade to the
+   player's way out at the level's end, not a way to leave early. `Instance::BeamOutAtLevelEnd` puts
+   BeamOutModifier on that player's living hero (the beam-out plays and the hero is undeployed after
+   0.5 s). `Instance::UpdateReturnToShip` re-checks every update, and 1 s after a hero has beamed out
+   and no player that has not beamed out still has a living hero deployed, it calls LevelComplete
+   (INFERRED: as the circle, which waits only for living heroes). A request before the boss is dead or
+   after the level's end is traced (`BEAMOUT refused`) and does nothing. A deliberate deviation
+   (INFERRED): a click while the player's deployed hero is dead or in reserve is kept and honoured once
+   a living hero is deployed. The game-server code in Darkspore.exe (0x9be5e0 -> 0x9be450) requests
+   BeamOutModifier on the deployed hero whatever its state and keeps nothing; Phylum keeps the click
+   because the client sends it only once per level and what BeamOutModifier does to a corpse is not
+   known. In a group, a player whose hero has just died but who still has living reserves no longer
+   holds the level open while waiting for the AUTOSWAP (open item). QuickGame subtype 0 (a fade to the
    spaceship, Dungeon handler 0x451040) is no longer sent in a level.
 8. **After the end** no ObjectiveUpdated goes out: it would write an in-progress state over the medal
    that ObjectivesComplete put in the same record (0x536da0, 0x536ee0), which the vote's panel reads.
@@ -285,8 +309,11 @@ ability BeamOut.
 `objectives-start-from-scripts` (five objectives start; TouchAllObelisks counts 3 obelisks through the
 nil private table; Init sends nothing), `obelisk-touch-counts-once`, `hero-death-counts-for-stay-alive`,
 `kill-percent-moves-defeat-all-monsters`, `revived-spawn-is-not-counted-killed` (a repaired spawn is
-alive again in the tally, and its second death counts), `boss-death-opens-the-exit` (BossDead holds only after the
-boss dies, DirectorState goes out, BeamOut puts its circle at the exit, the exit is never sent),
+alive again in the tally, and its second death counts), `exit-stays-closed-after-boss` (with `EXIT_CIRCLE` off the
+boss's death casts no BeamOut and puts no circle down), `exit-circle-opens-when-switched-on` (with it on
+BossDead holds only after the boss dies, BeamOut puts its circle at the exit, the exit is never sent),
+`boss-defeat-return-to-ship-completes-the-level` (a dead hero's click is kept, a living hero swapped in
+beams out, then LevelComplete with ObjectivesComplete before ChainGame 0, and no circle),
 `beam-out-modifier-undeploys-the-hero` (BeamOutModifier holds the hero and takes it out of the world),
 `level-complete-scores-and-goes-to-vote` (the clock stops, the medals, ObjectivesComplete and ChainGame),
 `vote-panel-gets-each-players-medals` (ObjectivesComplete ends with player 0's 0, 2 gold, 1 silver,
@@ -324,9 +351,7 @@ check has no player with a squad, so `Instance::BeamOutAtLevelEnd` itself is not
 - Whether a touch comes from out of reach (the server casts at once; the client pursues by itself).
 - What the server did on a squad wipe besides ChainGame 1.
 - Whether one player's RETURN TO SHIP took the whole group out; here each player with a living hero
-  must click it or stand in the circle.
+  must click it (or stand in the circle, with `EXIT_CIRCLE` on).
 - The vote's length and what happens when it runs out; moving on to the next level (stage 4) needs the
   objectives, the clock and the level's end reset for it.
-- `nEvent.Notify` is still a no-op for every script, so BeamOutModifier's exit effect does not show
-  (172 scripts call it; turning it on is its own change).
 - FullClear, destructibles (`GetRegisteredDestructibles`), quest crystals and LootCrystals, affixes.

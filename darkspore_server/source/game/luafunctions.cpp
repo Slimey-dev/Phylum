@@ -15,6 +15,7 @@
 #include "finitevector.h"
 #include "hitdescriptors.h"
 #include "rangepoint.h"
+#include "projectilerange.h"
 #include "navigation.h"
 
 #include "utils/casepath.h"
@@ -1522,7 +1523,23 @@ namespace LuaFunction {
 					effect = 0;
 				}
 
-				auto index = object->AddEffect(effect);
+				uint8_t evicted = 0;
+				uint32_t evictedEffect = 0;
+				auto index = object->AddEffect(effect, &evicted, &evictedEffect);
+				if (evicted != 0) {
+					// All 16 client slots were held, so an old copy makes room (EffectList::Add). Its
+					// remove goes first: the client's add overwrites the slot without stopping the old
+					// copy, which would then play on until that index is removed again, and that remove
+					// (0x506c40 stops every effect tagged with the index) would take the new copy too.
+					game.GetLua().Trace(std::format("EFFECT evicted object={} index={} effect={} for={}",
+						object->GetId(), evicted, evictedEffect, effect));
+					Game::ServerEvent removal;
+					removal.mObjectId = object->GetId();
+					removal.mEffectIndex = evicted;
+					removal.mRemove = true;
+					removal.mHardStop = true;
+					game.SendServerEvent(removal);
+				}
 				if (index == 0) {
 					return index;
 				}
@@ -2515,8 +2532,13 @@ namespace Game {
 						return finish(0, false, position, 0);
 					}
 
+					// A rounding rest of the range is no range (kProjectileRangeTolerance): the shot ends
+					// as a miss at its range end, and a hit or ground contact there reports 0 left, so a
+					// piercing shot's script starts no flight with nothing to fly.
 					const auto& locomotionData = object->GetLocomotionData();
-					const float remaining = range - glm::length(position - object->GetPosition());
+					const float remaining = range > 0
+						? Game::ProjectileRangeLeft(range, position, object->GetPosition())
+						: range - glm::length(position - object->GetPosition());
 
 					Game::SweepHit hit;
 					if (locomotionData->TakeProjectileHit(hit)) {

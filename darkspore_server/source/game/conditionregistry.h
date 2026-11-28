@@ -45,6 +45,8 @@ namespace Game {
 			// A condition the engine answers instead of the shipped script (EngineConditions). It wins
 			// over a registered script of the same name.
 			void Override(const std::string& name, EngineConditions::Condition condition);
+			// The shipped script answers again.
+			void RemoveOverride(const std::string& name);
 			size_t Size() const;
 
 			ConditionResult Evaluate(uint32_t conditionId, const AIProperties& properties, uint32_t agentId);

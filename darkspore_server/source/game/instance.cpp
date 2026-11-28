@@ -1011,26 +1011,28 @@ namespace Game {
 			// never learned (play test 5, objects 88 and 92). DirectorSpawner::Update places a whole wave
 			// before UpdateDirector creates any of it, so the wave's own are kept in mDirectorWave.
 			// INFERRED stand-in for the client's physics test of the try (see ScatterSpawn).
-			// The query tests each object's bounding box against the circle, so a big creature whose box
-			// reaches it is found whatever its size; the margin is for a footprint (preset extents) wider
-			// than its box. INFERRED: 15 m, the sweep's largest target (ObjectManager::SweepObjects); a
-			// creature whose footprint reaches further than both is not seen.
-			constexpr float footprintMargin = 15.f;
-			auto isFree = [this, radius](const glm::vec3& at) {
-				std::vector<SpawnFootprint> others = mDirectorWave;
-				for (const auto& other : mObjectManager->GetObjectsInRadius(BoundingSphere(at, radius + footprintMargin), {})) {
-					const auto& noun = other->GetNoun();
-					if (!noun || !noun->IsCreature() || !other->HasCombatantData() || other->GetHealth() <= 0) {
-						continue;
-					}
-					others.push_back({ other->GetPosition(), other->GetFootprintRadius() });
-				}
-				return IsClearOf(at, radius, others);
-			};
-			const auto placed = ScatterSpawn(*mesh, layer, point, spawnScatter, [&random] { return random.Unit(); }, isFree);
+			const auto placed = ScatterSpawn(*mesh, layer, point, spawnScatter, [&random] { return random.Unit(); },
+				[this, radius](const glm::vec3& at) { return SpawnRoom(at, radius, mDirectorWave); });
 			mDirectorWave.push_back({ placed, radius });
 			return placed;
 		});
+	}
+
+	float Instance::SpawnRoom(const glm::vec3& at, float radius, const std::vector<SpawnFootprint>& placed) const {
+		// The query tests each object's bounding box against the circle, so a big creature whose box
+		// reaches it is found whatever its size; the margin is for a footprint (preset extents) wider
+		// than its box. INFERRED: 15 m, the sweep's largest target (ObjectManager::SweepObjects); a
+		// creature whose footprint reaches further than both is not seen.
+		constexpr float footprintMargin = 15.f;
+		std::vector<SpawnFootprint> others = placed;
+		for (const auto& other : mObjectManager->GetObjectsInRadius(BoundingSphere(at, radius + footprintMargin), {})) {
+			const auto& noun = other->GetNoun();
+			if (!noun || !noun->IsCreature() || !other->HasCombatantData() || other->GetHealth() <= 0) {
+				continue;
+			}
+			others.push_back({ other->GetPosition(), other->GetFootprintRadius() });
+		}
+		return SpawnClearance(at, radius, others);
 	}
 
 	void Instance::UpdateDirector() {
@@ -1213,7 +1215,8 @@ namespace Game {
 			// TeleportAndFace send 0x10 (0xa20110). As a teleport, a teleporter's or an obelisk's or the
 			// exit's Stop put the hero back where its last command was sent from (2 units at the exit).
 			const bool teleport = locomotionData.IsTeleport();
-			if (mLua && walker) {
+			// A hero's teleport too (a pad, Blitz, the exit); its other stops are not traced, as before.
+			if (mLua && (walker || teleport)) {
 				const auto& at = object->GetPosition();
 				mLua->Trace(std::format("{} object={} at={:.1f},{:.1f},{:.1f} cause={}", teleport ? "TELEPORT" : "STOP",
 					object->GetId(), at.x, at.y, at.z, cause.empty() ? "-" : cause));
@@ -1995,6 +1998,10 @@ namespace Game {
 		return mCastPursuit.Find(objectId, sync, GetTime());
 	}
 
+	void Instance::EndChaseByMove(uint32_t objectId) {
+		mCastPursuit.EndByMove(objectId);
+	}
+
 	void Instance::ForgetChase(uint32_t objectId, std::optional<uint8_t> sync) {
 		if (sync) {
 			mCastPursuit.Forget(objectId, *sync);
@@ -2651,7 +2658,7 @@ namespace Game {
 			}
 
 			if (object->mDataBits.any()) {
-				mServer->SendObjectUpdate(client, object, reliable ? RakNet::StateReliability : UNRELIABLE_WITH_ACK_RECEIPT);
+				mServer->SendObjectUpdate(client, object, reliable ? RakNet::StateReliability : UNRELIABLE);
 			}
 
 			if (flags & Object::UpdateCombatant) {

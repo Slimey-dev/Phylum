@@ -1,5 +1,6 @@
 // Include
 #include "conditionregistry.h"
+#include "config.h"
 #include "instance.h"
 #include "levelobjectives.h"
 #include "lua.h"
@@ -38,16 +39,8 @@ namespace {
 			context.result = fn(...)
 		end
 
-		-- An objective's private table is nil until it makes one (0x9ff350); the obelisk objectives
-		-- count their obelisks only then. Abilities and modifiers keep the adapter's own table.
-		local getPrivateTable = nThreadData.GetPrivateTable
-		function nThreadData.GetPrivateTable(name)
-			local context = CastContext.Get()
-			if name == nil and type(context) == "table" and context.privateTableUntilCreated then
-				return context.privateTable
-			end
-			return getPrivateTable(name)
-		end
+		-- An objective's private table is nil until it makes one (nThreadData.GetPrivateTable, 0x9ff350, as
+		-- for every script); the obelisk objectives count their obelisks only then.
 
 		function nObjective.RegisterObjective(name, objective)
 			ObjectiveEngine.Register(name, objective)
@@ -339,11 +332,21 @@ namespace Game {
 			return mGame.PickUpResurrectOrb(LuaId(orbId));
 		};
 
-		// Condition_BossDead.lua is a stand-in that always gives false (EngineConditions).
+		SetExitOpensOnBossDeath(Config::GetBool(ConfigKey::CONFIG_EXIT_CIRCLE));
+
+		LoadBuffer(levelApi);
+	}
+
+	void Lua::SetExitOpensOnBossDeath(bool open) {
+		// Condition_BossDead.lua always gives false (nCondition_BossDead[1] returns false), so the
+		// level's exit never opens. Only with EXIT_CIRCLE on does the engine answer it from the
+		// director's boss flag instead (EngineConditions, INFERRED).
+		if (!open) {
+			mConditions->RemoveOverride("BossDead");
+			return;
+		}
 		mConditions->Override("BossDead", [this](uint32_t) {
 			return mGame.GetBoss().IsBossDead();
 		});
-
-		LoadBuffer(levelApi);
 	}
 }

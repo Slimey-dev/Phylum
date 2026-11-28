@@ -7,6 +7,7 @@
 
 #include "actionevents.h"
 #include "facing.h"
+#include "projectilerange.h"
 
 #include "raknet/types.h"
 #include "utils/functions.h"
@@ -1261,13 +1262,13 @@ LAB_009ef634:
 		}
 
 		// A shot goes no further than its range, and a contact right at the end of it is a miss.
+		// A rounding rest of the range counts as spent (ProjectileRangeLeft), so a spent shot moves no
+		// more and hits nothing: every contact is at or past its 0 range left.
 		const auto position = mObject->GetPosition();
-		const float step = glm::length(movementSpeed);
-		const float rangeLeft = mProjectileParameters.mRange - glm::length(position - mFlightStart);
-		const bool reachesRange = mProjectileParameters.mRange > 0 && step >= rangeLeft;
-		if (reachesRange && step > 0) {
-			movementSpeed *= std::max(rangeLeft, 0.f) / step;
-		}
+		const auto flight = ProjectileStep(mProjectileParameters.mRange, mFlightStart, position, movementSpeed);
+		const float rangeLeft = flight.rangeLeft;
+		const bool reachesRange = flight.reachesRange;
+		movementSpeed = flight.movement;
 
 		// A normal shot stops at its first hit. A piercing shot keeps every hit, and scripts take
 		// them one at a time, so they wait here.

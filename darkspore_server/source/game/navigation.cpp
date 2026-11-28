@@ -2,6 +2,9 @@
 #include "navigation.h"
 #include "walktimer.h"
 
+#include <algorithm>
+#include <limits>
+#include <optional>
 #include <utility>
 
 // Game
@@ -133,23 +136,84 @@ namespace Game {
 	}
 
 	glm::vec3 ScatterSpawn(const NavMesh& mesh, uint32_t layer, const glm::vec3& point, float scatter,
-		const std::function<float()>& unit, const std::function<bool(const glm::vec3&)>& isFree) {
-		std::optional<glm::vec3> firstReachable;
+		const std::function<float()>& unit, const std::function<float(const glm::vec3&)>& clearance) {
+		std::vector<glm::vec3> refused;
 		for (int attempt = 0; attempt < spawnScatterTries; ++attempt) {
 			// x first, then y, as 0x9fb180 draws them.
 			const float x = unit() * scatter;
 			const float y = unit() * scatter;
 			const auto placed = mesh.Locate(point + glm::vec3(x, y, 0.f), layer, navAnyDistance);
 			if (placed && mesh.IsReachable(point, placed->position, layer, 0.01f)) {
-				if (!isFree || isFree(placed->position)) {
+				if (!clearance || clearance(placed->position) >= 0.f) {
 					return placed->position;
 				}
-				if (!firstReachable) {
-					firstReachable = placed->position;
-				}
+				refused.push_back(placed->position);
 			}
 		}
-		return firstReachable.value_or(point);
+
+		if (!clearance) {
+			return point;
+		}
+		glm::vec3 best = point;
+		float bestRoom = clearance(point);
+		for (const auto& candidate : refused) {
+			if (bestRoom >= 0.f) {
+				break;
+			}
+			if (const float room = clearance(candidate); room > bestRoom) {
+				best = candidate;
+				bestRoom = room;
+			}
+		}
+		return best;
+	}
+
+	glm::vec3 HordeSpawn(const NavMesh* mesh, uint32_t layer, const glm::vec3& point, float scatter,
+		const std::function<float()>& unit, const std::function<float(const glm::vec3&)>& clearance) {
+		std::optional<glm::vec3> best;
+		float bestRoom = 0.f;
+		// A try put on the mesh must stay on the spawner's island, as ScatterSpawn's do, or a member on a
+		// ledge below could never reach the players and the wave (which gates the boss) would never end.
+		// Only checked when the spawner itself is on the mesh; else every try would be refused.
+		const bool gate = HasMesh(mesh) && mesh->Locate(point, layer, NavMesh::defaultProjectDistance).has_value();
+		for (int attempt = 0; attempt < spawnScatterTries; ++attempt) {
+			const float x = (unit() * 2.f - 1.f) * scatter;
+			const float y = (unit() * 2.f - 1.f) * scatter;
+			glm::vec3 placed = point + glm::vec3(x, y, 0.f);
+			if (HasMesh(mesh)) {
+				// With the spawner off the mesh its island is not known, so a try is put on the mesh only
+				// within defaultProjectDistance; further, it stays where it was drawn (as every member
+				// stood before members were put on the mesh) rather than on the nearest polygon of
+				// another floor or island.
+				const float reach = gate ? navAnyDistance : NavMesh::defaultProjectDistance;
+				if (const auto located = mesh->Locate(placed, layer, reach)) {
+					if (gate && !mesh->IsReachable(point, located->position, layer, 0.01f)) {
+						continue;
+					}
+					placed = located->position;
+				}
+			}
+			if (!clearance) {
+				return placed;
+			}
+			const float room = clearance(placed);
+			if (room >= 0.f) {
+				return placed;
+			}
+			if (!best || room > bestRoom) {
+				best = placed;
+				bestRoom = room;
+			}
+		}
+		return best.value_or(point);
+	}
+
+	float SpawnClearance(const glm::vec3& at, float radius, const std::vector<SpawnFootprint>& others) {
+		float room = std::numeric_limits<float>::max();
+		for (const auto& other : others) {
+			room = std::min(room, glm::distance(glm::vec2(other.position), glm::vec2(at)) - (radius + other.radius));
+		}
+		return room;
 	}
 
 	bool IsClearOf(const glm::vec3& at, float radius, const std::vector<SpawnFootprint>& others) {

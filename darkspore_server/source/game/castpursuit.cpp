@@ -15,6 +15,7 @@ namespace Game {
 			cast.targetId == 0 &&
 			nowMs <= chase->second.untilMs;
 		const uint32_t chasedTarget = chase != mChases.end() ? chase->second.targetId : 0;
+		const bool movedSince = chase != mChases.end() && chase->second.endedByMove;
 		if (chase != mChases.end()) {
 			mChases.erase(chase);
 		}
@@ -25,7 +26,7 @@ namespace Game {
 
 		// The player casting at the chased target again gets a little slack, so a hero that stopped
 		// just short is not sent walking again and again.
-		const bool chasedAgain = chasedTarget != 0 && chasedTarget == cast.targetId;
+		const bool chasedAgain = chasedTarget != 0 && chasedTarget == cast.targetId && !movedSince;
 		const float range = cast.range + (chasedAgain ? slack : 0.f);
 		const bool outOfRange = cast.shouldPursue && cast.targetId != 0 && cast.range > 0 && cast.gap > range;
 		if (!outOfRange) {
@@ -46,6 +47,12 @@ namespace Game {
 
 	void CastPursuit::Forget(uint32_t casterId) {
 		mChases.erase(casterId);
+	}
+
+	void CastPursuit::EndByMove(uint32_t casterId) {
+		if (const auto chase = mChases.find(casterId); chase != mChases.end()) {
+			chase->second.endedByMove = true;
+		}
 	}
 
 	void CastPursuit::Forget(uint32_t casterId, uint8_t sync) {

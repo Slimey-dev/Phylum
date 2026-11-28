@@ -1827,7 +1827,13 @@ namespace Game {
 	}
 
 	// Effects
-	uint8_t Object::AddEffect(uint32_t effect) {
+	uint8_t Object::AddEffect(uint32_t effect, uint8_t* evicted, uint32_t* evictedEffect) {
+		if (evicted) {
+			*evicted = 0;
+		}
+		if (evictedEffect) {
+			*evictedEffect = 0;
+		}
 		if (effect == 0) {
 			return 0;
 		}
@@ -1835,7 +1841,7 @@ namespace Game {
 		if (!mEffects) {
 			mEffects = std::make_unique<EffectList>();
 		}
-		return mEffects->Add(effect);
+		return mEffects->Add(effect, evicted, evictedEffect);
 	}
 
 	uint8_t Object::RemoveEffect(uint32_t effect) {

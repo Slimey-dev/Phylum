@@ -92,6 +92,8 @@ namespace Game {
 				mConfig[CONFIG_SQUAD_DEATH] = value;
 			} else if (name == "TEST_EXIT_OPEN") {
 				mConfig[CONFIG_TEST_EXIT_OPEN] = value;
+			} else if (name == "EXIT_CIRCLE") {
+				mConfig[CONFIG_EXIT_CIRCLE] = value;
 			} else if (name == "DIRECTOR_ENCOUNTERS") {
 				mConfig[CONFIG_DIRECTOR_ENCOUNTERS] = value;
 			} else if (name == "DIRECTOR_STATE") {
@@ -139,6 +141,7 @@ namespace Game {
 		mConfig[CONFIG_LEVEL_END] = "true";
 		mConfig[CONFIG_SQUAD_DEATH] = "true";
 		mConfig[CONFIG_TEST_EXIT_OPEN] = "false";
+		mConfig[CONFIG_EXIT_CIRCLE] = "false";
 		mConfig[CONFIG_DIRECTOR_ENCOUNTERS] = "true";
 		mConfig[CONFIG_DIRECTOR_STATE] = "true";
 		mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = "";
@@ -230,6 +233,7 @@ namespace Game {
 				case CONFIG_LEVEL_END: return "LEVEL_END";
 				case CONFIG_SQUAD_DEATH: return "SQUAD_DEATH";
 				case CONFIG_TEST_EXIT_OPEN: return "TEST_EXIT_OPEN";
+				case CONFIG_EXIT_CIRCLE: return "EXIT_CIRCLE";
 				case CONFIG_DIRECTOR_ENCOUNTERS: return "DIRECTOR_ENCOUNTERS";
 				case CONFIG_DIRECTOR_STATE: return "DIRECTOR_STATE";
 				case CONFIG_DIRECTOR_FORCE_MARKERSETS: return "DIRECTOR_FORCE_MARKERSETS";

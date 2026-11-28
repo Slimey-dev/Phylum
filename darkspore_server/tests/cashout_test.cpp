@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include <cstring>
+#include <string>
 #include <random>
 
 using namespace Game;
@@ -147,4 +148,29 @@ TEST_CASE("the last item record ends at the block's end") {
 	const auto bytes = block.Bytes();
 	CHECK(Dword(bytes, 0x90 + 0x24 * 15 + 0x18) == 0x11223344);
 	CHECK(0x90 + 0x24 * 15 + 0x1c == CashOutBlock::size);
+}
+
+TEST_CASE("the cash-out trace reads each player's DNA, XP and items back from the bytes") {
+	CashOutBlock block;
+	block.planetsCompleted = 2;
+	block.dna[1] = 50;
+	block.xpBefore[1] = 2410500;
+	block.xpAfter[1] = 2410500;
+	block.goldMedals[1] = 3;
+	block.uniqueChances.fill(50);
+	block.rareChances.fill(30);
+	block.rolls[1][0] = { LootRigblockHash(2), 0, 0, 0, 100, 1, 7 };
+	block.rolls[1][3] = { LootRigblockHash(1573), 0, 0, 0, 100, 3, 99 };
+	const auto bytes = block.Bytes();
+
+	const auto line = CashOutTrace(bytes, 1);
+	CHECK(line.starts_with("CASHOUT player=1 planets=2 dna=50 xpBefore=2410500 xpAfter=2410500 medals=3/0/0 chances=50/30 bonus=0 items="));
+	CHECK(line.find(std::to_string(LootRigblockHash(2)) + ":100:1:7,") != std::string::npos);
+	CHECK(line.find("," + std::to_string(LootRigblockHash(1573)) + ":100:3:99 digest=") != std::string::npos);
+	CHECK(CashOutTrace(bytes, 4) == "CASHOUT skip player=4");
+
+	// The digest follows every byte.
+	auto changed = bytes;
+	changed[0x2c7] ^= 1;
+	CHECK(CashOutDigest(changed) != CashOutDigest(bytes));
 }

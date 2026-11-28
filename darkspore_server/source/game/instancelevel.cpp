@@ -29,6 +29,14 @@
 
 // Game
 namespace Game {
+	namespace {
+		// The player's deployed hero, if it is alive and in the world.
+		ObjectPtr LivingDeployedHero(const PlayerPtr& owner) {
+			const auto hero = owner ? owner->GetDeployedCharacterObject() : nullptr;
+			return hero && hero->GetHealth() > 0.f && !hero->IsInSquadReserve() ? hero : nullptr;
+		}
+	}
+
 	void Instance::StartLevelObjectives() {
 		if (mObjectivesStarted || !mLevelObjectives || !mScriptsReady || !Config::GetBool(ConfigKey::CONFIG_LEVEL_OBJECTIVES)) {
 			return;
@@ -173,7 +181,8 @@ namespace Game {
 
 		// mbBossComplete (director+0x10, mask bit 0x08): the client's music and UI variables follow it
 		// (0x4e64d0); its RETURN TO SHIP button is ready 2 s later with mbBossHorde set, 11 s without,
-		// when the boss-defeated voice plays (0x4e2740). Nothing in the client ends the level by itself.
+		// when the boss-defeated voice plays (0x4e2740). Nothing in the client ends the level by itself:
+		// that button is the way out (BeamOutAtLevelEnd), the exit's circle only with EXIT_CIRCLE on.
 		// It goes out with the hordes' DirectorState on the next update (UpdateEncounters). With
 		// LEVEL_END off too: that button is the only way to the old stand-in's vote (BeamOut).
 		if (mEncounters) {
@@ -185,18 +194,15 @@ namespace Game {
 		if (!player) {
 			return;
 		}
-		const auto livingHero = [](const PlayerPtr& owner) {
-			const auto hero = owner->GetDeployedCharacterObject();
-			return hero && hero->GetHealth() > 0.f && !hero->IsInSquadReserve() ? hero : nullptr;
-		};
 
-		const auto hero = livingHero(player);
+		const auto hero = LivingDeployedHero(player);
+		const bool wasPending = mReturnToShip.IsPending(player->GetId());
 		if (!mReturnToShip.Request(player->GetId(), mBoss.IsBossDead(), !mLevelEnd.IsOver(), hero != nullptr)) {
-			// The client sends it once per level, so a refused one is not asked again; the exit's circle
-			// still takes the hero out.
-			if (mLua) {
-				mLua->Trace(std::format("BEAMOUT refused player={} bossDead={} over={} heroAlive={}", player->GetId(),
-					mBoss.IsBossDead(), mLevelEnd.IsOver(), hero != nullptr));
+			// The client sends it once per level. A click while the hero is dead or in reserve is kept
+			// and honoured once a living hero is deployed (UpdateReturnToShip, INFERRED).
+			if (mLua && !wasPending) {
+				mLua->Trace(std::format("BEAMOUT refused player={} bossDead={} over={} heroAlive={} pending={}", player->GetId(),
+					mBoss.IsBossDead(), mLevelEnd.IsOver(), hero != nullptr, mReturnToShip.IsPending(player->GetId())));
 			}
 			return;
 		}
@@ -205,14 +211,40 @@ namespace Game {
 		// stops it, plays the beam-out and undeploys it after 0.5 s (UndeployPlayerObject).
 		const uint32_t modifier = mLua ? RequestEngineModifier(*mLua, hero->GetId(), "BeamOutModifier") : 0;
 		if (mLua) {
-			mLua->Trace(std::format("BEAMOUT player={} object={} modifier={}", player->GetId(), hero->GetId(), modifier));
+			mLua->Trace(std::format("BEAMOUT player={} object={} modifier={}{}", player->GetId(), hero->GetId(), modifier,
+				wasPending ? " pending=1" : ""));
+		}
+		UpdateReturnToShip(utils::get_milliseconds());
+	}
+
+	void Instance::UpdateReturnToShip(uint64_t nowMs) {
+		if (mLevelEnd.IsOver() || !mBoss.IsBossDead()) {
+			return;
 		}
 
-		bool othersStillOut = false;
-		for (const auto& [_, other] : mPlayers) {
-			othersStillOut = othersStillOut || (!mReturnToShip.HasBeamedOut(other->GetId()) && livingHero(other));
+		// A click kept from when the player had no living hero goes once one is deployed.
+		for (const auto& [_, player] : mPlayers) {
+			if (player && mReturnToShip.IsPending(player->GetId()) && LivingDeployedHero(player)) {
+				BeamOutAtLevelEnd(player);
+				if (mLevelEnd.IsOver()) {
+					return;
+				}
+			}
 		}
-		mReturnToShip.OnBeamedOut(othersStillOut, utils::get_milliseconds());
+
+		// Checked again on each update, not only at a beam-out: a player still out there whose hero
+		// dies, or who leaves, no longer holds the level open (as the circle waits only for living
+		// heroes, INFERRED).
+		if (!mReturnToShip.AnyBeamedOut()) {
+			return;
+		}
+		uint32_t livingHeroes = 0;
+		for (const auto& [_, other] : mPlayers) {
+			if (other && LivingDeployedHero(other)) {
+				livingHeroes |= ReturnToShip::Bit(other->GetId());
+			}
+		}
+		mReturnToShip.Update(livingHeroes, nowMs);
 	}
 
 	void Instance::ResetLevelEnd() {
@@ -261,6 +293,15 @@ namespace Game {
 			// added to the inventory yet.
 			for (auto& roll : mCashOutData.rolls[index]) {
 				roll = MakeCashOutRoll(draw, level, mCashOutData.uniqueChances[index], mCashOutData.rareChances[index]);
+			}
+		}
+
+		// What each player's part of the block says, read back from the bytes that go out, so a play
+		// test can check DNA, XP and the items from the trace (the rolls are time-seeded).
+		if (mLua) {
+			const auto bytes = mCashOutData.Bytes();
+			for (const auto& [_, player] : mPlayers) {
+				mLua->Trace(CashOutTrace(bytes, player ? player->GetId() : CashOutBlock::players));
 			}
 		}
 	}
@@ -374,11 +415,16 @@ namespace Game {
 
 	void Instance::UpdateLevelEnd() {
 		const auto now = utils::get_milliseconds();
-		if (mLevelExit && !mLevelEnd.IsOver() && Config::GetBool(ConfigKey::CONFIG_LEVEL_END)) {
+		// The exit opens only with EXIT_CIRCLE on (INFERRED that the original never opened it).
+		if (mLevelExit && !mLevelEnd.IsOver() && Config::GetBool(ConfigKey::CONFIG_LEVEL_END) &&
+			Config::GetBool(ConfigKey::CONFIG_EXIT_CIRCLE)) {
 			mLevelExit->Update(now);
 		}
 
 		// RETURN TO SHIP's LevelComplete (BeamOutAtLevelEnd).
+		if (Config::GetBool(ConfigKey::CONFIG_LEVEL_END)) {
+			UpdateReturnToShip(now);
+		}
 		if (mReturnToShip.TakeComplete(now)) {
 			CompleteLevel();
 		}

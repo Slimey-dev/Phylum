@@ -95,11 +95,10 @@ namespace Game {
 		}
 
 		// The client's thread for an objective starts with no private table (0x9ff350 gives nil until
-		// 0x9ff2b0 makes one). Abilities and modifiers keep the adapter's own rule.
+		// 0x9ff2b0 makes one); the context is the owner of the objective's private table.
 		sol::state_view state(mLua.GetState());
 		sol::table context = state.create_table();
 		context["objectiveId"] = id;
-		context["privateTableUntilCreated"] = true;
 		mContexts[id] = context;
 
 		Call(id, Function::Init, {});

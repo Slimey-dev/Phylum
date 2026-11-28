@@ -32,10 +32,10 @@ Multiplayer, PvP and public hosting are out of scope.
 | Client crash while loading a level | Believed fixed (hero matrix), being tested by hand |
 | Client crash on the vote screen | Believed fixed (hero matrix), being tested by hand |
 | Linux (Arch, Proton) | Working: builds, `scripts/linux/install.sh` and `play.sh`, windowed only |
-| Level 1-1 | Loads; teleporters work; the AI director spawns its enemies, its hordes and its boss fight (`docs/director.md`); hordes and the boss not yet play-tested |
+| Level 1-1 | Loads; teleporters work; the AI director spawns its enemies, its hordes and its boss fight (`docs/director.md`); played to its end with the boss horde and captain (2026-11-28) |
 | Enemy AI | v1 brain ported from the client, behind `AI_MOBS` (`docs/ai.md`); not yet play-tested |
 | Server and client agreeing on positions | NPCs are walked on the server along the level's navmesh and streamed as retail did (stage 2a, `docs/sync.md`); play test pending; hero actions follow the client's prediction (steps, busy window, held requests, releases), play test pending |
-| Objectives and the level's end | The game's objective scripts run, with the client's packets; the exit opens when 1-1's boss fight ends, then LevelComplete and the vote; a dead squad gets Game Over (`docs/objectives.md`); not yet play-tested |
+| Objectives and the level's end | The game's objective scripts run, with the client's packets; once 1-1's boss fight ends RETURN TO SHIP is the way out (the exit circle only with `EXIT_CIRCLE`), then LevelComplete and the vote; a dead squad gets Game Over (`docs/objectives.md`); RETURN TO SHIP play-tested on 2026-11-28; the level end with the exit circle off is new and not yet play-tested |
 
 ## Stage 1: Combat foundation
 
@@ -108,9 +108,9 @@ Make one level, 1-1, play properly.
         tutorial job's ActivateHordeSpawn); the fight's end ends the level (`Instance::OnBossDefeated`)
   - [ ] Play-test a horde (`DIRECTOR_FORCE_MARKERSETS` = `zelems_1_Ai_Horde_1.Markerset`) and the boss arena:
         the doors' turn and look, the banners, waves, the gate's slide back, RETURN TO SHIP 2 s after the
-        last kill, then the beam-out circle and the vote; then the INFERRED pacing (one group per wave,
+        last kill, then the beam-out and the vote (the boss arena was played on 2026-11-28); then the INFERRED pacing (one group per wave,
         budget 55, banners on the first and last wave)
-  - [ ] Play-test that the captain shows: the chain vote before 1-1 now preloads it in its boss slot
+  - [x] Play-test that the captain shows (2026-11-28 evening: object 582, killed, the level ended): the chain vote before 1-1 now preloads it in its boss slot
         (it is no marker's noun). Watch for `BOSS spawn ... noun=ZelemSpecialHaster_Captain.Noun` with no
         Illust at the boss marker, no health bar, or a hero that cannot target it. The fight waits for
         the captain's death and has no fallback, so then nothing ends the level (only `TEST_EXIT_OPEN`);
@@ -219,7 +219,8 @@ NPC movement:
       UNRELIABLE_WITH_ACK_RECEIPT with the receipts unread (only ActionCommandResponse and the level's
       one-shot state, `RakNet::StateReliability`, go reliably), and with one 0x91 per walk a lost one
       leaves that client's NPC stopped (flags 0x020 still) for the whole walk; the old stream of 0x91s
-      repaired a loss within 250 ms. Also the end 0x95. `Server::Send` takes a reliability now
+      repaired a loss within 250 ms. (They go UNRELIABLE now; RakNet 3.902 never answers
+      UNRELIABLE_WITH_ACK_RECEIPT, evening play test of 2026-11-28.) Also the end 0x95. `Server::Send` takes a reliability now
 - [ ] A player who joins after NPCs exist gets no ObjectCreate for them (SendObjectCreate returns for
       anything already Created; pre-existing), so their walks name ids that client drops. A per-client
       create must also send the current command (0x91) and a 0x95, which WalkSends counts as sent
@@ -346,7 +347,7 @@ each other, and attacks land where they are seen.
 - [x] Run the `lua/objective_*` scripts, replacing placeholder objectives (`docs/objectives.md`)
 - [x] Remove the objective update sent on every tick
 - [ ] Boss spawning, phases and boss obelisks (1-1's boss fight is built and its end,
-      `Instance::OnBossDefeated`, opens the exit; a boss script's `nGameDirector.SetBossId` names a boss
+      `Instance::OnBossDefeated`, readies RETURN TO SHIP (the exit opens only with `EXIT_CIRCLE`); a boss script's `nGameDirector.SetBossId` names a boss
       whose death does it; phase changes are unused by 1-1's captain; the boss obelisks are the loot
       obelisks and run their own ability)
 - [x] The level's one-shot packets go reliable and ordered (`RakNet::StateReliability`, on channel 0 with
@@ -357,12 +358,14 @@ each other, and attacks land where they are seen.
       creature or captain the client never had, a door that stayed shut, no RETURN TO SHIP). Still sent
       once and unreliably: the client's own answers (a lost answer to the vote's DebugPing leaves the vote
       without its data) and ObjectiveUpdated (the HUD's count lags until the next change)
-- [x] Real level completion, ending the level from the game's rules: LevelExitPoint's BeamOut and
-      `nGameSimulator.LevelComplete`, then ChainGame 0 to the vote (waits for the boss fight's end;
-      `TEST_EXIT_OPEN` opens the exit at once for testing, and is the only way out with
-      `DIRECTOR_ENCOUNTERS` off). The client's RETURN TO SHIP (PlayerStatusUpdate 0x20, ready only
-      after the boss) beams the hero out the same way, then LevelComplete
-  - [ ] Play-test RETURN TO SHIP: after the boss fight, click it away from the circle. Expect
+- [x] Real level completion, ending the level from the game's rules: the client's RETURN TO SHIP
+      (PlayerStatusUpdate 0x20, ready only after the boss) beams the hero out (BeamOutModifier), then
+      `nGameSimulator.LevelComplete` and ChainGame 0 to the vote (waits for the boss fight's end;
+      `TEST_EXIT_OPEN` offers RETURN TO SHIP at once for testing, and is the only way out with
+      `DIRECTOR_ENCOUNTERS` off). LevelExitPoint's BeamOut circle opens only with `EXIT_CIRCLE` on
+      (evening play test of 2026-11-28)
+  - [x] Play-test RETURN TO SHIP (2026-11-28 evening: `new(32, 1)` arrived, `BEAMOUT player=0 object=3
+        modifier=299`, `LEVEL complete` 1 s later, the vote and the cash-out): after the boss fight, click it away from the circle. Expect
         `BEAMOUT player=0 ... modifier=<not 0>`, the beam-out on the hero, `UNDEPLOY`, then
         `LEVEL complete` 1 s later and the vote with medals. Watch that the click arrives at all
         (`OnPlayerStatusUpdate ... new(32, 1)`), whether the client hides the button by itself once the
@@ -372,8 +375,9 @@ each other, and attacks land where they are seen.
       LootCrystals (`nGameObject.DropObject`), FullClear, affixes
 - [ ] Check in play which objectives and medals the retail HUD showed, and whether the HUD medal moved
       during a level
-- [ ] `nEvent.Notify` is a no-op for every script (172 call it), so BeamOutModifier's exit effect and
-      many others do not show
+- [x] `nEvent.Notify` is a no-op for every script (172 call it), so BeamOutModifier's exit effect and
+      many others do not show (bound in C++ since the afternoon play test of 2026-11-28,
+      `game/notifyevent.cpp`)
 - [ ] Fix `template_ability_cone` dependents and the 23 failing scripts, or confirm the demo lacks their files
 
 Done when: a level can be completed through its boss, with objectives and medals tracked.
@@ -750,17 +754,20 @@ Sync, "still feels desynced, not smooth":
       refused, the first is used. The search margin is 15 m beyond the bounding-box query (INFERRED
       stand-in for 0x9fb180's physics box test). Unit test in `navigation_test.cpp`; no self-check runs a
       director wave
-- [x] RakNet send receipts are counted by packet: `[NET] receipts lost/acked: <packet>=lost/acked` once a
-      minute on stdout. Nothing is resent yet
+- [x] A `[NET] client=N ...` line per client once a minute from RakNet's statistics
+      (`raknet/netreport.*`, evening play test). The send-receipt counter first written here
+      (`[NET] receipts lost/acked`) could never print: RakNet 3.902 gives no receipt for
+      UNRELIABLE_WITH_ACK_RECEIPT. Nothing is resent yet
 - [x] `PLAYER left=1 clients=N` is traced when a client leaves; `scripts/npc_sync.py` stops reading there
       (`--after-exit` reads on)
 - [ ] NPC pursuit stop-go at the range edge: the client walks to each new partial goal and stands there.
       A smooth follow needs the partial goal to lead the walker every update (or an 0x400/0x001+target
       follow), and whether a 0x95 alone restarts an arrived remote creature is unconfirmed: check
       0x9ea1a0 / 0x539810 first (PLAN item "A walk after an object that has arrived starts again")
-- [ ] Resending a lost walker 0x91: read the `[NET]` lines first. If 0x91 losses show, resend the current
-      command plus 0x95 on ID_SND_RECEIPT_LOSS, or move walker 0x91s to RELIABLE_ORDERED on their own
-      ordering channel (not 0)
+- [ ] Resending a lost walker 0x91: ID_SND_RECEIPT_LOSS cannot work with RakNet 3.902 (no receipts for
+      unreliable sends). Either patch 3.902 to answer unreliable receipts from its datagram history,
+      or move walker 0x91s to RELIABLE_ORDERED / RELIABLE_SEQUENCED on their own ordering channel (not 0;
+      the client's RakNet takes channels < 32). The `[NET]` lines show only resends of reliable traffic
 - [ ] The owner's LDU for a hero's script Stop: check whether native code marks locomotion for
       replication after 0xa14d70; if not, send it to the owner only as ObjectPlayerMove
 - [ ] A pursuit retry held for busy (not cooldown) still stores target 0 and needs its chase to live
@@ -788,6 +795,184 @@ released its agent, which the sync track's end-every-cast pass did not), its `Co
 track's hit-picked death animation, not sent for a mob that runs nBehavior_Death. The sync track's
 retry-shape drop (`ACTION duplicate`) runs before the ability track's resend drop (`ACTION ignored`), so a
 resend that has the retry shape is traced as `duplicate ... cause=accepted`.
+
+### Evening play test (17:20-17:32, base3, level 1-1 finished)
+
+"tp kinda broken i dont think it even should be there". Screenshot: the boss arena just after "Horde
+defeated!", a large round ringed pad with a glowing centre, and to its left a cluster of yellow hexagons,
+thin blue vertical streaks and a pink chevron. Squad PC_LF_Mage (1), PC_EL_Tank (2, deployed first),
+PC_EL_Rogue (3); the boss horde's 4 waves and captain 582 were killed and RETURN TO SHIP ended the level.
+New since the afternoon: 19 Lua "attempt to compare nil with number" errors. Three tracks (tp, errors,
+session), merged on branch round3.
+
+The "tp", the level exit's beam-out circle:
+- [x] The "tp" was the exit's beam-out circle (BeamOutCircleEffect.Noun, warp_out_circle), put down at
+      941.0,672.3 when the boss died (`EXIT object=16 condition=BossDead`, CAST 378225108). It opened
+      only because Phylum answered LevelExitPoint's BossDead from the director's flag: the shipped
+      Condition_BossDead.lua is a constant false, Darkspore.exe evaluates conditions only through their
+      Lua (0xa33170 dispatches only to 0xa330c0, one entry at 0x102a2f4; RegisterCondition 0xa67e10 alone
+      fills the registry), and only 8 of the 24 campaign levels have the marker. New config key
+      `EXIT_CIRCLE`, false by default: the override is not installed (`Lua::SetExitOpensOnBossDeath`,
+      `ConditionRegistry::RemoveOverride`, `EngineConditions::Erase`) and `LevelExit::Update` does not
+      run, so no BeamOut and no circle. RETURN TO SHIP is the way out. INFERRED that the original never
+      opened the exit; counter-hint: the binary registers `nGameDirector.IsBossDead` (0xa05850), which
+      no shipped script calls. `EXIT_CIRCLE=true` brings the old circle back for comparison
+- [x] RETURN TO SHIP clicked while the deployed hero is dead or in reserve is kept, and honoured once a
+      living hero is deployed (`ReturnToShip::IsPending`). INFERRED, a deliberate deviation: the
+      game-server code in Darkspore.exe (0x9be450) requests BeamOutModifier on the deployed hero
+      whatever its state and keeps nothing; Phylum keeps the click because the client sends it only once
+      per level and what BeamOutModifier does to a corpse is not known
+- [x] LevelComplete is re-checked every update (`ReturnToShip::Update(livingHeroes)` from
+      `Instance::UpdateReturnToShip`): once a hero has beamed out and no player that has not beamed out
+      has a living hero deployed. A player whose hero dies or who leaves no longer holds the level open
+      (INFERRED, modelled on the circle, which waits only for living heroes)
+- [x] `TEST_EXIT_OPEN` now means "boss dead at start, RETURN TO SHIP offered"; the circle comes too only
+      with `EXIT_CIRCLE`
+- [x] Teleporter pads (comment only): the client builds every SecurityTeleporter and
+      BossSecurityTeleporter pad itself from the markerset (0x9d3720 mask 0x300, built by 0x9d5d40) at
+      the marker's scale, so the networked copy stays at scale 0; at scale 1 a second pad would be drawn
+      (INFERRED: no client merge by marker id was found)
+- [x] Self-checks `exit-stays-closed-after-boss`, `exit-circle-opens-when-switched-on` (replacing
+      `boss-death-opens-the-exit`) and `boss-defeat-return-to-ship-completes-the-level` (replacing
+      `boss-defeat-beams-out-and-completes-the-level`); the two default-path checks are wrong with the
+      fix out (tp3-srv0). Doctests in `levelend_test.cpp` (the kept click, the per-update re-check; they
+      use API new in this change, so the fail-before proof is the self-check run)
+- [ ] Why the circle "did nothing": not its 6 m radius. Phylum does not walk heroes, so a hero's server
+      position is the start of its last move command (server.cpp, `Instance::MoveObject`). The last
+      click aimed 1.6 m from the exit centre, and 1.2 s later the server still had the hero 11.4 m away.
+      This stale position affects every script that measures distance to heroes (trigger volumes,
+      teleporters, obelisks). Fix idea (INFERRED): walk a player's hero from the command stamp toward
+      movement.goalPosition at walk speed. See the Stage 2a item "Server-walked hero moves"
+- [ ] The yellow hexagons, the blue streaks and the pink chevron are not explained by any packet.
+      warp_out_circle decodes to one model, beam_down_column_short.bmdl (pale blue vertical streaks),
+      plus a sound, and no SG_shields; but the exit centre maps to the pad's centre, while the streaks
+      sit 10-25 m to its left, so they are probably not the circle either. The two ServerEvents sent near
+      the exit just before the screenshot (asset 2901457477 on the dead captain, 2563636399 on object 580)
+      are common throughout the level (96 and 50 sends), so not exit-specific; their names are not in the
+      registry lists. The large round pad is level art (LevelExitPoint has no network component; a
+      SpotLight marker sits above it) and stays
+- [ ] Multiplayer edge of the per-update re-check: a player whose deployed hero just died but who still
+      has living reserves (waiting for the AUTOSWAP or a revive) no longer holds the level open, so
+      LevelComplete can fire 1 s later. Consider counting a player with a living squad member or a
+      pending revive as still out there
+- [ ] `Instance::BeamOutAtLevelEnd` and `UpdateReturnToShip` call each other (bounded today: Request
+      clears the pending bit first and mPlayers does not change). Split out a beam-out helper and re-check
+      completion once after the loop
+- [ ] Server data lacks zelem_teleporter.ServerEventDef (SecurityTeleporter's active effect); not checked
+      further. NomadDrone objects (344, 345, 379, 583) spawn "at=0.0,0.0,0.0 by script" and wander near
+      the origin: worth a check of its own
+- [ ] Watch in the next play test: after the boss horde, the round pad (level art) stays, but no beam-out
+      column or glow at its centre, and in live.txt no `EXIT ... condition=BossDead`, no
+      `CAST ability=378225108` and no BEAMOUT before RETURN TO SHIP. RETURN TO SHIP appears about 2 s after
+      "Horde defeated!" (10 s or 5 s without the boss horde, 0x4e2740); the trace shows BEAMOUT, then
+      `LEVEL complete` about 1 s later. If the hexagons or the chevron are still there, take a screenshot
+      of the same spot on arrival in the boss arena, before the boss (level art or a render problem; also
+      try with the DOF option off). Optional: `EXIT_CIRCLE=true` with `TEST_EXIT_OPEN=true` shows the
+      circle at the level's start
+
+Errors, the 19 "attempt to compare nil with number": all from PC_EL_Tank's Plasma Sentinel
+(PlasmaSentinelActive, ability 2664879357), one per hit while it was up. Its HandleEvent makes its hit
+counter only when GetPrivateTable gives nil, and the server's `nThreadData.GetPrivateTable()` always made
+an empty table (since 2026-11-06). The ability summoned no pets, sent no rocks effect and kept its shield
+the full 10 s. Not a base3 regression: the afternoon squad had no PC_EL_Tank. "cast=12" in the EVENT line
+was the session's 12th cast, not modifier 12 (the BossSecurityTeleporter passive).
+- [x] `GetPrivateTable(name)` follows 0x9ff350 for casts, modifiers, behaviours, loose threads and
+      objectives: the owner's table, nil until `CreatePrivateTable` (0x9ff2b0, a new table each call).
+      `RequestModifierParams` keeps its fill and a `{}` fallback (INFERRED: the client leaves it nil,
+      0xa65540, but modifier_knockbackwithimmunity reads `.dirX` unchecked). SetInt/GetInt,
+      SetFloat/GetFloat and SetGUID/GetGUID keep their values in `owner.threadValues`, apart from the
+      private table (the client's numbered slots at thread context +0xe0). The objectives' own override
+      (`privateTableUntilCreated`) is gone. Risk check on the bytecode string constants: no shipped
+      script indexes the table without ever making it (unluac drops some CreatePrivateTable calls)
+- [x] EVENT lines name their script and agent (`cast=N ability=X agent=A`, `modifier=N guid=G agent=A`);
+      CAST lines get ` id=N` after object=
+- [x] Self-checks `cast-private-table-nil-until-created`, `modifier-private-table-nil-until-created`,
+      `hit-counter-creates-its-table-once`, `plasma-sentinel-active-spawns-pets` (the real script: 2 pets,
+      2 rocks effects, the shield off at the 2nd hit, no ERROR) and `event-trace-names-its-script`, all
+      wrong at base3
+- [ ] INFERRED, open: an unset GetInt/GetFloat/GetGUID slot reads nil here, where the client reads 0 past
+      the end of its slot array; the slot count is unbounded here and what fills a cast's slots
+      (instance+0x168) is not traced. A named table nobody made can read a shared global through
+      __index in the client; here it is nil. Child threads share the parent's owner here, while the
+      client gives each its own env that falls back to the parent's through __index (0x8ef2c0)
+- [ ] Watch: several shipped modifiers create their table in Tick and index it unguarded in HandleEvent
+      or Deactivate (zelemboss_passive, the 1-1 boss; cryosboss_passive, nocturnaspecialmunch,
+      nomadbiospecialtwo/three_passive, modifier_gravitystorm, the Lightning/VoodooTempest and
+      NocturnaSpecialDrift passives, the Terrify debuffs). The first Tick comes one update after Activate,
+      so an event in that window now raises "attempt to index a nil value". Check live.txt for those
+      errors (AI on) before adding any guard, and compare the client's Activate -> Tick delay
+- [ ] Watch in the next play test: with PC_EL_Tank cast Plasma Sentinel (third ability) and take hits:
+      two pets (`MODIFIER started guid=2514276441`), the rocks effect (`SERVEREVENT asset=3824519493`)
+      twice, the shield dropping at the 2nd hit, no "attempt to compare nil" ERROR; no new "attempt to
+      index" errors from boss scripts (Scaldron twin laser, turret laser sweep) or captain affixes
+
+Session sweep. What base3 got right: no casts, moves, repairs or revives from corpses, one death
+animation per death, corpses fade at +10 s (143 of 146); the cash-out (DNA 50, xp 2410500 before and
+after, 4 LootRigblock items, the block whole); 1592 SERVEREVENTs, all with existing assets, none at 0,0,0
+(the 12 `to=dropped` are template_ability_cone checking 'hitEffect' while the template sets 'hitEvent',
+game data); missing.txt a subset of the afternoon's; no server hitch (one-step gaps 50 or 51 ms only);
+all 96 hero ObjectTeleports legitimate (23 swaps, 48 NPC Blinks, 21 LightningRogueActive, 4 pads), and
+the player's own move or stop no longer echoed (66 -> 0); retry dedupe fired 12 times, each correctly.
+- [x] Missed shots stuck at their range end for ever: the last step left a rest of a few 1e-6 m about a
+      third of the time, the script never reached its miss and a hero walking onto the spot was hit,
+      credited to the dead shooter (390 +20.9 s, 400 +46.2 s, 428 +10.7 s past range). Range left at or
+      below 1e-3 m counts as spent (`projectilerange.*`, INFERRED size) in `Locomotion::Projectile` and
+      WaitForProjectile's resume test. Unit test: 189 of 400 shots stuck before, 0 after
+- [x] Effect indexes stay in the client's 1..16 (0x506d90; 17..20 are the client's own). With all 16
+      held, the oldest copy of an effect held more than once goes first (SecurityTeleporter's script
+      leaks one powerdown per lock), else the oldest copy (INFERRED); its remove (hardStop) goes before
+      the new add, and each eviction is traced `EFFECT evicted object= index= effect= for=`. A script
+      still holding an evicted handle would remove the new copy at that index (the client knows only the
+      index). The remove and add both go unreliable, relying on in-order delivery
+- [x] `[NET] client=N ...` once a minute from RakNet statistics (`raknet/netreport.*`): RakNet 3.902 gives
+      no receipt for UNRELIABLE_WITH_ACK_RECEIPT, so the afternoon's counter could never print, and each
+      such send stranded one InternalPacket. Unreliable sends go UNRELIABLE (same bytes on the wire).
+      `resent=` is approximate (INFERRED: split unreliable messages are resent as reliable, SendBroadcast
+      is not counted per client); `resentOfAll=` is its lower bound
+- [x] The cash-out is traced: one `CASHOUT player=N ... digest=0x...` line per player, read back from the
+      bytes, and `[CASHOUT] sent client=N bytes=714 digest=0x...` in server.log
+- [x] A hero's teleport is traced (`TELEPORT ... cause=TeleportObject`). Self-check
+      `hero-teleport-is-traced`
+- [x] A pursuit retry after the player's own move was answered "chase ended" (17:30:53.9, sync 210, the
+      Rogue did not swing). A move or stop now only marks the chase (`CastPursuit::EndByMove`): a retry for
+      its sync still casts. INFERRED: how long the marked chase lasts (a newer request, a swap, type 2 for
+      the sync, or the 8 s timeout, itself a server choice), the no-slack choice, and the stop (type 4)
+      case, assumed by analogy with the move. Self-check `move-keeps-chase-for-retry`
+- [x] Spawn overlap: a director spawn takes the point itself when it is clear (0x9fb180, 0x9fe7d0), else
+      the candidate with the most room (INFERRED). Horde members keep the +-2 m draw, are put on the mesh
+      and drawn again (up to 8 tries) while they would stand on a live creature or an earlier member; a try
+      the mesh puts on another island than the spawner's is refused (INFERRED); all refused: the spawner
+- [ ] Reviving a fading corpse: a repair can finish 4.9 s into a corpse's 5 s fade, and the revived NPC
+      fades at once at its next death. Retail does the same (0x9e5640 zeroes +0x38 only, never the
+      fading flag +0x34); not changed
+- [ ] WaitForProjectile ignores the homingTargetValidator (the homing mover 0xa30450 calls it each tick);
+      also check its resume values against 0xa08a50 (hit id, a bool, x, y, z as three values, remaining)
+- [ ] Pets re-send 0x400 every 200 ms while trailing a walking hero (19 pets made about 335 0x91 and 705
+      0x95). Fix idea (INFERRED): no new command for a follow of the same kind after a walk merely ended;
+      the 0x95 stream must stay
+- [ ] NPC stop-go at range, measured per pursuing NPC (a walk end and a new walk within 1 s): 19 over 13
+      NPCs (afternoon 17 over 12). A follow command would not help: the client walks remote creatures
+      only to the 0x95 partial goal
+- [ ] A move in a basic's cooldown tail: RejectPendingBasicAttack answers a held request type 2, where the
+      client would keep it and swing after the move (same root as the chase fix)
+- [ ] The marked chase of a hero that dies lives until the timeout or the next request (no death path
+      forgets it); castpursuit.h's "or a death" end condition is not in the code
+- [ ] Pre-existing (upstream 2022 "Stuff" commit): decompiled fragments with Ghidra auto-labels in
+      locomotion.cpp (~94 lines), luafunctions.cpp (~48), server.cpp, client.h and heroaction.h break the
+      repo rule; they want a separate cleanup commit
+- [ ] Watch in the next play test: server.log `[NET] client=` once a minute (read `resent=` next to
+      `resentOfAll=`) and `[CASHOUT] sent` with the CASHOUT trace's digest; live.txt no COMBAT from a
+      shooter dead longer than its shot's flight, ineffective_common_small (3805399841) at each missed
+      shot's range end, no effect index above 16 and any `EFFECT evicted` line, no `cause=chase ended`
+      right after a move, TELEPORT lines for heroes, no two director or horde spawns closer than their
+      footprints
+
+Merge notes: the three tracks touched different code; the only shared files were modifiercheck.cpp,
+levelscriptapi.cpp, instance.h and instancelevel.cpp, which merged without conflicts. The errors track
+removed the objectives' private-table override from levelscriptapi.cpp, where the tp track moved the
+BossDead override into `Lua::SetExitOpensOnBossDeath`; both are kept. docs/objectives.md, docs/director.md
+and the level-end lines above were reworded for `EXIT_CIRCLE` and the nil-until-created private table at
+the merge.
 
 ## Server health
 

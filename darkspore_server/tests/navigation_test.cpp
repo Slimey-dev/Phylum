@@ -334,7 +334,7 @@ TEST_CASE("a director spawn passes over a try on top of a live creature") {
 	size_t next = 0;
 	const auto unit = [&] { return next < draws.size() ? draws[next++] : 0.5f; };
 	const glm::vec3 occupied(1.5f, 0.5f, 0.f);
-	const auto isFree = [&](const glm::vec3& at) { return glm::distance(glm::vec2(at), glm::vec2(occupied)) >= 2.f; };
+	const auto isFree = [&](const glm::vec3& at) { return glm::distance(glm::vec2(at), glm::vec2(occupied)) - 2.f; };
 
 	// The first try lands on the creature at 1.5, 0.5; the next one, 2 m further, does not.
 	draws = { 0.1f, 0.0f, 0.3f, 0.0f };
@@ -343,14 +343,14 @@ TEST_CASE("a director spawn passes over a try on top of a live creature") {
 	CHECK(beside.x == doctest::Approx(3.5f));
 	CHECK(beside.y == doctest::Approx(0.5f));
 
-	// Every try on it: the first reachable one, not the bare point.
+	// Every try taken and the point too: the one with the most room, the point on a tie.
 	next = 0;
 	draws.assign(16, 0.f);
 	draws[0] = 0.1f;
 	const auto crowded = Game::ScatterSpawn(mesh, 0, { 0.5f, 0.5f, 0 }, Game::spawnScatter, unit,
-		[](const glm::vec3&) { return false; });
+		[](const glm::vec3&) { return -1.f; });
 	CHECK(next == 16);
-	CHECK(crowded.x == doctest::Approx(1.5f));
+	CHECK(crowded.x == doctest::Approx(0.5f));
 
 	// Without the test, the first reachable try as before.
 	next = 0;
@@ -368,7 +368,7 @@ TEST_CASE("a director wave's spawns from neighbouring points do not stack") {
 	std::vector<Game::SpawnFootprint> wave;
 	const auto place = [&](const glm::vec3& point, float radius) {
 		const auto placed = Game::ScatterSpawn(mesh, 0, point, Game::spawnScatter, unit,
-			[&](const glm::vec3& at) { return Game::IsClearOf(at, radius, wave); });
+			[&](const glm::vec3& at) { return Game::SpawnClearance(at, radius, wave); });
 		wave.push_back({ placed, radius });
 		return placed;
 	};
@@ -385,4 +385,134 @@ TEST_CASE("a director wave's spawns from neighbouring points do not stack") {
 
 	CHECK(Game::IsClearOf({ 0, 0, 5 }, 1.f, { { { 2.f, 0, 0 }, 1.f } }));
 	CHECK_FALSE(Game::IsClearOf({ 0, 0, 5 }, 1.f, { { { 1.9f, 0, 0 }, 1.f } }));
+}
+
+TEST_CASE("a director spawn with no clear try goes on its point when that is clear, else where there is most room") {
+	const auto mesh = WallMesh();
+	std::vector<float> draws;
+	size_t next = 0;
+	const auto unit = [&] { return next < draws.size() ? draws[next++] : 0.5f; };
+	const glm::vec3 point(0.5f, 0.5f, 0.f);
+
+	// Two creatures of radius 1 stand on the first try's line (wander point 73: Reparatrons 111 and 112
+	// 0.45 m apart). Every try lands at x 1.5 or 2.5 on y 0.5; the point is clear of both.
+	const std::vector<Game::SpawnFootprint> standing = { { { 1.5f, 0.5f, 0 }, 1.f }, { { 2.5f, 0.5f, 0 }, 1.f } };
+	const auto room = [&](const glm::vec3& at) { return Game::SpawnClearance(at, 1.f, standing); };
+	draws.assign(16, 0.f);
+	for (size_t i = 0; i < 16; i += 2) {
+		draws[i] = (i % 4) ? 0.2f : 0.1f;
+	}
+	const auto onPoint = Game::ScatterSpawn(mesh, 0, point, Game::spawnScatter, unit, [&](const glm::vec3& at) {
+		return glm::distance(glm::vec2(at), glm::vec2(point)) < 0.01f ? 0.5f : room(at);
+	});
+	CHECK(next == 16);
+	CHECK(onPoint.x == doctest::Approx(0.5f));
+
+	// The point taken as well (by a creature right on it): the try with the most room.
+	const std::vector<Game::SpawnFootprint> packed = { { { 0.5f, 0.5f, 0 }, 1.f }, { { 1.5f, 0.5f, 0 }, 1.f } };
+	next = 0;
+	const auto roomy = Game::ScatterSpawn(mesh, 0, point, Game::spawnScatter, unit,
+		[&](const glm::vec3& at) { return Game::SpawnClearance(at, 1.f, packed); });
+	CHECK(roomy.x == doctest::Approx(2.5f));
+
+	CHECK(Game::SpawnClearance({ 0, 0, 5 }, 1.f, { { { 3.f, 0, 0 }, 1.f } }) == doctest::Approx(1.f));
+	CHECK(Game::SpawnClearance({ 0, 0, 5 }, 1.f, { { { 1.5f, 0, 0 }, 1.f } }) == doctest::Approx(-0.5f));
+	CHECK(Game::SpawnClearance({ 0, 0, 0 }, 1.f, {}) > 1e6f);
+}
+
+TEST_CASE("horde members sharing a spawner do not stack, and an uncrowded wave draws as before") {
+	std::vector<float> draws;
+	size_t next = 0;
+	const auto unit = [&] { return next < draws.size() ? draws[next++] : 0.5f; };
+	const glm::vec3 spawner(100.f, 100.f, 0.f);
+
+	// Members 0 and 4 of a wave of 5 over 4 spawners (objects 555 and 559, 1.36 m apart): the second's
+	// first try lands on the first, its next one is clear.
+	std::vector<Game::SpawnFootprint> wave;
+	const auto place = [&](float radius) {
+		const auto placed = Game::HordeSpawn(nullptr, 0, spawner, 2.f, unit,
+			[&](const glm::vec3& at) { return Game::SpawnClearance(at, radius, wave); });
+		wave.push_back({ placed, radius });
+		return placed;
+	};
+	draws = { 0.5f, 0.5f, 0.6f, 0.6f, 0.0f, 0.0f };
+	const auto first = place(1.06f);
+	CHECK(next == 2);
+	CHECK(first == spawner);
+	const auto second = place(1.06f);
+	CHECK(next == 6);
+	CHECK(glm::distance(glm::vec2(first), glm::vec2(second)) >= 2.12f);
+
+	// No test: one try, the same two draws as before.
+	next = 0;
+	draws = { 1.f, 0.f };
+	const auto plain = Game::HordeSpawn(nullptr, 0, spawner, 2.f, unit);
+	CHECK(next == 2);
+	CHECK(plain == glm::vec3(102.f, 98.f, 0.f));
+
+	// Never clear: the try with the most room.
+	next = 0;
+	draws.assign(2 * Game::spawnScatterTries, 0.5f);
+	draws[2] = draws[3] = 1.f;
+	const std::vector<Game::SpawnFootprint> big = { { spawner, 5.f } };
+	const auto crowded = Game::HordeSpawn(nullptr, 0, spawner, 2.f, unit,
+		[&](const glm::vec3& at) { return Game::SpawnClearance(at, 1.f, big); });
+	CHECK(next == 2 * Game::spawnScatterTries);
+	CHECK(glm::distance(glm::vec2(crowded), glm::vec2(spawner)) > 2.f);
+}
+
+TEST_CASE("a horde try the mesh puts on another island is refused") {
+	const auto mesh = WallMesh();
+	std::vector<float> draws;
+	size_t next = 0;
+	const auto unit = [&] { return next < draws.size() ? draws[next++] : 0.5f; };
+
+	// Layer 1: islands at 0..4 and 100..104. The first try (+99 m) lands on the far one, the next on the
+	// spawner.
+	const glm::vec3 spawner(3.f, 1.f, 0.f);
+	draws = { 1.f, 0.5f, 0.5f, 0.5f };
+	const auto placed = Game::HordeSpawn(&mesh, 1, spawner, 99.f, unit);
+	CHECK(next == 4);
+	CHECK(placed.x < 10.f);
+	CHECK(OnMesh(mesh, placed, 1));
+
+	// Every try on the far island: the spawner itself.
+	next = 0;
+	draws.assign(2 * Game::spawnScatterTries, 1.f);
+	for (size_t i = 1; i < draws.size(); i += 2) {
+		draws[i] = 0.5f;
+	}
+	CHECK(Game::HordeSpawn(&mesh, 1, spawner, 99.f, unit) == spawner);
+
+	// A try on the spawner's own island is put on the mesh and kept.
+	next = 0;
+	draws = { 0.5f, 0.5f };
+	const auto near = Game::HordeSpawn(&mesh, 1, spawner, 2.f, unit);
+	CHECK(next == 2);
+	CHECK(OnMesh(mesh, near, 1));
+}
+
+TEST_CASE("a horde spawner off the mesh puts a try on it only when the mesh is near") {
+	const auto mesh = WallMesh();
+	std::vector<float> draws;
+	size_t next = 0;
+	const auto unit = [&] { return next < draws.size() ? draws[next++] : 0.5f; };
+
+	// Layer 1's islands are 0..4 and 100..104. A spawner at x=50 is off the mesh: a try drawn there
+	// (no scatter) is 46 m from the nearest polygon and stays where it was drawn.
+	const glm::vec3 farOff(50.f, 2.f, 0.f);
+	REQUIRE_FALSE(mesh.Locate(farOff, 1, NavMesh::defaultProjectDistance).has_value());
+	draws = { 0.5f, 0.5f };
+	CHECK(Game::HordeSpawn(&mesh, 1, farOff, 10.f, unit) == farOff);
+
+	// A spawner at x=20 is off the mesh too, but a try drawn 8 m nearer the island (x=12) is within
+	// defaultProjectDistance of it and is put on the mesh.
+	const glm::vec3 nearOff(20.f, 2.f, 0.f);
+	REQUIRE_FALSE(mesh.Locate(nearOff, 1, NavMesh::defaultProjectDistance).has_value());
+	next = 0;
+	draws = { 0.1f, 0.5f };
+	const auto placed = Game::HordeSpawn(&mesh, 1, nearOff, 10.f, unit);
+	CHECK(next == 2);
+	CHECK(OnMesh(mesh, placed, 1));
+	CHECK(placed.x < 5.f);
 }

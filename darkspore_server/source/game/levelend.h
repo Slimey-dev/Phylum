@@ -45,33 +45,49 @@ namespace Game {
 
 	// ReturnToShip
 	// The client's RETURN TO SHIP button (HUD_BeamOut.swf, PlayerStatusUpdate 0x20 via 0x4e4f80, sent
-	// once per level and offered only once mbBossComplete has held, 0x4e2740) does to the player's hero
-	// what the exit's BeamOut does in its circle: BeamOutModifier, then LevelComplete beamOutTime later
-	// (ability_beamout.lua). INFERRED: as the circle waits for every living hero, the level completes
-	// once each player with a living hero has beamed out.
+	// once per level, game+0x3da8, and offered only once mbBossComplete has held, 0x4e2740) is the way
+	// out of a won level: BeamOutModifier on the player's hero, then LevelComplete beamOutTime later
+	// (ability_beamout.lua). The game-server code in Darkspore.exe (0x9be5e0 -> 0x9be450) requests
+	// BeamOutModifier on whatever hero is deployed, alive or not, and keeps nothing.
+	// INFERRED, Phylum's own rules: a click while the player's hero is dead or in reserve is kept and
+	// honoured once a living hero is deployed (the client does not send it again, and what
+	// BeamOutModifier does to a corpse is not known); and as the exit's circle waits only for living
+	// heroes, the level completes once no player that has not beamed out has a living hero deployed.
 	class ReturnToShip {
 		public:
 			// ability_beamout.lua's beamOutTime: from BeamOutModifier to LevelComplete.
 			static constexpr uint64_t completeDelayMs = 1000;
 
 			// Answers whether this player's hero beams out now: the boss dead, the level still being
-			// played, a living hero in the world, and not already.
+			// played, a living hero in the world, and not already. A click with the boss dead and the
+			// level on but no living hero is kept (IsPending) for a later call.
 			bool Request(uint8_t player, bool bossDead, bool playing, bool heroAlive) {
-				if (!bossDead || !playing || !heroAlive || HasBeamedOut(player)) {
+				if (!bossDead || !playing || HasBeamedOut(player)) {
 					return false;
 				}
-				mBeamedOut |= 1u << (player & 31);
+				if (!heroAlive) {
+					mPending |= Bit(player);
+					return false;
+				}
+				mPending &= ~Bit(player);
+				mBeamedOut |= Bit(player);
 				return true;
 			}
 
-			bool HasBeamedOut(uint8_t player) const { return (mBeamedOut >> (player & 31)) & 1; }
+			bool HasBeamedOut(uint8_t player) const { return (mBeamedOut & Bit(player)) != 0; }
+			bool AnyBeamedOut() const { return mBeamedOut != 0; }
+			// A click made while the player had no living hero, not yet honoured.
+			bool IsPending(uint8_t player) const { return (mPending & Bit(player)) != 0; }
 
-			// After a hero beamed out: once no other player has a living hero still out there,
-			// LevelComplete is due completeDelayMs later.
-			void OnBeamedOut(bool othersStillOut, uint64_t nowMs) {
-				if (!othersStillOut && mCompleteAtMs == 0) {
-					mCompleteAtMs = nowMs + completeDelayMs;
+			// After a beam-out and on each later update, with a bit (Bit) for each player that has a
+			// living hero deployed: once a hero has beamed out and no player that has not still has a
+			// living hero out there, LevelComplete is due completeDelayMs later. Once.
+			void Update(uint32_t livingHeroes, uint64_t nowMs) {
+				if (mBeamedOut == 0 || mScheduled || (livingHeroes & ~mBeamedOut) != 0) {
+					return;
 				}
+				mScheduled = true;
+				mCompleteAtMs = nowMs + completeDelayMs;
 			}
 
 			// Answers true once, when LevelComplete is due.
@@ -83,9 +99,13 @@ namespace Game {
 				return true;
 			}
 
+			static uint32_t Bit(uint8_t player) { return 1u << (player & 31); }
+
 		private:
 			uint32_t mBeamedOut = 0;
+			uint32_t mPending = 0;
 			uint64_t mCompleteAtMs = 0;
+			bool mScheduled = false;
 	};
 
 	// LevelOutcome
@@ -98,9 +118,10 @@ namespace Game {
 	};
 
 	// LevelEnd
-	// How the level ends, once: completed by the exit's LevelComplete, or failed when no player has a
-	// hero alive. A failure waits a moment for the last death to play out (INFERRED, about 2-3 s: what
-	// the original waited is not known); a hero brought back meanwhile calls it off.
+	// How the level ends, once: completed by LevelComplete (RETURN TO SHIP, or the exit's circle with
+	// EXIT_CIRCLE on), or failed when no player has a hero alive. A failure waits a moment for the
+	// last death to play out (INFERRED, about 2-3 s: what the original waited is not known); a hero
+	// brought back meanwhile calls it off.
 	class LevelEnd {
 		public:
 			static constexpr uint64_t wipeDelayMs = 2500;

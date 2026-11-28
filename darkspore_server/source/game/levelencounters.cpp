@@ -9,6 +9,8 @@
 #include "enginemodifier.h"
 #include "instance.h"
 #include "lua.h"
+#include "navigation.h"
+#include "navmesh.h"
 #include "noun.h"
 #include "object.h"
 #include "objectmanager.h"
@@ -471,11 +473,18 @@ namespace Game {
 				*mDirector.random, mDirector.assetMinions);
 		}
 
+		// Each member clear of the live creatures and of the wave's earlier ones (HordeSpawn): with more
+		// members than spawners two share a point, 2 m of scatter apart at most.
+		const auto* mesh = mGame.GetNavMesh();
+		std::vector<SpawnFootprint> wave;
 		for (size_t i = 0; i < nouns.size(); ++i) {
-			glm::vec3 position = points[i % points.size()];
-			const float x = (mDirector.random->Unit() * 2.f - 1.f) * directorSpawnScatter;
-			const float y = (mDirector.random->Unit() * 2.f - 1.f) * directorSpawnScatter;
-			position += glm::vec3(x, y, 0.f);
+			const auto data = NounDatabase::Instance().Get(nouns[i]);
+			const float radius = data ? Object::GetNounFootprintRadius(*data) : 0.f;
+			const uint32_t layer = mesh ? mesh->LayerForRadius(radius) : 0;
+			const auto position = HordeSpawn(mesh, layer, points[i % points.size()], directorSpawnScatter,
+				[this] { return mDirector.random->Unit(); },
+				[this, radius, &wave](const glm::vec3& at) { return mGame.SpawnRoom(at, radius, wave); });
+			wave.push_back({ position, radius });
 
 			const auto object = mGame.SpawnCreature(nouns[i], position, glm::quat(1.f, 0.f, 0.f, 0.f));
 			if (!object) {

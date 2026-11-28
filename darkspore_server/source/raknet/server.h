@@ -5,7 +5,7 @@
 // #define PACKET_LOGGING
 
 // Include
-#include "sendreceipts.h"
+#include "netreport.h"
 #include "predefined.h"
 #include "types.h"
 #include "client.h"
@@ -128,7 +128,7 @@ namespace RakNet {
 	// How the level's one-shot state goes: what is sent once and never again (ChainGame, the objective
 	// list and its medals, DirectorState, the chain vote and cash-out, a hero's deploy, an object's create
 	// and delete, a graphics state, a door opening, the DebugPing the server's state changes wait on), so
-	// that one lost datagram left the client stuck: ID_SND_RECEIPT_LOSS is not acted on. Ordered on
+	// that one lost datagram left the client stuck (RakNet 3.902 reports no loss of an unreliable send). Ordered on
 	// channel 0 with ActionCommandResponse, so these keep their order among themselves: a create before
 	// the deploy, DirectorState's boss or the delete that names its object, ObjectivesComplete before
 	// ChainGame 0. Against the unreliable packets nothing changes while nothing is lost: RakNet sends
@@ -172,7 +172,7 @@ namespace RakNet {
 
 			// reliability: how RakNet sends it. Unreliable unless a lost packet would leave the client stuck
 			// (ActionCommandResponse, StateReliability).
-			void Send(BitStream& stream, const ClientPtr& client, PacketReliability reliability = UNRELIABLE_WITH_ACK_RECEIPT);
+			void Send(BitStream& stream, const ClientPtr& client, PacketReliability reliability = UNRELIABLE);
 
 			// Connects one client with no network and reports what would be sent to it, for checks.
 			using PacketObserver = std::function<void(std::string_view)>;
@@ -211,6 +211,7 @@ namespace RakNet {
 			// date; false while it still waits.
 			bool AnswerPendingIfReady(const ClientPtr& client, bool squad);
 			void UpdatePendingBasicAttacks();
+			void ReportNet();
 			// The cast of an accepted request let go of the hero: type 4, and its busy window ends.
 			void ReleaseHeroRequest(const ClientPtr& client, uint32_t objectId, uint8_t sync, const std::string& cause);
 			// A pickup or a touch (types 9 and 11), which the client predicts as a request with predictedId
@@ -239,7 +240,7 @@ namespace RakNet {
 			void SendLabsPlayerUpdate(const ClientPtr& client, const Game::PlayerPtr& player);
 
 			void SendObjectCreate(const ClientPtr& client, const Game::ObjectPtr& object);
-			void SendObjectUpdate(const ClientPtr& client, const Game::ObjectPtr& object, PacketReliability reliability = UNRELIABLE_WITH_ACK_RECEIPT);
+			void SendObjectUpdate(const ClientPtr& client, const Game::ObjectPtr& object, PacketReliability reliability = UNRELIABLE);
 			void SendObjectDelete(const ClientPtr& client, const Game::ObjectPtr& object);
 			void SendObjectDelete(const ClientPtr& client, const std::vector<Game::ObjectPtr>& objects);
 
@@ -314,8 +315,8 @@ namespace RakNet {
 			PacketObserver mPacketObserver;
 			PacketBytesObserver mPacketBytesObserver;
 			PacketReliabilityObserver mPacketReliabilityObserver;
-			// What became of the unreliable sends (ID_SND_RECEIPT_ACKED / ID_SND_RECEIPT_LOSS), by packet.
-			SendReceipts mReceipts;
+			// The "[NET]" line a minute per client, from RakNet's statistics (receipts are not requested).
+			NetReport mNetReport;
 
 			// When the chain vote's countdown ends, on the game clock (SendChainVoteMessages subtype 1).
 			uint64_t mVoteDeadlineMs = 0;

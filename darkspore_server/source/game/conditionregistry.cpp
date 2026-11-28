@@ -64,6 +64,10 @@ namespace Game {
 		mOverrides.Set(utils::hash_id(name), std::move(condition));
 	}
 
+	void ConditionRegistry::RemoveOverride(const std::string& name) {
+		mOverrides.Erase(utils::hash_id(name));
+	}
+
 	size_t ConditionRegistry::Size() const {
 		return mConditions.size();
 	}

@@ -140,6 +140,9 @@ namespace {
 
 		-- A thread started by an ability belongs to the same cast. One started by a
 		-- modifier also ends with it (modifier_cryosboss_passive's spawner waits forever).
+		-- INFERRED: the child shares its parent's private table and thread values (nThreadData's
+		-- dataOwner is the cast), where the client gives each private thread an environment of its own
+		-- (0x8ef2c0).
 		function nThread.CreateThreadForObject(id, callback, ...)
 			local cast = currentCast()
 			nThread.Create(id, function(...)
@@ -170,7 +173,8 @@ namespace {
 				local c = cursorPosition or p
 				return string.format(" at=%.1f,%.1f,%.1f cursor=%.1f,%.1f,%.1f target=%d", p.x, p.y, p.z, c.x, c.y, c.z, targetId)
 			end)
-			ScriptTrace("CAST ability=" .. tostring(ability.id) .. " object=" .. tostring(id) .. (ok and at or ""))
+			-- id= is the cast's instance number, which EVENT lines name as cast=.
+			ScriptTrace("CAST ability=" .. tostring(ability.id) .. " object=" .. tostring(id) .. " id=" .. nextInstanceId .. (ok and at or ""))
 			-- Each ability walks its own animation sequence: one object's abilities have sequences
 			-- of different lengths, so a shared step would run past a shorter one.
 			local steps = ability.animationSequence and #ability.animationSequence or 0
@@ -192,6 +196,8 @@ namespace {
 				rank = ScriptRankOf(rank),
 				sequenceIndex = step,
 				instanceId = nextInstanceId,
+				-- The caster's id, kept for the trace: the object can be gone by the time it is read.
+				objectId = id,
 				startTime = nGameSimulator.GetGameTime(),
 				-- The request's sync byte (native instance+0x138): the gate of its animation, and the
 				-- release sent when the cast lets go of the hero (Lua::ReturnThreadToPool, ReleaseAgent).
@@ -465,8 +471,16 @@ namespace {
 			looseData[thread] = nil
 		end
 
-		-- A name gives a separate table. The engine fills "RequestModifierParams" with the table a
-		-- modifier was requested with (RequestModifier's sixth argument: the knockback's direction).
+		-- As the client's: the private table is nil until the script creates it. GetPrivateTable (0x9ff350)
+		-- only reads the thread's private globals at the key "_PRIVATETHREADTABLE", or at the name it is
+		-- given, and makes nothing; CreatePrivateTable (0x9ff2b0) makes a new table there each time it is
+		-- called. Scripts count on the nil: PlasmaSentinelActive's HandleEvent creates its table and sets
+		-- modifierCount = 0 only when it finds none. The owner is the cast's, modifier's or behavior's
+		-- context, which lives as long as that run, as the client's instance thread does (0x9deca0 runs a
+		-- handler on it, and nothing renews its globals between Activate, Tick and HandleEvent).
+		-- In the client a named table is a plain global of that thread, so an unmade name could read a
+		-- shared global through the thread's __index; here an unmade name gives nil (INFERRED that no
+		-- shipped script reads one before making it).
 		local function namedTables(owner)
 			owner.namedTables = owner.namedTables or {}
 			return owner.namedTables
@@ -486,27 +500,40 @@ namespace {
 			local owner = dataOwner()
 			if name ~= nil then
 				local tables = namedTables(owner)
+				-- RequestModifier sets "RequestModifierParams" on the modifier's thread when its sixth
+				-- argument is a table (0xa65540): the knockback's direction. Without one the client leaves
+				-- it nil; this gives an empty table then, because modifier_knockbackwithimmunity reads
+				-- .dirX unchecked (INFERRED: that the client never runs it without the table).
 				if tables[name] == nil and name == "RequestModifierParams" then
 					local params = owner.properties and owner.properties[1]
-					tables[name] = type(params) == "table" and params or nil
+					tables[name] = type(params) == "table" and params or {}
 				end
-				tables[name] = tables[name] or {}
 				return tables[name]
 			end
-			owner.privateTable = owner.privateTable or {}
 			return owner.privateTable
 		end
 
+		-- SetInt/GetInt, SetFloat/GetFloat and SetGUID/GetGUID (0x9ff100, 0x9ff080, 0x9ff230, 0x9ff1a0,
+		-- 0x9fefd0, 0x9fef50) keep numbered values in the instance's own slots (thread context +0xe0), never in
+		-- the private table, so they keep theirs apart and setting one makes no private table.
+		-- INFERRED: an unset value reads nil here, where the client reads 0 past the end of its slot array
+		-- (and what fills a cast's in-range slots, instance+0x168, is not traced); the slots have no bound here.
+		local function threadValues(owner)
+			owner.threadValues = owner.threadValues or {}
+			return owner.threadValues
+		end
+
 		local function setData(key, value)
-			nThreadData.GetPrivateTable()[key] = value
+			threadValues(dataOwner())[key] = value
 		end
 
 		-- In a modifier, a number nobody set is the value its RequestModifier passed, numbered from 0
 		-- like GetFloatProperty (Shadow Ravager's vulnerability reads the hit's damage as GetFloat(0)).
 		local function getData(key)
-			local value = nThreadData.GetPrivateTable()[key]
+			local owner = dataOwner()
+			local value = threadValues(owner)[key]
 			if value == nil and type(key) == "number" then
-				local properties = dataOwner().properties
+				local properties = owner.properties
 				local passed = properties and properties[key + 1]
 				value = type(passed) == "number" and passed or nil
 			end
@@ -1155,7 +1182,14 @@ namespace {
 			-- named one (a script that has only that one hears nothing, as in the client).
 			local handler = script.hasHandleEvent ~= false and script[nAbilityFns.HandleEvent] or nil
 			if handler then
-				local who = context.modifierId and (" modifier=" .. context.modifierId) or (" cast=" .. tostring(context.instanceId))
+				-- Cast instance numbers and modifier ids are counted apart and can be equal, so the line
+				-- names the script and the agent too: cast=N is the CAST line with id=N.
+				local who
+				if context.modifierId then
+					who = " modifier=" .. context.modifierId .. " guid=" .. tostring(context.guid) .. " agent=" .. tostring(context.agentId)
+				else
+					who = " cast=" .. tostring(context.instanceId) .. " ability=" .. tostring(script.id) .. " agent=" .. tostring(context.objectId)
+				end
 				ScriptTrace("EVENT type=" .. data.eventType .. who .. " from=" .. tostring(data.guids[1]))
 				local event = setmetatable({ eventType = data.eventType, guids = data.guids, floats = data.floats, ints = data.ints },
 					{ __index = script, __newindex = script })
@@ -1265,6 +1299,8 @@ namespace {
 				object = object,
 				initiator = caster,
 				initiatorId = initiator or kObjIDNone,
+				-- The agent's id, kept for the trace.
+				agentId = agent,
 				guid = guid,
 				rank = rank,
 				snapshot = snapshot or source:GetAttributeSnapshot(),

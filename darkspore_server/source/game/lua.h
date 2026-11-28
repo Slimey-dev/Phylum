@@ -228,6 +228,9 @@ namespace Game {
 			void RegisterGameScriptApi();
 			// levelscriptapi.cpp: nObjective and the level's end (LevelComplete, the boss, kill percent).
 			void RegisterLevelScriptApi();
+			// EXIT_CIRCLE: whether the engine answers BossDead from the director's boss flag, so that
+			// LevelExitPoint's gambit opens the exit when the boss dies. Off, the shipped script answers.
+			void SetExitOpensOnBossDeath(bool open);
 			void SetGapLogPath(const std::string& path);
 			void SetTracePath(const std::string& path);
 

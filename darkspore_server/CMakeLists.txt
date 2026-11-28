@@ -152,7 +152,7 @@ add_executable(recap_tests
     tests/testenemyring_test.cpp
     tests/castpursuit_test.cpp
     tests/requestsyncs_test.cpp
-    tests/sendreceipts_test.cpp
+    tests/netreport_test.cpp
     tests/gambitreach_test.cpp
     tests/rangepoint_test.cpp
     tests/hitdescriptors_test.cpp
@@ -165,6 +165,7 @@ add_executable(recap_tests
     tests/runningcasts_test.cpp
     tests/deathrules_test.cpp
     tests/projectilepasslist_test.cpp
+    tests/projectilerange_test.cpp
     tests/walktimer_test.cpp
     tests/pursuit_test.cpp
     tests/walksends_test.cpp
@@ -218,7 +219,7 @@ add_executable(recap_tests
     source/game/testenemyring.cpp
     source/game/castpursuit.cpp
     source/game/requestsyncs.cpp
-    source/raknet/sendreceipts.cpp
+    source/raknet/netreport.cpp
     source/game/gambitreach.cpp
     source/game/rangepoint.cpp
     source/game/hitdescriptors.cpp
@@ -232,6 +233,7 @@ add_executable(recap_tests
     source/game/navmesh.cpp
     source/game/navigation.cpp
     source/game/projectilepasslist.cpp
+    source/game/projectilerange.cpp
     source/game/walktimer.cpp
     source/game/pursuit.cpp
     source/game/walksends.cpp

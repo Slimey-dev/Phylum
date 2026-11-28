@@ -78,13 +78,31 @@ namespace Game {
 	// creature's layer (0x9eac50) and kept when it is reachable from the point (0x9eaf30, tolerance
 	// 0.01); the point itself when no try is. The client also drops a try whose box (0.4 of the noun's
 	// extents) its physics finds blocked (an overlap query on the world, 0x9bc6e0's vtable +0x58); the
-	// server has no physics, so isFree stands in for it: a try it refuses is passed over, and when every
-	// reachable try was refused the first of them is used. INFERRED: whether the client's query sees
-	// creatures is not known; the server's stand-in refuses a try on top of a live one.
+	// server has no physics, so `clearance` stands in for it: a try with less than 0 (SpawnClearance) is
+	// passed over. When no try is clear, the client spawns on the point itself (0x9fb180 copies it out,
+	// and 0x9fe7d0 spawns there whatever it returns), and so does the server when the point is clear.
+	// When it is not either, the candidate with the most room, the point or a reachable try (the point
+	// on a tie): the first reachable try put two Reparatrons 0.45 m apart (wander point 73, evening play
+	// test of 2026-11-28). INFERRED: whether the client's query sees creatures is not known; the server's
+	// stand-in refuses a try on top of a live one, and the most-room rule is the server's.
 	constexpr float spawnScatter = 10.f;
 	constexpr int spawnScatterTries = 8;
 	glm::vec3 ScatterSpawn(const NavMesh& mesh, uint32_t layer, const glm::vec3& point, float scatter,
-		const std::function<float()>& unit, const std::function<bool(const glm::vec3&)>& isFree = {});
+		const std::function<float()>& unit, const std::function<float(const glm::vec3&)>& clearance = {});
+
+	// Where a horde wave member goes: its spawner moved by (unit() * 2 - 1) * scatter along x and along y
+	// (INFERRED, the director's old scatter; the client's horde placement, ActivateHordeSpawn 0xa05920, is
+	// a stub in this build), put on the creature's layer when there is a mesh (the client puts every new
+	// mover on its nav graph, 0xa5a2d0 -> 0xa46530), and tried again, up to spawnScatterTries times, while
+	// `clearance` is below 0: a wave of 5 over 4 spawners put members 0 and 4 1.36 m apart (objects 555
+	// and 559). A try the mesh puts on another island than the spawner's is refused (when the spawner is on
+	// the mesh), as ScatterSpawn refuses one; with the spawner off the mesh, a try is put on it only within
+	// NavMesh::defaultProjectDistance and otherwise kept where drawn. None clear: the try with the most room (the first on a tie);
+	// none kept at all: the spawner. The first try takes the same two draws as before, so a wave that does
+	// not crowd draws as it did (its members now stand on the mesh rather than at the spawner's height).
+	// INFERRED: the retries, the island refusal and the off-mesh reach.
+	glm::vec3 HordeSpawn(const NavMesh* mesh, uint32_t layer, const glm::vec3& point, float scatter,
+		const std::function<float()>& unit, const std::function<float(const glm::vec3&)>& clearance = {});
 
 	// Where a creature stands, or is about to, and its footprint radius.
 	struct SpawnFootprint {
@@ -92,8 +110,11 @@ namespace Game {
 		float radius = 0;
 	};
 	// Whether a creature of this radius at `at` overlaps none of them: in 2D, closer than the sum of the
-	// two radii. INFERRED: the server's stand-in for isFree above.
+	// two radii. INFERRED: the server's stand-in for the client's physics test above.
 	bool IsClearOf(const glm::vec3& at, float radius, const std::vector<SpawnFootprint>& others);
+	// The room a creature of this radius has at `at`: the least, over them, of the 2D distance less the
+	// two radii (below 0: they overlap). A large number with none. IsClearOf is SpawnClearance >= 0.
+	float SpawnClearance(const glm::vec3& at, float radius, const std::vector<SpawnFootprint>& others);
 }
 
 #endif

@@ -26,6 +26,7 @@
 #include <RakNetworkFactory.h>
 #include <BitStream.h>
 #include <GetTime.h>
+#include <RakNetStatistics.h>
 
 #include <time.h>
 #include <iomanip>
@@ -193,6 +194,7 @@ namespace RakNet {
 					run_one();
 				}
 				UpdatePendingBasicAttacks();
+				ReportNet();
 
 				if (mGame.Update()) {
 					// Loop clients instead of using broadcasting to get separate client data
@@ -413,22 +415,10 @@ namespace RakNet {
 				break;
 			}
 
-			// Bytes 1-4: the receipt number Send got, in native order (MessageIdentifiers.h). Only counted, and
-			// reported once a minute, so a play test shows whether walk commands are lost (docs/sync.md).
+			// Nothing is sent with a receipt any more (NetReport): a RELIABLE_*_WITH_ACK_RECEIPT send would
+			// be answered here.
 			case ID_SND_RECEIPT_ACKED:
 			case ID_SND_RECEIPT_LOSS: {
-				if (packet->length >= 5) {
-					uint32_t receipt = 0;
-					std::memcpy(&receipt, packet->data + 1, sizeof(receipt));
-					if (packetType == ID_SND_RECEIPT_ACKED) {
-						mReceipts.Acked(receipt);
-					} else {
-						mReceipts.Lost(receipt);
-					}
-				}
-				if (const auto line = mReceipts.Report(utils::get_milliseconds(), [](uint8_t id) { return to_string(static_cast<PacketID>(id)); })) {
-					std::cout << *line << std::endl;
-				}
 				break;
 			}
 
@@ -508,6 +498,9 @@ namespace RakNet {
 	}
 
 	void Server::RemoveClient(Packet* packet) {
+		if (const auto client = GetClient(packet)) {
+			mNetReport.Forget(client->GetId());
+		}
 		if (packet && mClients.erase(packet->systemAddress) > 0) {
 			// For scripts/npc_sync.py, which ends a report here: the instance runs on with no one to send to.
 			mGame.GetLua().Trace(std::format("PLAYER left=1 clients={}", mClients.size()));
@@ -563,13 +556,13 @@ namespace RakNet {
 			return;
 		}
 
-		const auto receipt = mSelf->Send(&stream, HIGH_PRIORITY, reliability, 0, client->mSystemAddress, false);
-		if (receipt != 0 && reliability == UNRELIABLE_WITH_ACK_RECEIPT) {
-			const auto* data = stream.GetData();
-			if (stream.GetNumberOfBytesUsed() > 0) {
-				mReceipts.Sent(receipt, data[0], utils::get_milliseconds());
-			}
-		}
+		// Unreliable sends go as UNRELIABLE, not UNRELIABLE_WITH_ACK_RECEIPT: RakNet 3.902 writes both as
+		// UNRELIABLE on the wire (ReliabilityLayer::WriteToBitStreamFromInternalPacket) and never answers
+		// the receipt, and its ClearPacketsAndDatagrams kept each such message's InternalPacket for that
+		// answer, one stranded per send.
+		mSelf->Send(&stream, HIGH_PRIORITY, reliability, 0, client->mSystemAddress, false);
+		const bool reliable = reliability != UNRELIABLE && reliability != UNRELIABLE_SEQUENCED && reliability != UNRELIABLE_WITH_ACK_RECEIPT;
+		mNetReport.CountSent(client->GetId(), reliable, static_cast<size_t>(stream.GetNumberOfBytesUsed()));
 #if 1 // if logging
 		stream.ResetReadPointer();
 
@@ -589,7 +582,7 @@ namespace RakNet {
 	}
 
 	void Server::SendBroadcast(BitStream& stream) {
-		mSelf->Send(&stream, HIGH_PRIORITY, UNRELIABLE_WITH_ACK_RECEIPT, 0, UNASSIGNED_SYSTEM_ADDRESS, true);
+		mSelf->Send(&stream, HIGH_PRIORITY, UNRELIABLE, 0, UNASSIGNED_SYSTEM_ADDRESS, true);
 	}
 
 	void Server::OnNewIncomingConnection(Packet* packet) {
@@ -928,8 +921,10 @@ namespace RakNet {
 
 				// A move ends a held attack, and a basic request still waiting is answered.
 				RejectPendingBasicAttack(client);
-				// And the client's pursuit (0x4e5b90 case 3 clears its slot +0x84/+0x88).
-				mGame.ForgetChase(object->GetId());
+				// And the client's pursuit (0x4e5b90 case 3 clears its slot +0x84/+0x88). The chase is kept
+				// for a request the client still had queued and pursues after the move (CastPursuit::EndByMove;
+				// how long it is kept is INFERRED).
+				mGame.EndChaseByMove(object->GetId());
 
 				// A move order is a new action (the client's move-goal setter 0xa148c0 raises it).
 				if (auto events = mGame.GetActionEvents()) {
@@ -946,8 +941,11 @@ namespace RakNet {
 					return;
 				}
 
-				// The client's pursuit ends with its stop (0x4e5b90 case 4 clears its slot +0x84/+0x88).
-				mGame.ForgetChase(object->GetId());
+				// The client's pursuit ends with its stop (0x4e5b90 case 4 clears its slot +0x84/+0x88); the
+				// chase is kept as for a move (CastPursuit::EndByMove). INFERRED for a stop: a queued request
+				// surviving it is assumed by analogy with the move (both end at 0x4d50d0); only a retry after
+				// a move has been logged.
+				mGame.EndChaseByMove(object->GetId());
 
 				// The player's own stop, while the hero walks where its client walks it. The client stopped the
 				// hero itself as it sent this (0x4df800 -> 0x4df6e0 -> 0x4e5b90 case 4 -> 0xa14d70), so the
@@ -1383,6 +1381,39 @@ namespace RakNet {
 			AnswerAbilityRequest(client, object, command, abilityId, expiresAt);
 		}
 		return true;
+	}
+
+	void Server::ReportNet() {
+		if (!mSelf || mClients.empty()) {
+			return;
+		}
+
+		const uint64_t now = utils::get_milliseconds();
+		for (const auto& [address, client] : mClients) {
+			if (!client || !mNetReport.Due(client->GetId(), now)) {
+				continue;
+			}
+
+			// GetStatistics and GetAveragePing take no lock: they read counters RakNet's thread writes,
+			// which is fine for a line once a minute.
+			std::optional<LinkSample> sample;
+			RakNetStatistics stats {};
+			if (mSelf->GetStatistics(address, &stats)) {
+				LinkSample& link = sample.emplace();
+				link.pingMs = mSelf->GetAveragePing(address);
+				link.bytesPushed = stats.runningTotal[USER_MESSAGE_BYTES_PUSHED];
+				link.bytesSent = stats.runningTotal[USER_MESSAGE_BYTES_SENT];
+				link.bytesResent = stats.runningTotal[USER_MESSAGE_BYTES_RESENT];
+				link.actualBytesSent = stats.runningTotal[ACTUAL_BYTES_SENT];
+				link.actualBytesReceived = stats.runningTotal[ACTUAL_BYTES_RECEIVED];
+				link.resendBufferMessages = stats.messagesInResendBuffer;
+				link.resendBufferBytes = stats.bytesInResendBuffer;
+				for (const auto messages : stats.messageInSendBuffer) {
+					link.sendBufferMessages += messages;
+				}
+			}
+			std::cout << mNetReport.Report(client->GetId(), now, sample) << std::endl;
+		}
 	}
 
 	void Server::UpdatePendingBasicAttacks() {
@@ -1835,7 +1866,7 @@ namespace RakNet {
 		// keep its old count all level and show an unlocked ability locked, or a locked one open that the
 		// server then refuses. So an update that carries it goes reliably, as the level's one-shot state.
 		const bool carriesUnlockedCount = (updateBits & labsPlayerBits::PlayerBits) && player->HasUnlockedCountUpdate();
-		Send(outStream, client, carriesUnlockedCount ? StateReliability : UNRELIABLE_WITH_ACK_RECEIPT);
+		Send(outStream, client, carriesUnlockedCount ? StateReliability : UNRELIABLE);
 	}
 
 	void Server::SendDirectorState(const ClientPtr& client, const std::vector<uint8_t>& payload) {
@@ -1979,7 +2010,7 @@ namespace RakNet {
 	// answer (type 1 or 2, 3 s at most: 0x4d5a90, 0x4d5250) and its hero busy until the commit unless a
 	// type 4 ends that sooner (0x4d64d0 case 4). Quantum Blink commits 1000 s on (timetorelease 1000) and
 	// lets go with its type 4, so one lost type 4 refused every move and request for that long; nothing
-	// sends an unreliable packet again (ID_SND_RECEIPT_LOSS is not acted on). Ordered, so that a type 4
+	// sends an unreliable packet again (RakNet 3.902 reports no loss of one, NetReport). Ordered, so that a type 4
 	// cannot overtake the type 1 it ends: case 4 matches the sync of the action the type 1 set. Darkspin
 	// sends everything reliable and ordered, which the client takes.
 	constexpr PacketReliability ActionResponseReliability = RELIABLE_ORDERED;
@@ -2679,6 +2710,9 @@ namespace RakNet {
 			mGame.GetCashOutData().WriteTo(outStream);
 			Send(outStream, client, StateReliability);
 			mCashOutSent.insert(client->GetId());
+			// Matches the CASHOUT trace lines' digest, so the block sent is the one traced.
+			std::cout << std::format("[CASHOUT] sent client={} bytes={} digest={:#010x}", client->GetId(),
+				outStream.GetNumberOfBytesUsed(), Game::CashOutDigest(mGame.GetCashOutData().Bytes())) << std::endl;
 			return;
 		}
 

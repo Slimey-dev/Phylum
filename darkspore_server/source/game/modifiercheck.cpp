@@ -168,7 +168,7 @@ namespace {
 		local cancelled = {}
 		nAbility.RegisterAbility("ModifierCheckCancelled", cancelled)
 		cancelled[nAbilityFns.Activate] = function()
-			nThreadData.GetPrivateTable().boost = nAttribute.AddAttributeModifier(nAbility.GetAgentID(), nAttributeType.Strength, 5)
+			nThreadData.CreatePrivateTable().boost = nAttribute.AddAttributeModifier(nAbility.GetAgentID(), nAttributeType.Strength, 5)
 		end
 		cancelled[nAbilityFns.Tick] = function()
 			nThread.WaitForXSeconds(100)
@@ -281,6 +281,58 @@ namespace {
 		function ModifierCheckHeard(index, field)
 			local entry = ModifierCheckListener.heard[index]
 			return entry and entry[field] or 0
+		end
+
+		-- A cast that counts the hits it hears in its private table the way PlasmaSentinelActive does:
+		-- it makes the table, with its count at 0, only when GetPrivateTable gives nil (0x9ff350).
+		-- Its Activate notes that a new cast has no private table, also after SetInt.
+		ModifierCheckPrivate = {}
+		local countsHits = { handledEvents = nAbilityEventFlags.TookDamage, stackCount = 2 }
+		nAbility.RegisterAbility("ModifierCheckCountsHits", countsHits)
+		countsHits[nAbilityFns.Activate] = function()
+			local private = ModifierCheckPrivate
+			private.nilAtStart = nThreadData.GetPrivateTable() == nil
+			nThreadData.SetInt(3, 7)
+			private.nilAfterSetInt = nThreadData.GetPrivateTable() == nil
+			private.intKept = nThreadData.GetInt(3)
+		end
+		countsHits[nAbilityFns.Tick] = function()
+			nThread.WaitForXSeconds(100)
+		end
+		countsHits[nAbilityFns.HandleEvent] = function(event)
+			local t = nThreadData.GetPrivateTable()
+			if t == nil then
+				t = nThreadData.CreatePrivateTable()
+				t.modifierCount = 0
+			end
+			if nAbility.GetAbilityEventType(event) == nAbilityEventFlags.TookDamage and t.modifierCount < countsHits.stackCount then
+				t.modifierCount = t.modifierCount + 1
+				ModifierCheckPrivate.count = t.modifierCount
+			end
+			return true
+		end
+
+		-- A modifier's thread has no private table either until it makes one, and making one again
+		-- gives a new table (0x9ff2b0).
+		nModifier.RegisterModifier("ModifierCheckPrivateModifier", {
+			activationType = nActivationType.Unique,
+			handledEvents = nAbilityEventFlags.TookDamage,
+			[nAbilityFns.HandleEvent] = function()
+				return true
+			end,
+			activate = function()
+				local private = ModifierCheckPrivate
+				private.modifierNilAtStart = nThreadData.GetPrivateTable() == nil
+				local made = nThreadData.CreatePrivateTable()
+				private.modifierGetsMade = nThreadData.GetPrivateTable() == made
+				local again = nThreadData.CreatePrivateTable()
+				private.modifierMadeAgain = again ~= made and nThreadData.GetPrivateTable() == again
+				private.unmadeNameNil = nThreadData.GetPrivateTable("ModifierCheckUnmade") == nil
+			end
+		})
+
+		function ModifierCheckPrivateModifierGuid()
+			return nUtil.SPID("ModifierCheckPrivateModifier")
 		end
 
 		-- A cast and a modifier that hear InterruptModifier and answer what ModifierCheckEvents.answer
@@ -453,6 +505,8 @@ namespace {
 			nModifier.registered[nUtil.SPID("ModifierCheckListener")] = nil
 			nModifier.registered[nUtil.SPID("ModifierCheckListensModifier")] = nil
 			nModifier.registered[nUtil.SPID("ModifierCheckBreaksOnTeleport")] = nil
+			nModifier.registered[nUtil.SPID("ModifierCheckPrivateModifier")] = nil
+			nAbility.scripts.ModifierCheckCountsHits = nil
 			nAbility.scripts.ModifierCheckListensCast = nil
 			nAbility.scripts.ModifierCheckSendsToItself = nil
 			nAbility.scripts.ModifierCheckReadsTargetLater = nil
@@ -475,7 +529,7 @@ namespace {
 				"ModifierCheckStealthCast", "ModifierCheckCancelledWithChild", "ModifierCheckFinishes",
 				"ModifierCheckListensCast", "ModifierCheckSendsToItself", "ModifierCheckChannel", "ModifierCheckWatcher",
 				"ModifierCheckReadsTargetLater", "ModifierCheckHeroChannel", "ModifierCheckHeroActive", "ModifierCheckHeroAnimates",
-				"ModifierCheckCorpseCast", "ModifierCheckFinishOnDeath" }) do
+				"ModifierCheckCorpseCast", "ModifierCheckFinishOnDeath", "ModifierCheckCountsHits" }) do
 				nModifier.registered[nUtil.SPID(name)] = nil
 			end
 		end
@@ -698,6 +752,7 @@ namespace {
 				CheckChildThreadEndsWithIt();
 				CheckDamageReachesHandlers();
 				CheckEventAnswersEndOrKeep();
+				CheckPrivateTableNilUntilCreated();
 				CheckCastEndedFromItselfEndsAtItsWait();
 				CheckCastKeepsItsTargetPoint();
 				CheckTeleportBreaksRoot();
@@ -774,6 +829,7 @@ namespace {
 				CheckHeroDuplicateRetryIgnored();
 				CheckHeldRetryCopyDropped();
 				CheckCancelKeepsChase();
+				CheckMoveKeepsChaseForRetry();
 				CheckRetryUsesChasedAbility();
 				CheckStopNotEchoedToOwner();
 				CheckHeroScriptStopNoTeleport();
@@ -815,6 +871,8 @@ namespace {
 				CheckNpcAnimationIsTraced();
 				CheckDroppedRoomKeepsItsSuccessor();
 				CheckObjectsMadeInATickWaitTheirTurn();
+				// Last: its pets stay until their own time runs out.
+				CheckPlasmaSentinelSpawnsPets();
 				// The orb drops were held off for every check but CheckOrbDrops.
 				mGame.SetOrbDropsForCheck(true);
 				mGame.SetOrbRandomForCheck(nullptr);
@@ -1150,6 +1208,85 @@ namespace {
 					" dealt=" + std::to_string(secondType) + "/" + std::to_string(secondOther));
 			}
 
+			// A cast's and a modifier's private table is nil until the script makes it (0x9ff350, 0x9ff2b0), and
+			// SetInt does not make it. A handler that counts its hits the way PlasmaSentinelActive does makes
+			// its table on the first hit and counts the next ones in it, with no error. In 1-1 the tank's
+			// sentinel threw "attempt to compare nil with number" on every hit and never summoned its pets.
+			void CheckPrivateTableNilUntilCreated() {
+				auto agent = Spawn();
+				auto attacker = Spawn();
+				const auto castId = utils::hash_id("ModifierCheckCountsHits");
+				mLua.GetAbility(castId)->FindNumberedTick();
+				sol::protected_function modifierGuid = mState["ModifierCheckPrivateModifierGuid"];
+				const uint32_t guid = modifierGuid();
+				uint32_t modifierId = 0;
+
+				RakNet::CombatData cast {};
+				cast.abilityId = castId;
+				cast.abilityRank = 1;
+				const auto lines = TraceWith({ "ERROR", "CAST ability=", "EVENT type=" }, [&] {
+					modifierId = Request(agent, agent, guid);
+					mGame.UseAbility(agent, cast);
+					Wait(100);
+					for (int hit = 0; hit < 3; ++hit) {
+						Game::DamageReport report;
+						report.victim = agent->GetId();
+						report.attacker = attacker->GetId();
+						report.amount = 10.f;
+						mGame.ReportDamage(report);
+						Wait(20);
+					}
+				});
+				// The EVENT lines name the cast's ability and agent, or the modifier's guid and agent: cast numbers
+				// and modifier ids are counted apart and can be equal (in 1-1 the tank's 12th cast read as the
+				// BossSecurityTeleporter's passive, modifier 12). The CAST line gives the number as id=.
+				const auto agentId = std::to_string(agent->GetId());
+				std::vector<std::string> errorLines;
+				std::string castNumber;
+				std::string castEvent;
+				std::string modifierEvent;
+				for (const auto& line : lines) {
+					if (line.starts_with("ERROR")) {
+						errorLines.push_back(line);
+					} else if (line.starts_with("CAST ability=" + std::to_string(castId) + " ") && TraceField(line, " object=") == agentId) {
+						castNumber = TraceField(line, " id=");
+					} else if (castEvent.empty() && line.starts_with("EVENT ") && !castNumber.empty() && TraceField(line, " cast=") == castNumber) {
+						castEvent = line;
+					} else if (modifierEvent.empty() && line.starts_with("EVENT ") && TraceField(line, " modifier=") == std::to_string(modifierId)) {
+						modifierEvent = line;
+					}
+				}
+				const size_t errors = errorLines.size();
+
+				sol::table private_ = mState["ModifierCheckPrivate"];
+				const bool nilAtStart = private_.get_or("nilAtStart", false);
+				const bool nilAfterSetInt = private_.get_or("nilAfterSetInt", false);
+				const int intKept = private_.get_or("intKept", 0);
+				const int count = private_.get_or("count", 0);
+				Report("cast-private-table-nil-until-created", nilAtStart && nilAfterSetInt && intKept == 7,
+					std::format("nilAtStart={} nilAfterSetInt={} intKept={}", nilAtStart, nilAfterSetInt, intKept));
+				Report("hit-counter-creates-its-table-once", count == 2 && errors == 0,
+					std::format("count={} errors={}{}", count, errors, errors ? " first=" + errorLines.front() : std::string()));
+
+				const bool modifierNil = private_.get_or("modifierNilAtStart", false);
+				const bool getsMade = private_.get_or("modifierGetsMade", false);
+				const bool madeAgain = private_.get_or("modifierMadeAgain", false);
+				const bool unmadeNil = private_.get_or("unmadeNameNil", false);
+				Report("modifier-private-table-nil-until-created", modifierId != 0 && modifierNil && getsMade && madeAgain && unmadeNil,
+					std::format("modifier={} nilAtStart={} getsMade={} madeAgain={} unmadeNameNil={}", modifierId, modifierNil, getsMade,
+						madeAgain, unmadeNil));
+
+				const bool castGood = !castNumber.empty() && TraceField(castEvent, " cast=") == castNumber &&
+					TraceField(castEvent, " ability=") == std::to_string(castId) && TraceField(castEvent, " agent=") == agentId;
+				const bool modifierGood = modifierId != 0 && TraceField(modifierEvent, " modifier=") == std::to_string(modifierId) &&
+					TraceField(modifierEvent, " guid=") == std::to_string(guid) && TraceField(modifierEvent, " agent=") == agentId;
+				Report("event-trace-names-its-script", castGood && modifierGood,
+					std::format("castNumber={} cast=[{}] modifier=[{}]", castNumber, castEvent, modifierEvent));
+				agent->MarkForDeletion();
+				attacker->MarkForDeletion();
+				Wait(60);
+			}
+
 			// An event reaches the agent's running cast first, then its modifiers (0x9deca0). A handler
 			// that returns nothing keeps both running; an explicit false ends both.
 			void CheckEventAnswersEndOrKeep() {
@@ -1282,7 +1419,15 @@ namespace {
 				const auto to = agent->GetPosition() + glm::vec3(5.f, -3.f, 0.f);
 				mPackets->clear();
 				sol::protected_function teleport = mState["nLocomotion"]["TeleportObject"];
-				teleport(agent->GetId(), to.x, to.y, to.z);
+				const auto traced = TraceWith({ std::format("TELEPORT object={} ", agent->GetId()) }, [&] {
+					teleport(agent->GetId(), to.x, to.y, to.z);
+				});
+				if (playerControlled) {
+					// A hero's teleport is traced as a walker's is, so a play test shows the pad, Blitz and
+					// exit teleports without lining server.log up against the trace.
+					const bool cause = traced.size() == 1 && traced[0].find("cause=TeleportObject") != std::string::npos;
+					Report("hero-teleport-is-traced", cause, std::format("lines={}", traced.size()));
+				}
 
 				const bool placed = glm::distance(agent->GetPosition(), to) < 0.01f;
 				const bool goal = glm::distance(agent->GetLocomotionData()->GetGoalPosition(), to) < 0.01f;
@@ -1298,8 +1443,9 @@ namespace {
 
 			// A mob that dies mid-walk is stopped where the client has it (ObjectPlayerMove 0x020), not
 			// teleported to the server's spot: every corpse snapped across the floor.
-			// The level's objectives run the game's own scripts (docs/objectives.md), and its end runs
-			// LevelExitPoint's gambit. One pass, in play order: the level can only end once.
+			// The level's objectives run the game's own scripts (docs/objectives.md), and its end leaves
+			// LevelExitPoint's gambit shut unless EXIT_CIRCLE is on. One pass, in play order: the level can
+			// only end once.
 			void CheckLevelObjectivesAndEnd() {
 				auto* objectives = mGame.GetLevelObjectives();
 				auto* exits = mGame.GetLevelExit();
@@ -1403,18 +1549,29 @@ namespace {
 					std::format("killedBefore={} backUp={} killedAfter={} aliveAfter={} killedAgain={}", killedBefore, backUp,
 						killedAfter, aliveAfter, killedAgain));
 
-				// The boss's death opens the exit: BossDead holds, DirectorState tells the client, and
-				// LevelExitPoint's BeamOut puts its circle down at the exit. The exit is never sent.
+				// The boss's death tells the client (DirectorState) and leaves the exit shut: the shipped
+				// Condition_BossDead.lua answers false, so LevelExitPoint's BeamOut never puts its circle down
+				// (EXIT_CIRCLE off, the default; RETURN TO SHIP is the way out). The exit is never sent.
 				const glm::vec3 exitAt { 941.f, 672.3f, 0.2f };
 				auto exit = mGame.GetObjectManager().Create(utils::hash_id("LevelExitPoint.Noun"));
 				if (!exit) {
-					Report("boss-death-opens-the-exit", false, "no exit");
+					Report("exit-stays-closed-after-boss", false, "no exit");
 					return;
 				}
 				exit->SetPosition(exitAt);
 				exits->Add(exit);
 				const auto bossDead = [&] {
 					return mLua.GetConditions().Evaluate(utils::hash_id("BossDead"), {}, exit->GetId()).passed;
+				};
+				const auto findCircle = [&] {
+					Game::ObjectPtr found;
+					for (const auto& object : mGame.GetObjectManager().GetActiveObjects()) {
+						const auto& noun = object->GetNoun();
+						if (noun && noun->GetId() == utils::hash_id("BeamOutCircleEffect.Noun") && glm::distance(object->GetPosition(), exitAt) < 1.f) {
+							found = object;
+						}
+					}
+					return found;
 				};
 				const bool closedBefore = !bossDead();
 				Wait(1100);
@@ -1427,19 +1584,27 @@ namespace {
 				Wait(1100);
 				// DirectorState goes out with the hordes' on the next update (Instance::UpdateEncounters).
 				const bool told = Saw("DirectorState") && mGame.GetDirectorState().bossComplete;
+				const bool shut = !bossDead();
+				const bool castShut = exits->HasCast();
+				const bool circleShut = findCircle() != nullptr;
+				const bool hidden = !exit->IsCreated();
+				Report("exit-stays-closed-after-boss", closedBefore && waitedBefore && told && shut && !castShut && !circleShut && hidden,
+					std::format("closedBefore={} waitedBefore={} told={} bossDeadCondition={} cast={} circle={} hidden={}",
+						closedBefore, waitedBefore, told, !shut, castShut, circleShut, hidden));
+
+				// EXIT_CIRCLE on (INFERRED behaviour, for play tests): the engine answers BossDead from the
+				// boss flag, and LevelExitPoint's BeamOut puts its circle down at the exit.
+				const auto exitCircleKey = Game::Config::Get(Game::ConfigKey::CONFIG_EXIT_CIRCLE);
+				Game::Config::Set(Game::ConfigKey::CONFIG_EXIT_CIRCLE, "true");
+				mLua.SetExitOpensOnBossDeath(true);
+				Wait(1100);
 				const bool open = bossDead();
 				const bool cast = exits->HasCast();
-				Game::ObjectPtr circle;
-				for (const auto& object : mGame.GetObjectManager().GetActiveObjects()) {
-					const auto& noun = object->GetNoun();
-					if (noun && noun->GetId() == utils::hash_id("BeamOutCircleEffect.Noun") && glm::distance(object->GetPosition(), exitAt) < 1.f) {
-						circle = object;
-					}
-				}
-				const bool hidden = !exit->IsCreated();
-				Report("boss-death-opens-the-exit", closedBefore && waitedBefore && told && open && cast && circle && hidden,
-					std::format("closedBefore={} waitedBefore={} told={} open={} cast={} circle={} hidden={}",
-						closedBefore, waitedBefore, told, open, cast, circle != nullptr, hidden));
+				const auto circle = findCircle();
+				Game::Config::Set(Game::ConfigKey::CONFIG_EXIT_CIRCLE, exitCircleKey);
+				mLua.SetExitOpensOnBossDeath(Game::Config::GetBool(Game::ConfigKey::CONFIG_EXIT_CIRCLE));
+				Report("exit-circle-opens-when-switched-on", open && cast && circle && !exit->IsCreated(),
+					std::format("open={} cast={} circle={} hidden={}", open, cast, circle != nullptr, !exit->IsCreated()));
 
 				// BeamOut's modifier on a hero in the circle: it holds still, plays the beam-out and leaves the
 				// world (nGameObject.UndeployPlayerObject) half a second later.
@@ -5038,6 +5203,44 @@ namespace {
 				StopHero(rig);
 			}
 
+			// The player's own move after a type 8 does not end the chase for a retry: the client keeps a request
+			// it sent but has not predicted yet (its cooldown's last 250 ms) through the move, predicts it after,
+			// and pursues and retries it (CastPursuit::EndByMove). Seen in the evening play test of 2026-11-28:
+			// sync 210 pursued, a move, the retry answered "chase ended", and the Rogue never swung at 559.
+			void CheckMoveKeepsChaseForRetry() {
+				constexpr const char* name = "move-keeps-chase-for-retry";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-800.f, 480.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy || !mLua.GetAbility(basicId)) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				TraceHeroPursuit(rig);
+				rig.enemy->SetPosition(base + glm::vec3(10.f, 0.f, 0.f));
+				RunHero(60, [] { return false; });
+				const auto near = rig.enemy->GetPosition() - glm::vec3(2.f, 0.f, 0.f);
+
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 171, 1), basicId);
+				const bool pursued = rig.Reply(8, 171).has_value();
+				// A ground click well away from the target.
+				auto move = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Movement, 0, 0);
+				move.movement.goalPosition = base + glm::vec3(0.f, -8.f, 0.f);
+				move.movement.goalFlags = 0x001;
+				mGame.DriveActionCommand(rig.hero, move, 0);
+				RunHero(100, [] { return false; });
+				rig.hero->SetPosition(near);
+				mGame.DriveActionCommand(rig.hero, RetryCommand(rig.hero, rig.enemy, 171, 0), basicId);
+				const bool ran = rig.Reply(1, 171).has_value();
+				const bool ended = rig.Reply(2, 171).has_value();
+				const bool atTarget = SawArrival(rig, rig.enemy->GetId());
+				RunHero(2000, [&] { return rig.Reply(4, 171).has_value() && mGame.IsCastReady(rig.hero, basicId, 1); });
+				Report(name, pursued && ran && !ended && atTarget,
+					std::format("pursued={} ran={} ended={} atTarget={}", pursued, ran, ended, atTarget));
+				StopHero(rig);
+			}
+
 			// A retry casts what its chase was asked for, whatever index it names (0x4d50e0 picks the first bar slot
 			// with the same id: sync 211 came back as index 4, sync 233 as index 3). A retry for a chase the server
 			// ended (another cast in between) is answered at once; a new target-0 request with the same flag byte is
@@ -5813,7 +6016,7 @@ namespace {
 
 				mLua.SetTraceObserver([this](const std::string& line) {
 					// SERVEREVENT event=: the client events (ClientEvent's lines), such as HordeIncoming.
-					for (const char* prefix : { "SERVEREVENT event=", "HORDE", "DOOR", "GATE", "LEVELEVENT", "LEVELTRIGGER", "ACTIVATEHORDESPAWN", "BOSS", "CAPTAIN", "ELITE", "UNLOCK", "ENGINE-MODIFIER", "EXIT", "LEVEL complete", "UNDEPLOY" }) {
+					for (const char* prefix : { "SERVEREVENT event=", "HORDE", "DOOR", "GATE", "LEVELEVENT", "LEVELTRIGGER", "ACTIVATEHORDESPAWN", "BOSS", "CAPTAIN", "ELITE", "UNLOCK", "ENGINE-MODIFIER", "EXIT", "LEVEL complete", "UNDEPLOY", "BEAMOUT" }) {
 						if (line.starts_with(prefix)) {
 							mEncounterTrace.emplace_back(utils::get_milliseconds(), line);
 							return;
@@ -5963,9 +6166,9 @@ namespace {
 			// starts the fight. Its captain, Illust the Accelerator, comes with the last wave as a
 			// captain: CaptainCreateModifier, CaptainModifier and its two affixes. Its death and its
 			// wave's end the fight: mbBossComplete, IsBossDead, and the level's end hook. From there the
-			// level ends as the objectives side builds it: BossDead holds, the arena's own
-			// LevelExitPoint casts BeamOut, which takes the hero standing in its circle out and calls
-			// LevelComplete: ObjectivesComplete, then ChainGame 0 to the vote.
+			// level ends by RETURN TO SHIP: the arena's own LevelExitPoint stays shut (the shipped
+			// BossDead is false), the player's hero beams out and LevelComplete follows:
+			// ObjectivesComplete, then ChainGame 0 to the vote.
 			void CheckBossArenaSpawnsTheCaptain() {
 				constexpr const char* markersetName = "zelems_1_design_spawners.Markerset";
 				constexpr uint32_t bossMarker = 223774364;
@@ -6063,37 +6266,80 @@ namespace {
 					std::format("done={} bossComplete={} hordeSpawned={} isBossDead={} hook={}", boss->IsDone(), after.bossComplete,
 						after.hordeSpawned, luaSaysDead, Traced("BOSS defeated")));
 
-				// The level's end. The check's player has no squad, and BeamOut waits for the players'
-				// deployed heroes (nPlayer.GetPlayerControlledObjects), so it is shown this hero as theirs,
-				// standing at the exit.
+				// The level's end. The arena's own exit stays shut (EXIT_CIRCLE off): no BeamOut, no circle.
+				// RETURN TO SHIP (PlayerStatusUpdate 0x20) is the way out. Clicked while the deployed hero is
+				// dead, it is kept (the client sends it once per level); a living hero swapped in then beams
+				// out, and LevelComplete follows 1 s later: ObjectivesComplete, then ChainGame 0.
 				const uint32_t captainId = captain ? captain->GetId() : 0;
 				const bool bossStateDead = mGame.GetBoss().IsBossDead() && captainId != 0 && mGame.GetBoss().GetBossId() == captainId;
-				sol::table players = mState["nPlayer"];
-				const sol::object realHeroes = players["GetPlayerControlledObjects"];
-				const uint32_t heroId = hero->GetId();
-				players["GetPlayerControlledObjects"] = [heroId](sol::this_state L) {
-					auto ids = sol::state_view(L).create_table();
-					ids.add(heroId);
-					return ids;
-				};
-				if (exit) {
-					hero->SetPosition(exit->GetPosition());
+				const uint32_t deckBefore = player ? player->GetCurrentDeckIndex() : 0;
+				Game::ObjectPtr dying, living;
+				if (player) {
+					const std::array<const char*, 2> nouns { "PC_SN_Tank.Noun", "PC_EL_Rogue.Noun" };
+					for (uint32_t i = 0; i < nouns.size(); ++i) {
+						Game::Character character;
+						character.SetNoun(utils::hash_id(nouns[i]));
+						character.SetMaxHealth(200.f);
+						character.SetHealth(200.f);
+						character.SetMaxMana(200.f);
+						character.SetMana(200.f);
+						player->SetCharacter(std::move(character), i);
+						if (const auto squadHero = player->GetCharacterObject(i)) {
+							squadHero->SetPosition(bossAt + glm::vec3(20.f, 2.f * i, 0.f));
+							squadHero->SetInSquadReserve(i != 0);
+						}
+					}
+					player->SwapCharacter(0);
+					dying = player->GetCharacterObject(0);
+					living = player->GetCharacterObject(1);
 				}
 				// The objectives check completed the level once before.
 				const size_t completesBefore = Traced("LEVEL complete");
 				mPackets->clear();
-				RunEncounters(10000, nullptr, [this] { return mGame.GetLevelEnd().IsOver(); });
-				players["GetPlayerControlledObjects"] = realHeroes;
+				bool kept = false;
+				bool heldOpen = false;
+				if (dying && living) {
+					dying->Kill();
+					mGame.BeamOut(player);
+					kept = Traced("BEAMOUT refused player=0 bossDead=true over=false heroAlive=false pending=true") == 1;
+					RunEncounters(300);
+					heldOpen = !mGame.GetLevelEnd().IsOver() && Traced("BEAMOUT player=0") == 0;
+					// The player picks the living hero (the swap the client sends).
+					player->SwapCharacter(1);
+					dying->SetInSquadReserve(true);
+					living->SetInSquadReserve(false);
+					RunEncounters(5000, nullptr, [this] { return mGame.GetLevelEnd().IsOver(); });
+				}
 
-				const bool opened = exit && bossDeadCondition() && Traced(std::format("EXIT object={} condition=", exit->GetId())) == 1;
-				const bool beamedOut = !hero->IsVisible() && hero->IsInSquadReserve() && Traced(std::format("UNDEPLOY object={}", heroId)) > 0;
+				const bool exitShut = exit && !bossDeadCondition() && !mLua.GetRunningCasts().Any(exit->GetId()) &&
+					Traced(std::format("EXIT object={} condition=", exit->GetId())) == 0;
+				bool circle = false;
+				for (const auto& object : mGame.GetObjectManager().GetActiveObjects()) {
+					const auto& noun = object->GetNoun();
+					circle = circle || (noun && noun->GetId() == utils::hash_id("BeamOutCircleEffect.Noun"));
+				}
+				const bool beamedOut = living && Traced(std::format("BEAMOUT player=0 object={} modifier=", living->GetId())) == 1 &&
+					Traced("pending=1") == 1 && !living->IsVisible() && living->IsInSquadReserve() &&
+					Traced(std::format("UNDEPLOY object={}", living->GetId())) > 0;
 				const bool completed = mGame.GetLevelEnd().GetOutcome() == Game::LevelOutcome::Completed && Traced("LEVEL complete") == completesBefore + 1;
 				const auto medalsAt = std::find(mPackets->begin(), mPackets->end(), "ObjectivesComplete");
 				const auto voteAt = std::find(mPackets->begin(), mPackets->end(), "ChainGameMsgs");
 				const bool inOrder = medalsAt != mPackets->end() && voteAt != mPackets->end() && medalsAt < voteAt;
-				Report("boss-defeat-beams-out-and-completes-the-level", exit && exitWaited && bossStateDead && opened && beamedOut && completed && inOrder,
-					std::format("exit={} waited={} bossStateDead={} beamOut={} heroBeamedOut={} completed={} objectivesThenVote={}",
-						exit ? exit->GetId() : 0, exitWaited, bossStateDead, opened, beamedOut, completed, inOrder));
+				Report("boss-defeat-return-to-ship-completes-the-level",
+					exit && exitWaited && bossStateDead && exitShut && !circle && kept && heldOpen && beamedOut && completed && inOrder,
+					std::format("exit={} waited={} bossStateDead={} exitShut={} circle={} deadClickKept={} heldOpen={} livingHeroBeamedOut={} completed={} objectivesThenVote={}",
+						exit ? exit->GetId() : 0, exitWaited, bossStateDead, exitShut, circle, kept, heldOpen, beamedOut, completed, inOrder));
+
+				if (player) {
+					for (uint32_t i = 0; i < 2; ++i) {
+						if (const auto squadHero = player->GetCharacterObject(i)) {
+							mGame.GetModifiers().EndAll(squadHero->GetId());
+							squadHero->MarkForDeletion();
+						}
+						player->SetCharacter(Game::Character(), i);
+					}
+					player->SwapCharacter(deckBefore);
+				}
 
 				// Not every player past the level: the job unlocks the next ability 6 s in and waits 15 s in
 				// all. After 1-1's zone the player has four (index 3); the fifth opens only the deployed
@@ -6524,6 +6770,78 @@ namespace {
 				Report("npc-animation-is-traced", named && counted, std::format("lines={}{}", lines->size(), seen));
 				npc->MarkForDeletion();
 				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// The PC_EL_Tank's Plasma Sentinel (PlasmaSentinelActive, its third ability): each of the first two
+			// hits while it is up plays the rocks effect and requests a PlasmaSentinelPetModifier (0x95dcd059),
+			// and the second takes the shield effect off. Its HandleEvent makes its private table on the first
+			// hit (GetPrivateTable nil, 0x9ff350); in 1-1 it threw on every hit and summoned nothing.
+			void CheckPlasmaSentinelSpawnsPets() {
+				constexpr uint32_t petModifier = 0x95dcd059;
+				const auto shield = utils::hash_id("el_plasmasentinel_active_pet_shield.ServerEventDef");
+				const auto rocks = utils::hash_id("plasmasentinel_got_hit_rocks.ServerEventDef");
+				const auto ability = mLua.GetAbility(utils::hash_id("PlasmaSentinelActive"));
+				auto hero = mGame.GetObjectManager().Create(utils::hash_id("PC_EL_Tank.Noun"));
+				auto enemy = Spawn();
+				if (!ability || !hero || !enemy) {
+					Report("plasma-sentinel-active-spawns-pets", false, std::format("ability={} hero={}", ability != nullptr, hero != nullptr));
+					return;
+				}
+				// Away from the other checks' creatures.
+				const glm::vec3 base(-600.f, 600.f, 0.f);
+				hero->SetPosition(base);
+				hero->SetTeam(1);
+				hero->SetAttributeValue(Game::AttributeType::MaxHealth, mobHealth);
+				hero->SetHealth(mobHealth);
+				enemy->SetTeam(2);
+				enemy->SetPosition(base + glm::vec3(30.f, 0.f, 0.f));
+				Wait(60);
+
+				const auto heroId = hero->GetId();
+				const auto& casts = mLua.GetRunningCasts();
+				bool runningAfter = false;
+				const auto lines = TraceWith({ std::format("MODIFIER started guid={} ", petModifier), "SERVEREVENT asset=", "ERROR" }, [&] {
+					ability->FindNumberedTick();
+					ability->Tick(hero, nullptr, base, 1);
+					Wait(100);
+					for (int hit = 0; hit < 3; ++hit) {
+						Game::DamageReport report;
+						report.victim = heroId;
+						report.attacker = enemy->GetId();
+						report.amount = 10.f;
+						mGame.ReportDamage(report);
+						Wait(50);
+					}
+					runningAfter = casts.Any(heroId);
+				});
+				const auto heroTag = std::format(" object={} ", heroId);
+				size_t pets = 0;
+				size_t rocksSent = 0;
+				size_t errors = 0;
+				std::string shieldIndex;
+				bool shieldOff = false;
+				for (const auto& line : lines) {
+					pets += line.starts_with(std::format("MODIFIER started guid={} ", petModifier)) && line.find(std::format(" agent={} ", heroId)) != std::string::npos ? 1 : 0;
+					errors += line.starts_with("ERROR") ? 1 : 0;
+					if (line.find(heroTag) == std::string::npos) {
+						continue;
+					}
+					if (line.starts_with(std::format("SERVEREVENT asset={} ", rocks))) {
+						++rocksSent;
+					} else if (line.starts_with(std::format("SERVEREVENT asset={} ", shield))) {
+						shieldIndex = TraceField(line, " index=");
+					} else if (!shieldIndex.empty() && line.starts_with("SERVEREVENT asset=0 ") && TraceField(line, " index=") == shieldIndex &&
+						line.find(" remove=1") != std::string::npos) {
+						shieldOff = true;
+					}
+				}
+				// The shield comes off at the second hit, before the cast's 10 s are up.
+				Report("plasma-sentinel-active-spawns-pets", pets == 2 && rocksSent == 2 && shieldOff && runningAfter && errors == 0,
+					std::format("pets={} rocks={} shieldIndex={} shieldOff={} runningAfter={} errors={}", pets, rocksSent, shieldIndex,
+						shieldOff, runningAfter, errors));
+				hero->MarkForDeletion();
+				enemy->MarkForDeletion();
+				Wait(60);
 			}
 
 			// A tick can make objects: a kill from a passive's tick drops orbs. The update looped over the

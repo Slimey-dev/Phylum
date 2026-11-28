@@ -568,7 +568,9 @@ namespace Game {
 			bool IsProjectile() const;
 
 			// Effects
-			uint8_t AddEffect(uint32_t effect);
+			// `evicted`: the index of an old copy dropped to make room (EffectList::Add), else 0;
+			// `evictedEffect`: that copy's effect.
+			uint8_t AddEffect(uint32_t effect, uint8_t* evicted = nullptr, uint32_t* evictedEffect = nullptr);
 			uint8_t RemoveEffect(uint32_t effect); // the removed copy's index, 0 when there was none
 			bool RemoveEffectByIndex(uint8_t index);
 

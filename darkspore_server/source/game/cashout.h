@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 // Game
 namespace Game {
@@ -48,6 +49,14 @@ namespace Game {
 
 		std::array<uint8_t, size> Bytes() const;
 	};
+
+	// FNV-1 of the block's bytes, so a trace line and a send can be matched up.
+	uint32_t CashOutDigest(const std::array<uint8_t, CashOutBlock::size>& bytes);
+
+	// A "CASHOUT" trace line of what player `player`'s part of the block says, read back from its bytes
+	// (what goes on the wire): DNA, XP before and after, medals, chances, and each item as
+	// rigblock:level:rarity:roll, then the digest of the whole block.
+	std::string CashOutTrace(const std::array<uint8_t, CashOutBlock::size>& bytes, size_t player);
 
 	// The client's roll bands (0x407540, L"1-%d", L"%d-%d", L"%d-100"): 1..100-unique is a Special item,
 	// 101-unique..100-rare a Rarified one, 101-rare..100 a Purified one. As a PartRarity: Special is

@@ -192,8 +192,13 @@ namespace Game {
 		// A teleporter is an object of the marker's own noun (SecurityTeleporter,
 		// BossSecurityTeleporter). Its AI definition names the passive script that runs it: the
 		// script keeps it off while enemies are near, then opens a trigger volume that applies
-		// TeleporterModifier. The level places the visible pads as separate objects, so this one
-		// is not drawn and has no collision; its effects still show.
+		// TeleporterModifier. The client draws the pad itself: its level loader (0x9d6340 ->
+		// 0x9d5d40) builds a local copy of every marker that 0x9d3720 marks for both sides (mask
+		// 0x300), the teleporters among them, with the noun's model (teleporter_level.bmdl,
+		// teleporter_boss.bmdl) at the marker's scale; hasNetworkComponent plays no part in that. So
+		// this networked copy goes at scale 0 with no collision, or a second pad would be drawn over
+		// the client's own (INFERRED: no client code was found that merges the two by marker id). Its
+		// attached effects still show (their ServerEventDefs have bScaleWithObject false).
 		const bool isTeleporter = marker->GetTeleporterData() != nullptr;
 		ObjectPtr object = Create(marker->GetNoun());
 

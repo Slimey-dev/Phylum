@@ -172,8 +172,8 @@ namespace Game {
 			const DirectorStateFields& GetDirectorState() const;
 			// The level's boss fight is over: its leader is dead and its waves are gone (LevelEncounters,
 			// once). The boss is then dead (OnBossDead): DirectorState's mbBossComplete makes the client
-			// offer RETURN TO SHIP, and the exit's BossDead condition holds, so LevelExitPoint's BeamOut
-			// ends the level. A boss a script named that still lives (SetBossId) ends it instead.
+			// offer RETURN TO SHIP, which ends the level (with EXIT_CIRCLE on, LevelExitPoint's BeamOut
+			// also opens). A boss a script named that still lives (SetBossId) ends it instead.
 			void OnBossDefeated(uint32_t bossId);
 			// TEST_ENEMIES_AT_SPAWN: the level's special enemies around the player's spawn point, for testing.
 			void SpawnTestEnemies(const PlayerPtr& player);
@@ -255,16 +255,16 @@ namespace Game {
 			KillTally& GetKillTally() { return mKillTally; }
 			const KillTally& GetKillTally() const { return mKillTally; }
 
-			// The boss of the level. OnBossDefeated, its death once a script named it, or OnBossDead opens
-			// the level's exit.
+			// The boss of the level. OnBossDefeated, its death once a script named it, or OnBossDead lets
+			// the level end.
 			BossState& GetBoss() { return mBoss; }
 			const BossState& GetBoss() const { return mBoss; }
 			// nGameDirector.SetBossId (boss scripts call it): the level ends when that object dies. Also
 			// DirectorState's mBossId. A horde's leader is not set here: its fight ends in OnBossDefeated.
 			void SetBossId(uint32_t id);
 			// The boss died: the director's boss complete flag, which DirectorState takes to every client
-			// on the next update (UpdateEncounters). The exit's BossDead condition holds from now on.
-			// Once; later calls do nothing.
+			// on the next update (UpdateEncounters). With EXIT_CIRCLE on, the exit's BossDead condition
+			// holds from now on. Once; later calls do nothing.
 			void OnBossDead();
 
 			// The boss alive and the level being played again, with no vote pending. The self-check plays
@@ -371,6 +371,8 @@ namespace Game {
 			// The client gave up its pursuit (0x4d64d0 case 1 for any request, case 2 for the chase's sync; a
 			// move or a stop, 0x4e5b90's tail): so does the server. sync: only the chase with that sync.
 			void ForgetChase(uint32_t objectId, std::optional<uint8_t> sync = std::nullopt);
+			// The hero's own move or stop: its chase stays for a retry (CastPursuit::EndByMove).
+			void EndChaseByMove(uint32_t objectId);
 
 			// Trace lines for tools/ingame/probe.py: an object's footprint after its SPAWN line, and the
 			// range and server gap (edge to edge) of a targeted cast as it is decided.
@@ -428,6 +430,9 @@ namespace Game {
 
 			// A creature a script asks for (nObjectManager.CreateCreature), shown to every client.
 			ObjectPtr SpawnCreature(uint32_t nounId, const glm::vec3& position, const glm::quat& orientation);
+			// The room a creature of this radius has at `at` among the live creatures and `placed` (a wave
+			// placed but not created yet): SpawnClearance, below 0 when it would stand on one.
+			float SpawnRoom(const glm::vec3& at, float radius, const std::vector<SpawnFootprint>& placed) const;
 			void SendPendingCreates();
 			void SendObjectDelete(const ObjectPtr& object);
 			void SendObjectDelete(const std::vector<ObjectPtr>& objects);
@@ -472,8 +477,12 @@ namespace Game {
 			// What the level's end needs each update: the exit, the squad wipe, a dead hero's swap.
 			void UpdateLevelEnd();
 			// RETURN TO SHIP (PlayerStatusUpdate 0x20) with LEVEL_END on: once the boss is dead, the
-			// player's living hero beams out where it stands (ReturnToShip).
+			// player's living hero beams out where it stands (ReturnToShip). A click while the hero is
+			// dead or in reserve waits for a living one (INFERRED).
 			void BeamOutAtLevelEnd(const PlayerPtr& player);
+			// Each update: honours a kept RETURN TO SHIP click once the player has a living hero, and
+			// makes LevelComplete due once no player still out there has one.
+			void UpdateReturnToShip(uint64_t nowMs);
 			// Each player's DNA, XP and four item rolls in mCashOutData, after its medals and chances.
 			void FillCashOutRewards();
 			// Every hero of every player is dead: the clients go to Game Over.

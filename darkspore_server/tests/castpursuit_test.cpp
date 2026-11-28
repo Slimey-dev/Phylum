@@ -155,3 +155,37 @@ TEST_CASE("a chase is found by its sync and keeps what the request asked for") {
 	pursuit.Forget(2, 233);
 	CHECK_FALSE(pursuit.Find(2, 233, 1500).has_value());
 }
+
+TEST_CASE("a retry after the hero's own move still casts at the chased target") {
+	CastPursuit pursuit;
+	auto far = Far();
+	far.sync = 210;
+	CHECK(pursuit.Decide(far, 1000).decision == CastPursuit::Decision::Pursue);
+	pursuit.EndByMove(2);
+	// The client predicted the queued request after the move, walked, and sent the retry.
+	REQUIRE(pursuit.Find(2, 210, 1350).has_value());
+	auto arrived = far;
+	arrived.targetId = 0;
+	const auto run = pursuit.Decide(arrived, 1350);
+	CHECK(run.decision == CastPursuit::Decision::Run);
+	CHECK(run.targetId == 9);
+	CHECK_FALSE(pursuit.Find(2, 210, 1400).has_value());
+}
+
+TEST_CASE("after a move, a newer request or the timeout still ends the chase, and it gives no slack") {
+	CastPursuit pursuit;
+	auto far = Far();
+	far.sync = 30;
+	pursuit.Decide(far, 1000);
+	pursuit.EndByMove(2);
+	CHECK_FALSE(pursuit.Find(2, 30, 1000 + CastPursuit::timeoutMs + 1).has_value());
+
+	// Just past range at the chased target: with the chase live that runs (slack), after a move it pursues.
+	auto again = far;
+	again.sync = 31;
+	again.gap = far.range + CastPursuit::slack * 0.5f;
+	CHECK(pursuit.Decide(again, 1200).decision == CastPursuit::Decision::Pursue);
+	// The newer request replaced the old chase.
+	CHECK_FALSE(pursuit.Find(2, 30, 1300).has_value());
+	CHECK(pursuit.Find(2, 31, 1300).has_value());
+}

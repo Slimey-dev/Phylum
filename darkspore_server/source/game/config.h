@@ -48,19 +48,30 @@ namespace Game {
 		// and touching an obelisk runs its own ability. false sends no objective at all
 		// (docs/objectives.md).
 		CONFIG_LEVEL_OBJECTIVES,
-		// true ends the level from the game's rules: the boss's death opens the exit (LevelExitPoint's
-		// BeamOut), the client's RETURN TO SHIP button beams the hero out as the exit does,
-		// LevelComplete sends ChainGame 0 to the chain vote, and the cash-out screen gets its data.
-		// false keeps the old stand-in: RETURN TO SHIP shows the vote screen with fixed medals. Either
-		// way the boss must die first: with DIRECTOR_ENCOUNTERS off nothing kills it, so only
-		// TEST_EXIT_OPEN (which needs this on) lets the level end.
+		// true ends the level from the game's rules: once the boss is dead the client's RETURN TO SHIP
+		// button beams the hero out (BeamOutModifier), LevelComplete sends ChainGame 0 to the chain vote,
+		// and the cash-out screen gets its data. The level's exit (LevelExitPoint) stays shut unless
+		// EXIT_CIRCLE is on. false keeps the old stand-in: RETURN TO SHIP shows the vote screen with
+		// fixed medals. Either way the boss must die first: with DIRECTOR_ENCOUNTERS off nothing kills
+		// it, so only TEST_EXIT_OPEN (which needs this on) lets the level end.
 		CONFIG_LEVEL_END,
 		// true makes a dead squad lose the level (ChainGame 1, the Game Over panel), refuses swaps the
 		// client refuses, and swaps in a living hero when a dead one's player picks none.
 		CONFIG_SQUAD_DEATH,
-		// true counts the boss as dead from the level's start, so the exit's beam-out circle is there at
-		// once (1-1: by the boss arena), for testing the level's end before the boss is built.
+		// true counts the boss as dead from the level's start, so RETURN TO SHIP is offered at once (and,
+		// with EXIT_CIRCLE on, the exit's beam-out circle is there: 1-1, by the boss arena), for testing
+		// the level's end before the boss is built.
 		CONFIG_TEST_EXIT_OPEN,
+		// true opens the level's exit when the boss dies: the engine answers LevelExitPoint's BossDead
+		// condition from the director's boss flag, and the exit casts BeamOut, whose script puts the
+		// beam-out circle (warp_out_circle) down and takes the heroes standing in it out. false (the
+		// default) leaves the shipped Condition_BossDead.lua, which always answers false, so the exit
+		// never opens and RETURN TO SHIP is the only way out, as in the 16 campaign levels that have no
+		// LevelExitPoint. INFERRED that the original never opened it: the shipped condition is a
+		// constant false and Darkspore.exe evaluates conditions only through their Lua (0xa33170, one
+		// dispatch entry at 0x102a2f4); but the binary does register nGameDirector.IsBossDead (0xa05850),
+		// which no shipped script calls, so a live server's script may have differed.
+		CONFIG_EXIT_CIRCLE,
 		// true runs the level's hordes and its boss fight (docs/director.md): the horde triggers, their
 		// doors (networked objects the client is sent at level start), gate teleporters and waves, and
 		// the boss arena's waves and leader. false leaves them out; the rest of the director still runs,

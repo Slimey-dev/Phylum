@@ -414,7 +414,8 @@ wall: tests/navigation_test.cpp (also a goal on another island or out in the voi
 island's closest spot); the pursuit's resends, its 3D reach and the hold for a goal the mesh cannot
 reach: tests/pursuit_test.cpp.
 
-Known gaps: every 0x91 and 0x95 goes unreliable (UNRELIABLE_WITH_ACK_RECEIPT, receipts unread), and a
+Known gaps: every 0x91 and 0x95 goes unreliable (UNRELIABLE; the bundled RakNet 3.902 answers no
+receipt for an unreliable send, so a lost one cannot be seen or resent, see source/raknet/netreport.h), and a
 walk now gets one 0x91: lost, the client keeps the creature stopped (its flags still 0x020) for the
 whole walk while the 0x95s move only +0x154, where the old stream of 0x91s repaired a loss within
 250 ms; a player who joins after NPCs exist gets no ObjectCreate for them (SendObjectCreate returns

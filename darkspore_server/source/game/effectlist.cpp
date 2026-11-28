@@ -8,12 +8,54 @@ namespace Game {
 	// EffectList
 	// One effect can be on an object several times (LightningRogueSupport adds an orb effect per orb),
 	// each copy at its own index; removing the effect takes the newest copy.
-	uint8_t EffectList::Add(uint32_t effect) {
+	uint8_t EffectList::Add(uint32_t effect, uint8_t* evicted, uint32_t* evictedEffect) {
+		if (evicted) {
+			*evicted = 0;
+		}
+		if (evictedEffect) {
+			*evictedEffect = 0;
+		}
+
 		uint8_t index = GetOpenIndex();
+		if (index == 0) {
+			const uint8_t victim = ChooseEviction();
+			const uint32_t victimEffect = EffectAt(victim);
+			if (victim != 0 && RemoveByIndex(victim)) {
+				if (evicted) {
+					*evicted = victim;
+				}
+				if (evictedEffect) {
+					*evictedEffect = victimEffect;
+				}
+				index = GetOpenIndex();
+			}
+		}
+
 		if (index != 0) {
 			mIndexesByEffect[effect].push_back(index);
+			mAddOrder.push_back(index);
 		}
 		return index;
+	}
+
+	uint32_t EffectList::EffectAt(uint8_t index) const {
+		for (const auto& [effect, indexes] : mIndexesByEffect) {
+			if (std::find(indexes.begin(), indexes.end(), index) != indexes.end()) {
+				return effect;
+			}
+		}
+		return 0;
+	}
+
+	// The oldest copy of an effect held more than once, else the oldest copy (INFERRED, see Add).
+	uint8_t EffectList::ChooseEviction() const {
+		for (const uint8_t index : mAddOrder) {
+			const auto it = mIndexesByEffect.find(EffectAt(index));
+			if (it != mIndexesByEffect.end() && it->second.size() > 1) {
+				return index;
+			}
+		}
+		return mAddOrder.empty() ? 0 : mAddOrder.front();
 	}
 
 	uint8_t EffectList::Remove(uint32_t effect) {
@@ -55,13 +97,14 @@ namespace Game {
 			std::swap(*it, mUsedIndexes.back());
 			mUsedIndexes.pop_back();
 			mOpenIndexes.push_back(index);
+			std::erase(mAddOrder, index);
 		}
 	}
 
 	uint8_t EffectList::GetOpenIndex() {
 		uint8_t index;
 		if (mOpenIndexes.empty()) {
-			if (mUsedIndexes.size() < 0xFF) {
+			if (mUsedIndexes.size() < maxIndexes) {
 				mUsedIndexes.push_back(static_cast<uint8_t>(mUsedIndexes.size()) + 1);
 				index = mUsedIndexes.back();
 			} else {

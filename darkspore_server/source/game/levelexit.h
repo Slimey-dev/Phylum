@@ -18,8 +18,11 @@ namespace Game {
 	// runs. Its noun has no network component, so the client never sees it. Its one phase
 	// (LevelExitPoint.Phase) has one gambit: when BossDead holds, cast BeamOut, whose script puts the
 	// beam-out circle down, waits for the heroes and calls nGameSimulator.LevelComplete.
-	// This class runs that gambit whatever AI_MOBS says, once a second (the brain is not needed for
-	// it), and casts each exit's ability once.
+	// The shipped Condition_BossDead.lua always gives false, so in the game as shipped the gambit never
+	// fires: RETURN TO SHIP is the way out (INFERRED that the original never opened the exit; only 8 of
+	// the 24 campaign levels have this marker). With EXIT_CIRCLE on the engine answers BossDead from
+	// the director's boss flag instead, and this class runs that gambit whatever AI_MOBS says, once a
+	// second (the brain is not needed for it), and casts each exit's ability once.
 	class LevelExit {
 		public:
 			static constexpr uint64_t checkMilliseconds = 1000;

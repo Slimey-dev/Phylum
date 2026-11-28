@@ -30,7 +30,7 @@ TEST_CASE("a hook can mark the boss dead without a boss object") {
 	CHECK(boss.IsBossDead());
 }
 
-TEST_CASE("BossDead is the engine's, and holds once the boss is dead") {
+TEST_CASE("with EXIT_CIRCLE, BossDead is the engine's and holds once the boss is dead; removed, the script answers") {
 	// The condition LevelExitPoint.Phase names; also the UI variable the client sets from the flag.
 	CHECK(utils::hash_id("BossDead") == 0x3f09b40c);
 
@@ -46,6 +46,11 @@ TEST_CASE("BossDead is the engine's, and holds once the boss is dead") {
 
 	// Any other condition is left to its script.
 	CHECK_FALSE(conditions.Evaluate(utils::hash_id("Closest"), 1).has_value());
+
+	// EXIT_CIRCLE off (the default): the shipped Condition_BossDead.lua answers again.
+	conditions.Erase(0x3f09b40c);
+	CHECK_FALSE(conditions.Contains(0x3f09b40c));
+	CHECK_FALSE(conditions.Evaluate(0x3f09b40c, 1).has_value());
 }
 
 TEST_CASE("the level completes once, and a completed level cannot fail") {
@@ -90,20 +95,65 @@ TEST_CASE("RETURN TO SHIP beams a living hero out once, after the boss, then com
 	// beams nothing out.
 	CHECK_FALSE(button.Request(0, false, true, true));
 	CHECK_FALSE(button.Request(0, true, false, true));
+	CHECK_FALSE(button.IsPending(0));
 	CHECK_FALSE(button.Request(0, true, true, false));
 	CHECK_FALSE(button.HasBeamedOut(0));
+	CHECK_FALSE(button.AnyBeamedOut());
 
 	CHECK(button.Request(0, true, true, true));
 	CHECK(button.HasBeamedOut(0));
 	CHECK_FALSE(button.Request(0, true, true, true));
 
 	// Another player's hero still out there: no LevelComplete yet.
-	button.OnBeamedOut(true, 5'000);
+	button.Update(ReturnToShip::Bit(1), 5'000);
 	CHECK_FALSE(button.TakeComplete(100'000));
 
 	CHECK(button.Request(1, true, true, true));
-	button.OnBeamedOut(false, 10'000);
+	// Both beamed out; an undeployed hero no longer counts as out there.
+	button.Update(0, 10'000);
 	CHECK_FALSE(button.TakeComplete(10'000 + ReturnToShip::completeDelayMs - 1));
 	CHECK(button.TakeComplete(10'000 + ReturnToShip::completeDelayMs));
 	CHECK_FALSE(button.TakeComplete(20'000));
+}
+
+TEST_CASE("a RETURN TO SHIP click with no living hero is kept until one is deployed") {
+	ReturnToShip button;
+	// Before the boss or after the end it is not kept: the client does not offer it then.
+	CHECK_FALSE(button.Request(0, false, true, false));
+	CHECK_FALSE(button.IsPending(0));
+	CHECK_FALSE(button.Request(0, true, false, false));
+	CHECK_FALSE(button.IsPending(0));
+
+	// The hero is dead when the player clicks: kept, nothing beamed out yet.
+	CHECK_FALSE(button.Request(0, true, true, false));
+	CHECK(button.IsPending(0));
+	CHECK_FALSE(button.HasBeamedOut(0));
+	CHECK_FALSE(button.TakeComplete(100'000));
+
+	// A living hero swapped in: the kept click beams it out.
+	CHECK(button.Request(0, true, true, true));
+	CHECK_FALSE(button.IsPending(0));
+	CHECK(button.HasBeamedOut(0));
+	button.Update(0, 1'000);
+	CHECK(button.TakeComplete(1'000 + ReturnToShip::completeDelayMs));
+}
+
+TEST_CASE("the level completes once no player still out there has a living hero") {
+	ReturnToShip button;
+	// Nobody beamed out yet: nothing is due, even with no living hero anywhere.
+	button.Update(0, 500);
+	CHECK_FALSE(button.TakeComplete(100'000));
+
+	CHECK(button.Request(0, true, true, true));
+	CHECK(button.AnyBeamedOut());
+	// Player 1's hero still lives: the level waits. Player 0's own bit does not hold it.
+	button.Update(ReturnToShip::Bit(0) | ReturnToShip::Bit(1), 1'000);
+	CHECK_FALSE(button.TakeComplete(50'000));
+	// A later update: player 1's hero died (or player 1 left), so LevelComplete is due.
+	button.Update(ReturnToShip::Bit(0), 60'000);
+	CHECK_FALSE(button.TakeComplete(60'000 + ReturnToShip::completeDelayMs - 1));
+	CHECK(button.TakeComplete(60'000 + ReturnToShip::completeDelayMs));
+	// Due once, whatever later updates say.
+	button.Update(0, 70'000);
+	CHECK_FALSE(button.TakeComplete(100'000));
 }
