@@ -370,6 +370,7 @@ namespace Game {
 					}
 				}
 				mGame.GetModifiers().OnAgentDestroyed(object->GetId());
+				mGame.OnObjectRemoved(object->GetId());
 				// A pet's follow behavior would otherwise wait for it forever.
 				object->OnRemoved();
 			}

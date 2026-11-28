@@ -91,6 +91,10 @@ namespace Game::HeroAction {
 		return window && window->objectId == objectId && nowMs < window->end;
 	}
 
+	bool IsResendOfAccepted(const std::optional<BusyWindow>& window, uint32_t objectId, uint8_t sync, uint64_t nowMs) {
+		return IsBusy(window, objectId, nowMs) && window->sync == sync;
+	}
+
 	ReplyBytes EncodeAccepted(const Accepted& reply) {
 		ReplyBytes bytes {};
 		bytes[0x00] = reply.sync;

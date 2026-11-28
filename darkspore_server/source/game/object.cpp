@@ -7,6 +7,7 @@
 #include "attackerdamage.h"
 #include "attributemirror.h"
 #include "facing.h"
+#include "hitdescriptors.h"
 #include "gambitrunner.h"
 #include "objectmanager.h"
 #include "instance.h"
@@ -377,22 +378,15 @@ namespace Game {
 				mDead = true;
 				mPursuit.Reset();
 				mBehavior.Exit();
-				if (UsesBrain()) {
+				if (RunsBrainDeath()) {
 					Die();
 				}
 			}
 			return;
 		}
+		// Brought back by something that did not go through Object::OnResurrect.
 		if (mDead) {
-			mDead = false;
-			// Brought back (a Zelem repair): nBehavior_Death's exit undoes what it did, and the agent
-			// fights the ones it listed again.
-			if (UsesBrain()) {
-				mBehavior.Exit();
-				for (const auto id : mAggro.GetIds()) {
-					RefreshAttackers(id);
-				}
-			}
+			OnRevived();
 		}
 
 		// Hidden at creation for a brain it turned out not to run (a hero's summon).
@@ -414,6 +408,30 @@ namespace Game {
 
 	bool AI::UsesBrain() const {
 		return RunsGambits(mObject) && !IsHeroSummon(mObject);
+	}
+
+	bool AI::RunsBrainDeath() const {
+		return UsesBrain() || mDeathBehaviorForCheck;
+	}
+
+	bool AI::RunsDeathBehavior() const {
+		return RunsBrainDeath() && IsCreatureTree();
+	}
+
+	void AI::OnRevived() {
+		// Only a death OnTick has seen: a kill and a revive inside one update never left the live behavior,
+		// and a heal that left it at 0 brought nothing back.
+		if (!mDead || !mObject.HasCombatantData() || mObject.GetHealth() <= 0) {
+			return;
+		}
+		mDead = false;
+		// nBehavior_Death's exit undoes what it did, and the agent fights the ones it listed again.
+		if (RunsBrainDeath()) {
+			mBehavior.Exit();
+			for (const auto id : mAggro.GetIds()) {
+				RefreshAttackers(id);
+			}
+		}
 	}
 
 	void AI::Think() {
@@ -2236,7 +2254,10 @@ namespace Game {
 			if (wasAlive && GetHealth() <= 0) {
 				// The killer goes to the objectives' Death event (GUID slot 2).
 				const auto killer = attackerAttributes ? attackerAttributes->GetOwnerObject() : nullptr;
-				GetGame().OnObjectDeath(shared_from_this(), result.critical, false, killer ? killer->GetId() : 0);
+				// The hit's bits as the script's caller keeps them on the victim (nGameObject.TakeDamage), so the
+				// death animation sent now is the one SetAnimationStateToDeath picks later.
+				GetGame().OnObjectDeath(shared_from_this(), result.critical, false, killer ? killer->GetId() : 0,
+					HitDescriptors::Of(result.critical, damageSource, damageType, descriptors, false));
 			}
 		}
 		return result;
@@ -2542,6 +2563,12 @@ if (health <= 0) {
 		// Set corpse state to "Not dead"
 		if (HasCombatantData()) {
 			mCombatantData->mCorpseState = CorpseState::Alive;
+		}
+
+		// Its death behavior is left first, so what the healing script does next (RepairResurrected's
+		// get-up animation) is not undone by the exit's ResetAnimationState an update later.
+		if (mAI) {
+			mAI->OnRevived();
 		}
 
 		// Passives usually end on death, so it starts again.

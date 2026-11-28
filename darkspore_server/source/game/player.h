@@ -78,9 +78,6 @@ namespace Game {
 	// Player
 	class Player {
 		public:
-			static uint32_t GetXPForLevel(uint32_t level);
-
-		public:
 			Player(Instance& instance, const SporeNet::UserPtr& user, uint8_t playerIndex);
 
 			const SporeNet::UserPtr& GetUser() const;

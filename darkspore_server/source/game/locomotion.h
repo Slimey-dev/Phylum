@@ -216,6 +216,9 @@ namespace Game {
 			// the client's walk where it has the object.
 			bool IsTeleport() const;
 			void ClearTeleport();
+			// Unmarks the object's locomotion for the next update: what changed is not to be sent from there
+			// (the player's own stop, which its client made itself; Server::HandleActionCommand).
+			void Unmark();
 			void TurnToFaceTargetObject(const ObjectPtr& object);
 			void MoveToPointWhileFacingTarget(const glm::vec3& position, const ObjectPtr& object);
 			void ApplyExternalVelocity(const glm::vec3& velocity);
@@ -259,6 +262,8 @@ namespace Game {
 			float GetWalkDistanceLeft() const;
 			// A walk is under way.
 			bool IsWalking() const;
+			// A tracked walk is under way: one the server walks (an NPC's, a hero's charge), not a player's.
+			bool IsWalkingTracked() const;
 			// Where the walk ends (or ended).
 			const glm::vec3& GetWalkEnd() const;
 			// The partial goal the retail server streamed for its walkers (0x9e9770): the point 0.75 s at

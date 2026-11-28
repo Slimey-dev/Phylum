@@ -5,6 +5,7 @@
 #include "instance.h"
 
 #include "game/config.h"
+#include "game/xptable.h"
 #include "blaze/component/associationcomponent.h"
 #include "utils/functions.h"
 
@@ -83,8 +84,12 @@ namespace SporeNet {
 		defaultDeckPveId = utils::xml_get_text_node<uint32_t>(account, "default_deck_pve_id");
 		defaultDeckPvpId = utils::xml_get_text_node<uint32_t>(account, "default_deck_pvp_id");
 
-		level = utils::xml_get_text_node<uint32_t>(account, "level");
-		xp = utils::xml_get_text_node<uint32_t>(account, "xp");
+		// Values the client can show (game/xptable.h): the level in 1..100, the XP inside that level's
+		// range of the client's table. A level-100 account with 10000 XP (the old registration) shows
+		// level 6 wherever the client derives the level from the XP.
+		const auto storedLevel = utils::xml_get_text_node<uint32_t>(account, "level");
+		level = Game::XpTable::NormaliseLevel(storedLevel);
+		xp = Game::XpTable::NormaliseXp(storedLevel, utils::xml_get_text_node<uint32_t>(account, "xp"));
 		dna = utils::xml_get_text_node<uint32_t>(account, "dna");
 		avatarId = std::clamp<uint32_t>(utils::xml_get_text_node<uint32_t>(account, "avatar_id"), 0, 16);
 		id = utils::xml_get_text_node<int64_t>(account, "id");

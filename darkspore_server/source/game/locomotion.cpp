@@ -745,6 +745,10 @@ LAB_009ef634:
 		mTeleport = false;
 	}
 
+	void Locomotion::Unmark() {
+		mObject->SetFlags(mObject->GetFlags() & ~Object::Flags::UpdateLocomotion);
+	}
+
 	void Locomotion::HoldPosition() {
 		mGoalPosition = mObject->GetPosition();
 		mPartialGoalPosition = mGoalPosition;
@@ -959,6 +963,10 @@ LAB_009ef634:
 
 	bool Locomotion::IsWalking() const {
 		return mWalk.IsWalking();
+	}
+
+	bool Locomotion::IsWalkingTracked() const {
+		return mWalkTracked && mWalk.IsWalking();
 	}
 
 	const glm::vec3& Locomotion::GetWalkEnd() const {

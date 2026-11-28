@@ -327,3 +327,62 @@ TEST_CASE("a director spawn lands on the mesh within the scatter, or on its poin
 	const auto island = Game::ScatterSpawn(mesh, 1, { 1, 1, 0 }, 99.f, unit);
 	CHECK(island.x < 10.f);
 }
+
+TEST_CASE("a director spawn passes over a try on top of a live creature") {
+	const auto mesh = WallMesh();
+	std::vector<float> draws;
+	size_t next = 0;
+	const auto unit = [&] { return next < draws.size() ? draws[next++] : 0.5f; };
+	const glm::vec3 occupied(1.5f, 0.5f, 0.f);
+	const auto isFree = [&](const glm::vec3& at) { return glm::distance(glm::vec2(at), glm::vec2(occupied)) >= 2.f; };
+
+	// The first try lands on the creature at 1.5, 0.5; the next one, 2 m further, does not.
+	draws = { 0.1f, 0.0f, 0.3f, 0.0f };
+	const auto beside = Game::ScatterSpawn(mesh, 0, { 0.5f, 0.5f, 0 }, Game::spawnScatter, unit, isFree);
+	CHECK(next == 4);
+	CHECK(beside.x == doctest::Approx(3.5f));
+	CHECK(beside.y == doctest::Approx(0.5f));
+
+	// Every try on it: the first reachable one, not the bare point.
+	next = 0;
+	draws.assign(16, 0.f);
+	draws[0] = 0.1f;
+	const auto crowded = Game::ScatterSpawn(mesh, 0, { 0.5f, 0.5f, 0 }, Game::spawnScatter, unit,
+		[](const glm::vec3&) { return false; });
+	CHECK(next == 16);
+	CHECK(crowded.x == doctest::Approx(1.5f));
+
+	// Without the test, the first reachable try as before.
+	next = 0;
+	draws = { 0.1f, 0.0f };
+	CHECK(Game::ScatterSpawn(mesh, 0, { 0.5f, 0.5f, 0 }, Game::spawnScatter, unit).x == doctest::Approx(1.5f));
+}
+
+TEST_CASE("a director wave's spawns from neighbouring points do not stack") {
+	const auto mesh = WallMesh();
+	std::vector<float> draws;
+	size_t next = 0;
+	const auto unit = [&] { return next < draws.size() ? draws[next++] : 0.5f; };
+
+	// One wave: each placement sees the ones placed before it, as Instance's director placement keeps them.
+	std::vector<Game::SpawnFootprint> wave;
+	const auto place = [&](const glm::vec3& point, float radius) {
+		const auto placed = Game::ScatterSpawn(mesh, 0, point, Game::spawnScatter, unit,
+			[&](const glm::vec3& at) { return Game::IsClearOf(at, radius, wave); });
+		wave.push_back({ placed, radius });
+		return placed;
+	};
+
+	// The same draws from points 0.1 m apart put both 0.1 m apart (objects 88 and 92, play test 5)
+	// unless the second passes over its first try.
+	draws = { 0.1f, 0.0f, 0.1f, 0.0f, 0.3f, 0.0f };
+	const auto first = place({ 0.5f, 0.5f, 0 }, 1.f);
+	const auto second = place({ 0.6f, 0.5f, 0 }, 1.f);
+	CHECK(first.x == doctest::Approx(1.5f));
+	CHECK(next == 6);
+	CHECK(second.x == doctest::Approx(3.6f));
+	CHECK(glm::distance(glm::vec2(first), glm::vec2(second)) >= 2.f);
+
+	CHECK(Game::IsClearOf({ 0, 0, 5 }, 1.f, { { { 2.f, 0, 0 }, 1.f } }));
+	CHECK_FALSE(Game::IsClearOf({ 0, 0, 5 }, 1.f, { { { 1.9f, 0, 0 }, 1.f } }));
+}

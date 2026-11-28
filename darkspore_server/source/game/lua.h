@@ -241,6 +241,8 @@ namespace Game {
 			sol::table GetPrivateTable(uint32_t id) const;
 			sol::table CreatePrivateTable(uint32_t id);
 			void RemovePrivateTable(uint32_t id);
+			// The game time the object's death timer runs out (SetDeathTimer, WaitForHitpointsAbove), 0 for none.
+			uint64_t GetDeathTimerEndMs(uint32_t id) const;
 
 			LuaThread* SpawnThread();
 			LuaThread* SpawnThreadFor(const ObjectPtr& object);
@@ -301,6 +303,8 @@ namespace Game {
 			void RegisterObjectManager();
 			void RegisterLocomotion();
 			void RegisterPlayer();
+			// nEvent.Notify and NotifyPlayer, after the cast API's buffer made the table.
+			void RegisterEvent();
 			void RegisterAttributes();
 			void RegisterObject();
 			void RegisterAbility();
@@ -381,6 +385,13 @@ namespace Game {
 			uint32_t GetId() const;
 
 			bool RequiresAgent() const;
+			// finishOnDeath (definition +0x152, field table 0xf895d0): its cast runs on when its agent dies
+			// (deathrules.h), and the client's death node waits for it (0xa21160 via 0x9def90). The field table
+			// is shared by ability and modifier definitions (it lists shouldPursue and noGlobalCooldown next to
+			// maxStackCount). No ability table in the game data sets it: only modifiers do (26 Modifiers files,
+			// knockbacks, pulls, resurrects; nModifier_QuantumKnockback is a modifier in QuantumState's file).
+			// So for abilities it is always false.
+			bool FinishOnDeath() const;
 			bool HasGlobalCooldown() const;
 			bool ShouldPursue() const;
 			// A channelled ability's minimumChannelTimeMs (definition +0x154 and +0x158): how long after its
@@ -428,6 +439,7 @@ namespace Game {
 			uint32_t mId { 0 };
 
 			bool mRequiresAgent { false };
+			bool mFinishOnDeath { false };
 			bool mHasGlobalCooldown { false };
 			bool mShouldPursue { false };
 			bool mChannelled { false };

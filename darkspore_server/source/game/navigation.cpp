@@ -133,16 +133,31 @@ namespace Game {
 	}
 
 	glm::vec3 ScatterSpawn(const NavMesh& mesh, uint32_t layer, const glm::vec3& point, float scatter,
-		const std::function<float()>& unit) {
+		const std::function<float()>& unit, const std::function<bool(const glm::vec3&)>& isFree) {
+		std::optional<glm::vec3> firstReachable;
 		for (int attempt = 0; attempt < spawnScatterTries; ++attempt) {
 			// x first, then y, as 0x9fb180 draws them.
 			const float x = unit() * scatter;
 			const float y = unit() * scatter;
 			const auto placed = mesh.Locate(point + glm::vec3(x, y, 0.f), layer, navAnyDistance);
 			if (placed && mesh.IsReachable(point, placed->position, layer, 0.01f)) {
-				return placed->position;
+				if (!isFree || isFree(placed->position)) {
+					return placed->position;
+				}
+				if (!firstReachable) {
+					firstReachable = placed->position;
+				}
 			}
 		}
-		return point;
+		return firstReachable.value_or(point);
+	}
+
+	bool IsClearOf(const glm::vec3& at, float radius, const std::vector<SpawnFootprint>& others) {
+		for (const auto& other : others) {
+			if (glm::distance(glm::vec2(other.position), glm::vec2(at)) < radius + other.radius) {
+				return false;
+			}
+		}
+		return true;
 	}
 }

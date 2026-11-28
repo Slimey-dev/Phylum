@@ -126,6 +126,18 @@ TEST_CASE("a hero is busy until the end of its last request's window") {
 	CHECK_FALSE(IsBusy(std::nullopt, 7, 0));
 }
 
+TEST_CASE("a request sent again with the accepted request's sync is that request, while the window lasts") {
+	// Play test 2026-11-28: EnergySentinelActive (sync 211) accepted, then the client's pursuit sent sync 211
+	// again with index 4 in the same ms, refused "no ability".
+	std::optional<BusyWindow> window = BusyWindow { 2, 211, 1500 };
+	CHECK(IsResendOfAccepted(window, 2, 211, 1000));
+	// A new request has a new sync byte; another hero, or after the window, is not that request.
+	CHECK_FALSE(IsResendOfAccepted(window, 2, 212, 1000));
+	CHECK_FALSE(IsResendOfAccepted(window, 3, 211, 1000));
+	CHECK_FALSE(IsResendOfAccepted(window, 2, 211, 1500));
+	CHECK_FALSE(IsResendOfAccepted(std::nullopt, 2, 211, 0));
+}
+
 TEST_CASE("a channel frees the client after its minimum channel time, not at its commit") {
 	// Missile Tempest's channel (ability_missiletempestactive.lua): released at 4.5 s, channelled, no
 	// minimumChannelTimeMs, so the field table's 1500 (0xf895d0). 0x4dec20 frees the hero from then on.

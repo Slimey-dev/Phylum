@@ -2,6 +2,7 @@
 // Include
 #include "api.h"
 #include "config.h"
+#include "xptable.h"
 
 #include "http/session.h"
 #include "http/router.h"
@@ -794,7 +795,8 @@ namespace Game {
 			account.unlockInventoryIdentify = 2500;
 			account.unlockEditorFlairSlots = 1;
 			account.upsell = 1;
-			account.xp = 10000;
+			// The top of the client's XP table, which matches level 100 (game/xptable.h); 10000 is level 6.
+			account.xp = XpTable::NormaliseXp(account.level, 10000);
 			account.grantAllAccess = true;
 			account.grantOnlineAccess = true;
 

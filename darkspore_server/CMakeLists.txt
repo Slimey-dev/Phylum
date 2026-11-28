@@ -151,6 +151,8 @@ add_executable(recap_tests
     tests/recentdamage_test.cpp
     tests/testenemyring_test.cpp
     tests/castpursuit_test.cpp
+    tests/requestsyncs_test.cpp
+    tests/sendreceipts_test.cpp
     tests/gambitreach_test.cpp
     tests/rangepoint_test.cpp
     tests/hitdescriptors_test.cpp
@@ -161,6 +163,7 @@ add_executable(recap_tests
     tests/aggrolist_test.cpp
     tests/aibrain_test.cpp
     tests/runningcasts_test.cpp
+    tests/deathrules_test.cpp
     tests/projectilepasslist_test.cpp
     tests/walktimer_test.cpp
     tests/pursuit_test.cpp
@@ -188,6 +191,9 @@ add_executable(recap_tests
     tests/animationtrace_test.cpp
     tests/requestlog_test.cpp
     tests/accountid_test.cpp
+    tests/xptable_test.cpp
+    tests/cashout_test.cpp
+    tests/notifyevent_test.cpp
     source/game/scriptsource.cpp
     source/game/scriptgaps.cpp
     source/game/projectilesweep.cpp
@@ -211,6 +217,8 @@ add_executable(recap_tests
     source/game/recentdamage.cpp
     source/game/testenemyring.cpp
     source/game/castpursuit.cpp
+    source/game/requestsyncs.cpp
+    source/raknet/sendreceipts.cpp
     source/game/gambitreach.cpp
     source/game/rangepoint.cpp
     source/game/hitdescriptors.cpp
@@ -244,8 +252,11 @@ add_executable(recap_tests
     source/game/abilityunlocks.cpp
     source/game/bindingdestructors.cpp
     source/game/animationtrace.cpp
+    source/game/notifyevent.cpp
     source/http/requestlog.cpp
     source/sporenet/accountid.cpp
+    source/game/cashout.cpp
+    source/game/xptable.cpp
     source/utils/casepath.cpp
     source/game/level.cpp
     source/game/collision.cpp

@@ -615,6 +615,11 @@ namespace {
 			if id and boundBy[id] == cast then
 				boundBy[id] = nil
 			end
+			-- Any cast that held its agent lets go of it (0xa65360 clears the instance's +0x2c), so the
+			-- agent's death no longer ends it (0xa20dd0 skips it; Instance::EndCastsAtDeath).
+			if cast and cast.ability and cast.ability.requiresAgent then
+				cast.agentReleased = true
+			end
 			-- A cast that has its agent lets go of the player's hero (0xa65360 sends the type-4 release
 			-- with the request's sync, instance+0x138). It has it from the start when the definition's
 			-- +0x5a is set, which docs/events.md reads as requiresAgent (INFERRED).
@@ -696,8 +701,8 @@ namespace {
 		function nDebug.LogToConsole() end
 		function nDebug.DrawLine() end
 
+		-- Notify and NotifyPlayer are C++ (Lua::RegisterEvent), bound once this buffer has run.
 		nEvent = nEvent or {}
-		function nEvent.Notify() end
 	)lua";
 
 	constexpr const char* objectApi = R"lua(
@@ -1284,6 +1289,7 @@ namespace {
 				maxStackCount = GetRankedValueHelper(modifier.maxStackCount or 0, rank) or 0,
 				activation = modifier.activationType or 0,
 				deactivation = modifier.deactivationType or 0,
+				finishOnDeath = modifier.finishOnDeath == true,
 				bound = hasAnyFlag(debuffs, boundDebuffs),
 				isBuff = hasFlag(descriptors, nDescriptors.IsBuff),
 				isDebuff = hasFlag(descriptors, nDescriptors.IsDebuff),
@@ -2255,6 +2261,7 @@ namespace Game {
 			spec.activation = static_cast<ActivationType>(settings.get<uint8_t>("activation"));
 			spec.deactivation = static_cast<DeactivationType>(settings.get<uint8_t>("deactivation"));
 			spec.bound = settings["bound"];
+			spec.finishOnDeath = settings.get_or("finishOnDeath", false);
 
 			const auto& objects = GetGame().GetObjectManager();
 			const auto target = objects.Get(agent);
@@ -2326,6 +2333,7 @@ namespace Game {
 
 		LoadBuffer(setupApi);
 		LoadBuffer(castApi);
+		RegisterEvent();
 		LoadBuffer(objectApi);
 		LoadBuffer(modifierApi);
 		LoadBuffer(vectorApi);

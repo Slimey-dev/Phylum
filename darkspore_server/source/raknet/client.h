@@ -7,6 +7,7 @@
 #include "types.h"
 
 #include "game/heroaction.h"
+#include "game/requestsyncs.h"
 
 #include <RakPeerInterface.h>
 #include <memory>
@@ -79,6 +80,10 @@ namespace RakNet {
 			const std::optional<Game::HeroAction::BusyWindow>& GetBusyWindow() const;
 			void SetBusyWindow(std::optional<Game::HeroAction::BusyWindow> window);
 
+			// The syncs of this client's requests answered lately (type 1, type 8), to know a retry and a
+			// request sent twice (Server::HandleActionCommand).
+			Game::RequestSyncs& GetRequestSyncs() { return mRequestSyncs; }
+
 		private:
 			// Client To Server
 			
@@ -102,6 +107,7 @@ namespace RakNet {
 			std::optional<PendingBasicAttack> mPendingBasicAttack;
 			std::optional<PendingBasicAttack> mPendingSquadRequest;
 			std::optional<Game::HeroAction::BusyWindow> mBusyWindow;
+			Game::RequestSyncs mRequestSyncs;
 
 			friend class Server;
 	};

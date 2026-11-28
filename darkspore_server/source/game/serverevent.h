@@ -8,6 +8,7 @@
 
 #include <BitStream.h>
 #include <cstdint>
+#include <string>
 
 // predefined
 namespace SporeNet {
@@ -71,6 +72,9 @@ namespace Game {
 
 			virtual explicit operator bool() const = 0;
 
+			// Its fields for the trace's SERVEREVENT lines, e.g. "asset=1408572010 object=2 index=0".
+			virtual std::string Describe() const = 0;
+
 			void SetIgnoredPlayerBits(uint8_t bits);
 
 			// virtual void WriteTo(RakNet::BitStream& stream) const = 0; // UNUSED
@@ -85,6 +89,7 @@ namespace Game {
 	class ServerEvent : public ServerEventBase {
 		public:
 			explicit operator bool() const override;
+			std::string Describe() const override;
 
 			void WriteReflection(RakNet::BitStream& stream) const override;
 
@@ -105,6 +110,11 @@ namespace Game {
 			// (0xa082c0 fills +0x58). Written only when set, so other events are unchanged.
 			int32_t mTextValue = 0;
 
+			// clientEventID (field 15, +0x5c): a script's nEvent.Notify can name one instead of an asset
+			// (template_modifier_cage's PlayerTrapped, the tunnel teleporter's PlayerEnteredTunnel). The
+			// client hands such an event to 0x4e17e0, not to its effects (0x539e90). Written only when set.
+			uint32_t mClientEventId = 0;
+
 			uint8_t mEffectIndex = 0;
 
 			bool mRemove = false;
@@ -116,6 +126,7 @@ namespace Game {
 	class ClientEvent : public ServerEventBase {
 		public:
 			explicit operator bool() const override;
+			std::string Describe() const override;
 
 			void SetEventId(ClientEventID eventId);
 			void SetLootPickup(uint8_t playerId, const SporeNet::Part& part);

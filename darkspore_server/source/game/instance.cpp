@@ -9,6 +9,7 @@
 #include "castpayment.h"
 #include "damageevents.h"
 #include "facing.h"
+#include "hitdescriptors.h"
 #include "actionevents.h"
 #include "abilityeventdelivery.h"
 #include "passivemodifiers.h"
@@ -49,27 +50,11 @@
 namespace Game {
 	// CashOutData
 	void CashOutData::WriteTo(RakNet::BitStream& stream) const {
-		using RakNet::bytes_to_bits;
-		using RakNet::ReallocateStream;
-
-		constexpr auto size = bytes_to_bits(0x2C8);
-
-		auto writeOffset = ReallocateStream(stream, size);
-
-		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x00));
-		Write(stream, mPlanetsCompleted);
-		Write(stream, mDna);
-
-		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x34));
-		for (const auto medalCount : mGoldMedals) { Write(stream, medalCount); }
-		for (const auto medalCount : mSilverMedals) { Write(stream, medalCount); }
-		for (const auto medalCount : mBronzeMedals) { Write(stream, medalCount); }
-
-		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x64));
-		for (const auto chance : mUniqueChances) { Write(stream, chance); }
-		for (const auto chance : mRareChances) { Write(stream, chance); }
-
-		stream.SetWriteOffset(writeOffset + size);
+		// One copy of all 712 bytes. RakNet never zeroes a stream's new space (BitStream.cpp, both memsets
+		// commented out), so bytes skipped with SetWriteOffset went out as old stack or heap memory, and the
+		// client read XP, presence and the item records from them.
+		const auto bytes = Bytes();
+		stream.Write(reinterpret_cast<const char*>(bytes.data()), static_cast<unsigned int>(bytes.size()));
 	}
 
 	// Instance
@@ -380,12 +365,37 @@ namespace Game {
 	}
 
 	void Instance::OnObjectRevived(const ObjectPtr& object) {
-		if (object) {
-			mKillTally.OnRevived(object->GetId());
+		if (!object) {
+			return;
+		}
+		mKillTally.OnRevived(object->GetId());
+		// Its kill is given back, so killing it again counts once (KillCredit, INFERRED).
+		if (const auto player = mKillCredit.OnRevived(object->GetId()); player && *player < mLevelResults.size() &&
+			mLevelResults[*player].kills > 0) {
+			--mLevelResults[*player].kills;
+		}
+
+		// What OnObjectDeath set on the body comes off: the "dead" graphics state (creature nouns have no
+		// gfxStates, so the client falls back to the default model either way, 0xa18660) and the collision
+		// it lost, back to what it had before its death. Behavior_Death's exit asks for collision again
+		// through nPhysics.SetObjectAsCollidable, but that is the client's physics body (0xa24400), not
+		// this networked flag, and nothing else gave it back. INFERRED: the client never clears
+		// mbHasCollision at a creature's death, so the value before it is what the client still holds.
+		if (const auto& noun = object->GetNoun(); noun && noun->IsCreature()) {
+			SendObjectGfxState(object, 0);
+			if (const auto it = mCollisionAtDeath.find(object->GetId()); it != mCollisionAtDeath.end()) {
+				object->SetHasCollision(it->second);
+				mCollisionAtDeath.erase(it);
+			}
 		}
 	}
 
-	void Instance::OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId) {
+	void Instance::OnObjectRemoved(uint32_t id) {
+		mKillCredit.Forget(id);
+		mCollisionAtDeath.erase(id);
+	}
+
+	void Instance::OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId, std::optional<uint32_t> hit) {
 		if (!object) {
 			return;
 		}
@@ -396,11 +406,13 @@ namespace Game {
 		if (mBoss.IsBoss(object->GetId())) {
 			OnBossDead();
 		}
+		mKillCredit.Forget(object->GetId());
 		if (object->IsPlayerControlled()) {
 			OnHeroDeath(object);
 		} else if (const auto player = PlayerOf(killerId); player < mLevelResults.size() && object->GetNoun() && object->GetNoun()->IsCreature()) {
 			// An enemy a player's hero (or its pet) killed, for the end-of-level panel.
 			++mLevelResults[player].kills;
+			mKillCredit.OnKill(object->GetId(), player);
 		}
 
 		// The death drop (0x9ce140 through nGameObject.DropStuffForObject's path, which nothing in the client
@@ -432,16 +444,39 @@ namespace Game {
 
 		mModifiers->OnAgentDeath(object->GetId());
 
-		// The dead walk no more. Its running casts are left to end on their own: ending them here ran
-		// their Deactivate steps, which undid the stats a resurrect then needed.
+		// The dead walk no more.
 		if (const auto& locomotion = object->GetLocomotionData(); locomotion && !object->IsPlayerControlled()) {
 			locomotion->Stop();
 			MoveObject(object, *locomotion, MoveOrigin::Server, "death");
 		}
 
+		// A dead mob's cast that needs it ends now, before its death animation goes out, as the client's
+		// death leaf ends the ability its brain started (EndsWithAgentDeath). Left to run, a Zelem's Blink
+		// teleported its corpse and fired, and a dead Reparatron's Repair went on and raised the corpse it
+		// worked on (1-1, objects 300 and 299). A hero has no brain: its casts are left to end on their
+		// own, since ending them ran their Deactivate steps, which undid the stats a resurrect needed.
+		// INFERRED: a hero's summon (pet) is treated as a mob here. 0x9d6860 gives it the creature tree,
+		// so its death leaf would stop its cast too, but that was not stepped.
+		// Ending a cast runs its Deactivate step and drops what it would do after its next wait, so a shot
+		// whose damage comes after its timetohit wait deals none once its shooter died. (Merged: the sync
+		// track's wider rule, every cast but a finishOnDeath one, is this one; it covered the same Blink and
+		// Repair cases, and 0xa20dd0 skips a cast that released its agent.)
+		const auto& deadNoun = object->GetNoun();
+		const bool deadCreature = deadNoun && deadNoun->IsCreature();
+		if (!object->IsPlayerControlled() && deadCreature) {
+			EndCastsAtDeath(object);
+		}
+
+		// A mob whose brain runs nBehavior_Death gets its death animation and its body's end from it
+		// (SetAnimationStateToDeath, the critical kill's 3.1 s, the 10 s wait and 5 s fade). The client
+		// itself sends no death animation of its own: every SetAnimationState it sends comes from a Lua
+		// binding (0xa1fdd0's callers), so sending one here too played two, a different one on crits.
+		const auto* deadAI = object->GetAI();
+		const bool scriptedDeath = !object->IsPlayerControlled() && deadAI && deadAI->RunsDeathBehavior();
+
 		// A mob's body goes after a while. Approximate: the time is not known yet.
-		if (!object->IsPlayerControlled() && object->GetNoun() && object->GetNoun()->IsCreature()) {
-			mCorpses.push_back({ object, utils::get_milliseconds() + corpseMilliseconds });
+		if (!object->IsPlayerControlled() && deadCreature) {
+			mCorpses.push_back({ object, utils::get_milliseconds(), scriptedDeath });
 		}
 
 		SendObjectGfxState(object, utils::hash_id("dead"));
@@ -449,11 +484,32 @@ namespace Game {
 		const auto& noun = object->GetNoun();
 		if (noun) {
 			if (noun->IsCreature()) {
+				// Kept for a revive (OnObjectRevived). The first death's: a second one finds it cleared.
+				mCollisionAtDeath.try_emplace(object->GetId(), object->HasCollision());
 				object->SetHasCollision(false);
 			}
 
 			const auto& animation = noun->GetCharacterAnimation();
-			if (animation) {
+			if (hit) {
+				// Kept on the victim now, not only by nGameObject.TakeDamage's caller after the hit: every hit
+				// that kills (a C++ one too) leaves the bits the death is picked from.
+				mLua->CreatePrivateTable(object->GetId())[HitDescriptors::privateKey] = *hit;
+			}
+			if (animation && !scriptedDeath && hit && object->HasCombatantData()) {
+				// The death SetAnimationStateToDeath picks from the same hit (0xa018d0), which nBehavior_Death
+				// then asks for 50 ms later and is not sent again. A placeholder here (the melee critical
+				// death for every critical kill) and the family's 50 ms later blended the fall into another.
+				// A mob that runs nBehavior_Death (scriptedDeath) gets its one death animation from the
+				// behavior, which picks it from the bits kept above.
+				uint32_t deathState = HitDescriptors::fallbackDeathState;
+				for (const auto type : HitDescriptors::DeathAnimations(*hit)) {
+					if (const auto [death, _] = animation->GetAnimationData(type); death != 0) {
+						deathState = death;
+						break;
+					}
+				}
+				SendAnimationState(object, deathState);
+			} else if (animation && !scriptedDeath) {
 				uint32_t deathState = 0;
 				if (critical) {
 					// replace 0 with damage type
@@ -478,7 +534,7 @@ namespace Game {
 
 			// Not a hero's body: its player still holds it, the next hero comes in where it lies
 			// (DeployNextCreature, 0xa04610) and a resurrect orb brings it back.
-			if (critical && !object->IsPlayerControlled()) {
+			if (critical && !object->IsPlayerControlled() && !scriptedDeath) {
 				object->MarkForDeletion();
 			}
 		}
@@ -487,6 +543,30 @@ namespace Game {
 		// percent the death has just moved.
 		if (mLevelObjectives && mObjectivesStarted) {
 			mLevelObjectives->RaiseDeath(object->GetId(), killerId);
+		}
+	}
+
+	void Instance::EndCastsAtDeath(const ObjectPtr& object) {
+		auto& lua = *mLua;
+		const auto& casts = lua.GetRunningCasts();
+		for (const auto& entry : casts.Of(object->GetId())) {
+			if (!casts.IsRunning(entry)) {
+				continue;
+			}
+			const sol::table context = lua.GetCastContext(entry.thread);
+			if (!context.valid()) {
+				continue;
+			}
+			const sol::optional<sol::table> ability = context["ability"];
+			const auto script = ability ? lua.GetAbility(ability->get_or<uint32_t>("id", 0)) : nullptr;
+			// One that let go of its agent (nAbility.ReleaseAgent, 0xa65360 clears +0x2c) runs on: a hail's
+			// later shots, a drain's ticks.
+			const bool released = context.get_or("agentReleased", false);
+			if (script && EndsWithAgentDeath(script->RequiresAgent() && !released, script->FinishOnDeath())) {
+				lua.Trace(std::format("CAST ended by death ability={} object={}", script->GetId(), object->GetId()));
+				// At its next wait when the dying one's own cast dealt the blow (Lua::EndCast).
+				lua.EndCast(entry.thread);
+			}
 		}
 	}
 
@@ -714,12 +794,15 @@ namespace Game {
 			UpdateEncounters();
 
 			// Bodies whose time is up go, unless something brought them back.
-			std::erase_if(mCorpses, [newGameTime](const auto& corpse) {
-				const auto object = corpse.first.lock();
+			std::erase_if(mCorpses, [this, newGameTime](const auto& corpse) {
+				const auto object = corpse.object.lock();
 				if (!object || object->IsMarkedForDeletion() || object->GetHealth() > 0) {
 					return true;
 				}
-				if (newGameTime < corpse.second) {
+				const auto deadline = corpse.scripted ?
+					ScriptedCorpseDeadline(corpse.deathMs, mLua->GetDeathTimerEndMs(object->GetId())) :
+					corpse.deathMs + corpseMilliseconds;
+				if (newGameTime < deadline) {
 					return false;
 				}
 				object->MarkForDeletion();
@@ -921,8 +1004,32 @@ namespace Game {
 			if (!data) {
 				return std::nullopt;
 			}
-			const uint32_t layer = mesh->LayerForRadius(Object::GetNounFootprintRadius(*data));
-			return ScatterSpawn(*mesh, layer, point, spawnScatter, [&random] { return random.Unit(); });
+			const float radius = Object::GetNounFootprintRadius(*data);
+			const uint32_t layer = mesh->LayerForRadius(radius);
+			// Not on top of a live creature, nor of one placed earlier in the same wave: two spawns from
+			// neighbouring points stood 0.1 m apart, which the client's movers pushed apart and the server
+			// never learned (play test 5, objects 88 and 92). DirectorSpawner::Update places a whole wave
+			// before UpdateDirector creates any of it, so the wave's own are kept in mDirectorWave.
+			// INFERRED stand-in for the client's physics test of the try (see ScatterSpawn).
+			// The query tests each object's bounding box against the circle, so a big creature whose box
+			// reaches it is found whatever its size; the margin is for a footprint (preset extents) wider
+			// than its box. INFERRED: 15 m, the sweep's largest target (ObjectManager::SweepObjects); a
+			// creature whose footprint reaches further than both is not seen.
+			constexpr float footprintMargin = 15.f;
+			auto isFree = [this, radius](const glm::vec3& at) {
+				std::vector<SpawnFootprint> others = mDirectorWave;
+				for (const auto& other : mObjectManager->GetObjectsInRadius(BoundingSphere(at, radius + footprintMargin), {})) {
+					const auto& noun = other->GetNoun();
+					if (!noun || !noun->IsCreature() || !other->HasCombatantData() || other->GetHealth() <= 0) {
+						continue;
+					}
+					others.push_back({ other->GetPosition(), other->GetFootprintRadius() });
+				}
+				return IsClearOf(at, radius, others);
+			};
+			const auto placed = ScatterSpawn(*mesh, layer, point, spawnScatter, [&random] { return random.Unit(); }, isFree);
+			mDirectorWave.push_back({ placed, radius });
+			return placed;
 		});
 	}
 
@@ -951,7 +1058,9 @@ namespace Game {
 		// Approximate: the talk judges "doing well" by the players' health and how many creatures are
 		// alive; this looks at the heroes' health alone.
 		const bool doingWell = maxHealth <= 0.f || health >= 0.5f * maxHealth;
+		mDirectorWave.clear();
 		const auto spawns = mDirectorSpawner.Update(heroes, doingWell, mDirectorPool, mDirectorDifficulty, mDirectorRandom);
+		mDirectorWave.clear();
 		for (const auto& spawn : spawns) {
 			const auto& object = SpawnCreature(spawn.noun, spawn.position, spawn.orientation);
 			if (object) {
@@ -1083,8 +1192,10 @@ namespace Game {
 				locomotion->EndWalk();
 			}
 			// A walker's stop is where the server walked it, and the clients' movers keep the position
-			// themselves (0x9ea1a0 copies it every frame), so no ObjectUpdate carries it.
-			if (walker && !locomotionData.IsTeleport()) {
+			// themselves (0x9ea1a0 copies it every frame), so no ObjectUpdate carries it. Nor does a hero's
+			// plain stop, INFERRED: its client has it where it walked it, and the server only where the last
+			// command was sent from, so sending the server's position would move the client's hero.
+			if ((walker || object->IsPlayerControlled()) && !locomotionData.IsTeleport()) {
 				object->SetPositionSimulated(locomotionData.GetGoalPosition());
 			} else {
 				object->SetPosition(locomotionData.GetGoalPosition());
@@ -1095,10 +1206,13 @@ namespace Game {
 				return;
 			}
 			// Only a teleport moves the client's object (ObjectTeleport, 0x5392f0, warps it). Any other
-			// stop of something the player doesn't steer, a death, a behavior's exit or a script's
-			// Stop, goes as ObjectPlayerMove 0x020, which stops the client's walk where it has the
-			// object (0x9f8de0): teleported to the server's guess, every corpse snapped across the floor.
-			const bool teleport = object->IsPlayerControlled() || locomotionData.IsTeleport();
+			// stop, a death, a behavior's exit or a script's Stop, goes as ObjectPlayerMove 0x020, which
+			// stops the client's walk where it has the object (0x9f8de0): teleported to the server's guess,
+			// every corpse snapped across the floor. A hero's too: native nLocomotion.Stop (0xa00610 ->
+			// 0xa14d70, 0xa20210) sends message 0x12, ObjectPlayerMove, and only TeleportObject and
+			// TeleportAndFace send 0x10 (0xa20110). As a teleport, a teleporter's or an obelisk's or the
+			// exit's Stop put the hero back where its last command was sent from (2 units at the exit).
+			const bool teleport = locomotionData.IsTeleport();
 			if (mLua && walker) {
 				const auto& at = object->GetPosition();
 				mLua->Trace(std::format("{} object={} at={:.1f},{:.1f},{:.1f} cause={}", teleport ? "TELEPORT" : "STOP",
@@ -1126,8 +1240,15 @@ namespace Game {
 			if (const auto& locomotion = object->GetLocomotionData()) {
 				locomotion->ClearTeleport();
 			}
+			// Sent; the update must not send it again as a teleport. A hero's stays marked: its own client
+			// drops the ObjectPlayerMove unless it counts the hero busy (0x5393d0 -> 0x4dfa10), and takes
+			// the update's LocomotionDataUpdate always (0x539900), whose 0x020 stops its mover where it is
+			// (0x9ea1a0 -> 0x9f8de0; the goal is not used). One such update, not one here and one there.
+			// INFERRED: that EA's server sent the owner that update at all. Native Stop (0xa00610 -> 0xa14d70,
+			// 0xa20210) is only known to send message 0x12; whether it also marked the locomotion for
+			// replication is not checked. If it did not, a late script Stop on a walking hero stops the
+			// player's next walk here, where native it would have been dropped (see the plan).
 			if (!object->IsPlayerControlled()) {
-				// Sent; the update must not send it again as a teleport.
 				object->SetFlags(object->GetFlags() & ~Object::UpdateLocomotion);
 			}
 		} else if (walker) {
@@ -1463,7 +1584,7 @@ namespace Game {
 		return !(payment.GetCost().manual && mLua->HasUnpaidCast(object->GetId(), abilityId));
 	}
 
-	bool Instance::PursueBeforeCast(const ObjectPtr& object, RakNet::CombatData& combatData) {
+	bool Instance::PursueBeforeCast(const ObjectPtr& object, RakNet::CombatData& combatData, uint8_t sync, uint32_t index) {
 		const auto& ability = mLua->GetAbility(combatData.abilityId);
 		if (!object || !ability) {
 			return false;
@@ -1473,6 +1594,9 @@ namespace Game {
 		cast.casterId = object->GetId();
 		cast.abilityId = combatData.abilityId;
 		cast.targetId = combatData.targetId;
+		cast.sync = sync;
+		cast.index = index;
+		cast.rank = combatData.abilityRank;
 		cast.shouldPursue = ability->ShouldPursue();
 		if (cast.shouldPursue && cast.targetId != 0) {
 			if (const auto& target = mObjectManager->Get(cast.targetId)) {
@@ -1867,10 +1991,15 @@ namespace Game {
 		}
 	}
 
-	void Instance::EndHeldInput(const ObjectPtr& object) {
-		if (object) {
-			// A cancelled chase: the same cast later is a new one, not the arrival.
-			mCastPursuit.Forget(object->GetId());
+	std::optional<CastPursuit::Chase> Instance::FindChase(uint32_t objectId, uint8_t sync) const {
+		return mCastPursuit.Find(objectId, sync, GetTime());
+	}
+
+	void Instance::ForgetChase(uint32_t objectId, std::optional<uint8_t> sync) {
+		if (sync) {
+			mCastPursuit.Forget(objectId, *sync);
+		} else {
+			mCastPursuit.Forget(objectId);
 		}
 	}
 
@@ -2386,13 +2515,14 @@ namespace Game {
 			mChainData.SetCompleted(true);
 			mChainData.SetProgression(1);
 
-			mCashOutData.mDna = 50;
-			mCashOutData.mPlanetsCompleted = 2;
-			mCashOutData.mGoldMedals.fill(3);
-			mCashOutData.mSilverMedals.fill(1);
-			mCashOutData.mBronzeMedals.fill(4);
-			mCashOutData.mUniqueChances.fill(50);
-			mCashOutData.mRareChances.fill(30);
+			mCashOutData = {};
+			mCashOutData.planetsCompleted = 2;
+			mCashOutData.goldMedals.fill(3);
+			mCashOutData.silverMedals.fill(1);
+			mCashOutData.bronzeMedals.fill(4);
+			mCashOutData.uniqueChances.fill(50);
+			mCashOutData.rareChances.fill(30);
+			FillCashOutRewards();
 
 			mServer->SendReconnectPlayer(client, GameState::ChainVoting);
 			mServer->SendDebugPing(client);
@@ -2629,10 +2759,20 @@ namespace Game {
 		}
 	}
 
+	// Every effect and client event the server sends, for reading a session back: the packet log names
+	// only the packet. A dropped one (nothing to show, or no player) is traced too.
+	void Instance::TraceServerEvent(const ServerEventBase& serverEvent, std::string_view to) {
+		if (mLua) {
+			mLua->Trace(std::format("SERVEREVENT {} to={}", serverEvent.Describe(), to));
+		}
+	}
+
 	void Instance::SendServerEvent(const ServerEventBase& serverEvent) {
 		if (!serverEvent) {
+			TraceServerEvent(serverEvent, "dropped");
 			return;
 		}
+		TraceServerEvent(serverEvent, "all");
 
 		for (const auto& [_, client] : mServer->GetClients()) {
 			mServer->SendServerEvent(client, serverEvent);
@@ -2641,8 +2781,10 @@ namespace Game {
 
 	void Instance::SendServerEvent(const PlayerPtr& player, const ServerEventBase& serverEvent) {
 		if (!serverEvent || !player) {
+			TraceServerEvent(serverEvent, "dropped");
 			return;
 		}
+		TraceServerEvent(serverEvent, std::format("player{}", static_cast<uint32_t>(player->GetId())));
 
 		const auto& client = mServer->GetClient(player->GetId());
 		if (client) {
@@ -2716,10 +2858,7 @@ namespace Game {
 
 		ClientEvent lootEvent;
 		lootEvent.SetLootPickup(player->GetId(), *object->GetLootData());
-
-		for (const auto& [_, client] : mServer->GetClients()) {
-			mServer->SendServerEvent(client, lootEvent);
-		}
+		SendServerEvent(lootEvent);
 	}
 
 	void Instance::PickupCatalyst(const PlayerPtr& player, const ObjectPtr& object) {
@@ -2746,10 +2885,7 @@ namespace Game {
 			// TODO: add bounce
 			ClientEvent catalystEvent;
 			catalystEvent.SetCatalystPickup(player->GetId());
-
-			for (const auto& [_, client] : mServer->GetClients()) {
-				mServer->SendServerEvent(client, catalystEvent);
-			}
+			SendServerEvent(catalystEvent);
 		}
 	}
 }

@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <tuple>
 #include <array>
+#include <cstring>
 
 // TODO: Use broadcast to send packets instead of loops
 
@@ -412,13 +413,22 @@ namespace RakNet {
 				break;
 			}
 
-			case ID_SND_RECEIPT_ACKED: {
-				// Packet was successfully accepted.
-				break;
-			}
-
+			// Bytes 1-4: the receipt number Send got, in native order (MessageIdentifiers.h). Only counted, and
+			// reported once a minute, so a play test shows whether walk commands are lost (docs/sync.md).
+			case ID_SND_RECEIPT_ACKED:
 			case ID_SND_RECEIPT_LOSS: {
-				// Packet was dropped. Add code to resend?
+				if (packet->length >= 5) {
+					uint32_t receipt = 0;
+					std::memcpy(&receipt, packet->data + 1, sizeof(receipt));
+					if (packetType == ID_SND_RECEIPT_ACKED) {
+						mReceipts.Acked(receipt);
+					} else {
+						mReceipts.Lost(receipt);
+					}
+				}
+				if (const auto line = mReceipts.Report(utils::get_milliseconds(), [](uint8_t id) { return to_string(static_cast<PacketID>(id)); })) {
+					std::cout << *line << std::endl;
+				}
 				break;
 			}
 
@@ -498,8 +508,9 @@ namespace RakNet {
 	}
 
 	void Server::RemoveClient(Packet* packet) {
-		if (packet) {
-			mClients.erase(packet->systemAddress);
+		if (packet && mClients.erase(packet->systemAddress) > 0) {
+			// For scripts/npc_sync.py, which ends a report here: the instance runs on with no one to send to.
+			mGame.GetLua().Trace(std::format("PLAYER left=1 clients={}", mClients.size()));
 		}
 	}
 
@@ -552,7 +563,13 @@ namespace RakNet {
 			return;
 		}
 
-		mSelf->Send(&stream, HIGH_PRIORITY, reliability, 0, client->mSystemAddress, false);
+		const auto receipt = mSelf->Send(&stream, HIGH_PRIORITY, reliability, 0, client->mSystemAddress, false);
+		if (receipt != 0 && reliability == UNRELIABLE_WITH_ACK_RECEIPT) {
+			const auto* data = stream.GetData();
+			if (stream.GetNumberOfBytesUsed() > 0) {
+				mReceipts.Sent(receipt, data[0], utils::get_milliseconds());
+			}
+		}
 #if 1 // if logging
 		stream.ResetReadPointer();
 
@@ -798,7 +815,8 @@ namespace RakNet {
 		// A check's hero is no deck's: there, the player's hero is the object it controls.
 		bool stale = false;
 		const auto deployed = player->GetDeployedCharacterObject();
-		if (deployed ? object == deployed : object->IsPlayerControlled() && object->GetPlayerIndex() == player->GetId()) {
+		const bool ownHero = deployed ? object == deployed : object->IsPlayerControlled() && object->GetPlayerIndex() == player->GetId();
+		if (ownHero) {
 			const auto lead = static_cast<int32_t>(command.data.inputSyncStamp - object->GetInputSyncStamp());
 			stale = lead < 0;
 			if (!stale) {
@@ -811,6 +829,59 @@ namespace RakNet {
 				object->SetInputSyncStamp(object->GetInputSyncStamp());
 				mGame.GetLua().Trace(std::format("STALE object={} stamp={} server={}", object->GetId(),
 					command.data.inputSyncStamp, object->GetInputSyncStamp()));
+			}
+		}
+
+		// A request sent again. The client's pursuit arrival (0x4d5f50) builds its retry with the pursuit
+		// slot's sync, target 0 and the flag byte 1 (0x4d53c0), and can send it a second time: its local
+		// range check for the retry (0x4e54d0 -> 0x9de710, against the stored point only) can put the same
+		// sync back into the slot (0x4d5a90, result 3) before the type 1 for it comes, and the next request
+		// then refills the slot's point. It also retries a request it judged out of range itself, which
+		// the server had already run. Taken as new, the copy was held behind the swing it duplicated, the
+		// player's real next request answered "held dropped" for it (0x4dec70 clears it on the client), and
+		// it ran later as a second targetless swing that froze the hero (sync 151, 0.9 s, play test 5).
+		// So a retry is known by its sync: one the server accepted (type 1) is dropped unanswered. The type 1
+		// for it already cleared the client's pending and pursuit slots (0x4d64d0 case 1, any sync) and
+		// moved its gate byte past it, so no copy can be predicted again (0x4d5a90 refuses older syncs).
+		// One that arrives for a live chase casts what the chase asked for: the client rebuilds the index as
+		// the first bar slot with the same id (0x4d50e0), so a squad slot comes back as a hero slot (7 -> 4)
+		// and a request made before the type 8 came takes its sync (case 8 does not compare it). One for a
+		// chase the server already ended (another cast in between) is answered at once: case 2 with that
+		// sync ends the client's pursuit. A copy of a request the server still holds (busy or cooldown, not
+		// answered yet) is dropped too: taken as new, it replaced the held one, whose type 2 ended the chase
+		// and the client's prediction, and the copy then ran with no target. The sync rules used here are
+		// confirmed in the client: 0x4d64d0 cases 1, 2 and 8, 0x4d5a90 (gate byte +0, result 3), 0x4d5f50,
+		// 0x4d53c0 and 0x4d50e0. The windows they are kept for are INFERRED (RequestSyncs).
+		if ((command.data.type == ActionCommand::UseCharacterAbility || command.data.type == ActionCommand::UseSquadAbility) &&
+			Game::RequestSyncs::IsRetryShape(command.ability.targetId, command.ability.unk)) {
+			const auto sync = command.data.unk[0];
+			auto& syncs = client->GetRequestSyncs();
+			// The game clock, as the chase's (CastPursuit::timeoutMs is counted with it).
+			const auto now = mGame.GetTime();
+			if (syncs.Was(sync, Game::RequestSyncs::Answer::Accepted, now)) {
+				TraceAction(std::format("duplicate object={} sync={} index={} cause=accepted", object->GetId(), sync, command.ability.index));
+				return;
+			}
+			for (const bool squad : { false, true }) {
+				if (const auto& pending = client->GetPendingBasicAttack(squad);
+					pending && pending->command.data.unk[0] == sync && pending->command.data.objectId == command.data.objectId) {
+					TraceAction(std::format("duplicate object={} sync={} index={} cause=held", object->GetId(), sync, command.ability.index));
+					return;
+				}
+			}
+			if (const auto chase = mGame.FindChase(object->GetId(), sync)) {
+				if (chase->abilityId != abilityId || chase->index != command.ability.index || command.data.type != ActionCommand::UseCharacterAbility) {
+					TraceAction(std::format("retry object={} sync={} index={}->{} ability={}", object->GetId(), sync, command.ability.index,
+						chase->index, chase->abilityId));
+				}
+				// Only a hero's own ability is chased (AnswerAbilityRequest; a squad request never pursues).
+				command.data.type = ActionCommand::UseCharacterAbility;
+				command.ability.index = static_cast<uint8_t>(chase->index);
+				command.ability.rank = chase->rank;
+				abilityId = chase->abilityId;
+			} else if (syncs.Was(sync, Game::RequestSyncs::Answer::Pursued, now)) {
+				RejectRequest(client, sync, command.data.objectId, "chase ended");
+				return;
 			}
 		}
 
@@ -848,11 +919,17 @@ namespace RakNet {
 				// A stale command's walk starts where the server has the hero, not where it was.
 				locomotionData->SetPartialGoalPosition(stale ? object->GetPosition() : command.data.position);
 				locomotionData->SetGoalFlags(locomotionData->GetGoalFlags() | command.movement.goalFlags);
+				if (teleportMovement) {
+					// A hero's stop is no teleport any more (Instance::MoveObject): this one is.
+					locomotionData->TeleportAndFace(command.movement.goalPosition, glm::vec3(0.f));
+				}
 
 				mGame.MoveObject(object, *locomotionData, Game::Instance::MoveOrigin::Player);
 
 				// A move ends a held attack, and a basic request still waiting is answered.
 				RejectPendingBasicAttack(client);
+				// And the client's pursuit (0x4e5b90 case 3 clears its slot +0x84/+0x88).
+				mGame.ForgetChase(object->GetId());
 
 				// A move order is a new action (the client's move-goal setter 0xa148c0 raises it).
 				if (auto events = mGame.GetActionEvents()) {
@@ -869,8 +946,33 @@ namespace RakNet {
 					return;
 				}
 
-				// TODO: properly use the data received
+				// The client's pursuit ends with its stop (0x4e5b90 case 4 clears its slot +0x84/+0x88).
+				mGame.ForgetChase(object->GetId());
+
+				// The player's own stop, while the hero walks where its client walks it. The client stopped the
+				// hero itself as it sent this (0x4df800 -> 0x4df6e0 -> 0x4e5b90 case 4 -> 0xa14d70), so the
+				// stop is not sent back to it: it takes a LocomotionDataUpdate for its own hero too (0x539900,
+				// no local-avatar check), and one that came after its next move order stopped that walk until
+				// the move after it. Other players' clients still get it. A walk the server gives the hero (a
+				// charge) is stopped on its client as before: that client learns of it only this way. So is a
+				// jump the server gives it: cut short, Stop() makes it a teleport down to the ground, which
+				// every client needs (the clients play a jump on to its end).
+				const bool playersStop = ownHero && !locomotionData->IsWalkingTracked() && !locomotionData->IsJumping();
+				if (playersStop && !stale) {
+					// Where the command says it stopped, not the server's guess along the walk (Stop() would
+					// take that from a walk under way).
+					locomotionData->EndWalk();
+				}
 				locomotionData->Stop();
+				if (playersStop) {
+					locomotionData->Unmark();
+					locomotionData->ClearTeleport();
+					for (const auto& [_, other] : mClients) {
+						if (other != client) {
+							SendLocomotionMove(other, object, *locomotionData);
+						}
+					}
+				}
 				break;
 			}
 
@@ -885,6 +987,13 @@ namespace RakNet {
 
 			// Ability
 			case ActionCommand::UseCharacterAbility: {
+				// The client's pursuit sending a request the server already accepted (HeroAction::IsResendOfAccepted):
+				// no reply. Seen in play: EnergySentinelActive's sync sent again with index 4, refused "no ability".
+				if (Game::HeroAction::IsResendOfAccepted(client->GetBusyWindow(), object->GetId(), command.data.unk[0], utils::get_milliseconds())) {
+					TraceAction(std::format("ignored object={} sync={} index={} cause=resend of accepted", object->GetId(), command.data.unk[0],
+						command.ability.index));
+					break;
+				}
 				if (abilityId != 0) {
 					AnswerAbilityRequest(client, object, command, abilityId, 0);
 				} else {
@@ -922,7 +1031,9 @@ namespace RakNet {
 				// took its place in the client's queue (0x4dfb20), so it never will: that one is dropped.
 				AnswerPendingIfReady(client, false);
 				RejectPendingBasicAttack(client);
-				mGame.EndHeldInput(object);
+				// The chase stays: 0x4dfb20 only sets the queued request's bytes, and nothing on the type-10
+				// path touches the client's pursuit slot (0x4e5b90 has no case 10), so its arrival retry still
+				// comes. Forgotten here, that retry ran with no target (sync 228, play test 5).
 				break;
 			}
 
@@ -1012,10 +1123,11 @@ namespace RakNet {
 			return;
 		}
 
-		if (mGame.PursueBeforeCast(object, combatData)) {
+		if (mGame.PursueBeforeCast(object, combatData, command.data.unk[0], command.ability.index)) {
 			RejectPendingBasicAttack(client);
 			TraceAction(std::format("reply=8 object={} sync={} ability={} target={}", object->GetId(), command.data.unk[0],
 				combatData.abilityId, combatData.targetId));
+			client->GetRequestSyncs().Record(command.data.unk[0], Game::RequestSyncs::Answer::Pursued, mGame.GetTime());
 			SendActionPursuit(client, command.data.unk[0], object->GetId());
 
 			// The hero walks to its target first, which is a new action too (0xa149c0).
@@ -1033,7 +1145,11 @@ namespace RakNet {
 			// arm back and swung twice. It waits for the swing instead and replaces any older one, as
 			// Darkspin's pending basic does. Any other refusal is rejected and leaves a waiting one.
 			if (answer.waits && basicSlot) {
-				HoldBasicAttack(client, command, abilityId, expiresAt, "cooldown");
+				// A pursuit's retry came without its target, and Decide has ended the chase that named it:
+				// the held copy keeps the target, or its release would cast at nothing.
+				ActionCommandData held = command;
+				held.ability.targetId = combatData.targetId;
+				HoldBasicAttack(client, held, abilityId, expiresAt, "cooldown");
 			} else {
 				RejectRequest(client, command.data.unk[0], command.data.objectId, "refused");
 			}
@@ -1141,6 +1257,10 @@ namespace RakNet {
 		reply.step = step.play.value_or(HeroAction::keepStep);
 		reply.userData = step.next;
 		SendActionAccepted(client, reply);
+		// A copy of this request is dropped (HandleActionCommand), and the client's pursuit ends with any
+		// type 1 (0x4d64d0 case 1 clears +0x34 whatever the sync), so the server's chase does too.
+		client->GetRequestSyncs().Record(reply.sync, Game::RequestSyncs::Answer::Accepted, mGame.GetTime());
+		mGame.ForgetChase(object->GetId());
 
 		// When the client counts its hero free again: the commit, or a channel's minimum time (0x4dec20).
 		const auto freeAt = HeroAction::FreeAt(reply.times, ability ? ability->GetMinimumChannelMs() : std::nullopt);
@@ -1171,6 +1291,8 @@ namespace RakNet {
 	void Server::RejectRequest(const ClientPtr& client, uint8_t sequence, uint32_t objectId, const std::string& cause) {
 		TraceAction(std::format("reply=2 object={} sync={} userData=-1 cause={}", objectId, sequence, cause));
 		SendActionReject(client, sequence, objectId);
+		// A type 2 with the chase's sync ends the client's pursuit (0x4d64d0 case 2).
+		mGame.ForgetChase(objectId, sequence);
 	}
 
 	void Server::RejectPendingBasicAttack(const ClientPtr& client, bool squad) {
@@ -1297,9 +1419,7 @@ namespace RakNet {
 						SendDebugPing(client);
 					}
 				} else if (value == 4 && Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
-					// Asks for the cash-out data (packet.md subtype 4).
-					client->SetGameState(GameState::ChainCashOut);
-					SendChainCashOutMessages(client, 0);
+					OnCashOutRequest(client);
 				}
 				break;
 			}
@@ -2535,6 +2655,18 @@ namespace RakNet {
 		}
 
 		Send(outStream, client, StateReliability);
+	}
+
+	void Server::OnCashOutRequest(const ClientPtr& client) {
+		// The client's cash-out state sends subtype 4 when it is entered, right after it registers its
+		// 0xAB handler (0x449850; 0x449350 drops the handler on leaving), so this answer is the copy it
+		// surely reads. The DebugPing answer (OnDebugPing) usually went first: the block is the same
+		// bytes each time, so the second copy is harmless. Subtype 2 has set the state already;
+		// setting it again only logged "Invalid state change from ChainCashOut to ChainCashOut".
+		if (client->GetGameState() != GameState::ChainCashOut) {
+			client->SetGameState(GameState::ChainCashOut);
+		}
+		SendChainCashOutMessages(client, 0);
 	}
 
 	void Server::SendChainCashOutMessages(const ClientPtr& client, uint8_t value) {

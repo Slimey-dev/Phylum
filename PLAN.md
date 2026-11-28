@@ -502,14 +502,16 @@ Left, with what to watch in the next play test:
       (`directorWanderHitRadius`, `directorSpikeTriggerRadius`, both Darkspin's fallback, not client
       values). If mobs still pop in on screen now that the alert no longer beams in visible ones, raise
       both past the camera's view (35-40 m)
-- [ ] A mob's casts outlive its death (`Instance::OnObjectDeath`, on purpose for resurrects): the dead repair
+- [x] A mob's casts outlive its death (`Instance::OnObjectDeath`, on purpose for resurrects): the dead repair
       bot still finished its repair and sent BeingRepairedModifier. Whether the native server ends them at
-      death is not known (0x9c34e0 is the player's side)
+      death is not known (0x9c34e0 is the player's side). Done in the afternoon round: the death leaf's
+      stop (0xa20dd0) ends the unreleased requiresAgent casts (`EndCastsAtDeath`, below)
 - [ ] `nThread.Sleep(0)` and `WaitForControlOfAgent` wait for the next Lua update, about 1 ms, while game
       time moves in 50 ms steps: a script loop on them runs some 1000 times a second against one a frame
       in the client. Watch the trace for any object with thousands of lines a minute
-- [ ] An OnAgentDeath modifier requested on an agent already dead (Death's Embrace's debuff on the
-      bodies it killed) runs its whole duration; whether the client refused it (0xa65600) is not known
+- [x] An OnAgentDeath modifier requested on an agent already dead (Death's Embrace's debuff on the
+      bodies it killed) runs its whole duration; whether the client refused it (0xa65600) is not known.
+      Refused now, INFERRED (`CorpseRefusesModifier`, below)
 - [ ] CombatEvent flag 0x200: the native builder (0x9e4d90) sets it from bit 4 of an argument whose meaning
       is not known (Phylum's IsBasic is 2), so it is not sent. Damage's shown number is int(HP before) -
       int(HP after), inferred from the native heal
@@ -530,6 +532,262 @@ Left, with what to watch in the next play test:
       method only, never the rest of the query: the Register page sends its password there
 - [ ] The vote screen's summary tab: each player's row should show its own gold, silver and bronze
       counts, once. If the three columns look swapped, send 1, 2, 3 to read their order
+
+### Afternoon play test (14:01-14:19, level 1-1 finished)
+
+The whole level could be played to its end, and the enemies attacked normally. Reported: one enemy
+stayed alive after it was slain; play still felt desynced and not smooth; after the level the cash-out
+showed "undefined" items and an XP bar that kept filling forever; Goliath's (W) ability 2 showed nothing.
+Four tracks fixed these (rewards, deaths, ability, sync), merged on branch round2.
+
+Rewards, the post-level cash-out:
+- [x] The cash-out block (0xAB) is written whole. `CashOutData::WriteTo` wrote only the planets, DNA,
+      medals and chances and skipped the rest of the 712 bytes with SetWriteOffset; RakNet does not zero
+      new stream space, so the client read leftover memory as XP before and after (0x14/0x24, the bar
+      that never stopped), as the presence flag (roll 0's rigblock, 0x407ec9) and as the four item
+      records (0x90 + 0x24*(4p+slot), GetItemName 0x406c90: "undefined"). `game/cashout.h` builds every
+      byte (`CashOutBlock::Bytes`); `Instance::FillCashOutRewards` fills it per player on the LEVEL_END
+      path and on the stand-in path:
+      - DNA is 50 as an int; it was the float 50.0, shown as "1112014848 DNA Collected"
+      - XP before and after are both the account's XP, clamped to the client table (at most 2,410,500)
+      - four items: a LootRigblock part (2..1573) with no affixes, a roll 1..100 and the rarity of the
+        client's roll band
+- [x] Player Experience (field 16) is total XP: the client's mAvatarXP (+0x1250) is total XP as a float,
+      and the server sent a wrapped level fraction (1.0000023). `game/xptable.h` holds the client's
+      99-entry table (ServerData 0x3b01d7f6 / 0xc0b32f0f) and ports of 0x9cea00 and 0x9cea40
+- [x] Account level and XP are normalised on load (`user.cpp`) and on registration (`api.cpp`): the
+      level is clamped to 1..100, the XP into that level's range of the client table; level 100 gets
+      2,410,500
+- [x] The cash-out request (ChainPlayerMsgs subtype 4) no longer sets ChainCashOut again (the "Invalid
+      state change ChainCashOut to ChainCashOut" line), and is still always answered: the client
+      registers its 0xAB handler just before it asks (0x449850)
+- [x] Tests: `tests/xptable_test.cpp`, `tests/cashout_test.cpp`; self-checks
+      `cash-out-block-is-whole-and-sane` and `cash-out-request-keeps-state`. All fail with the fixes out
+- [ ] INFERRED, to settle: the rarity mapping (Special = Uncommon 1, Rarified = Rare 2, Purified = Epic 3;
+      rarity 6, the crit animation, is never rolled); the loot itself (random rigblock, no affixes, item
+      level = account level; shown only, not added to the inventory); no XP earned and a fixed 50 DNA,
+      neither credited to the account (no rule found in the game data); the cash-out bonus flags (0x84)
+      always 0; a level-100 account shows level 99 at 100 % on the cash-out (the client table has no row
+      for level 100); the hub now gets xp 2,410,500 instead of 10,000, and how it shows that is unchecked
+- [ ] Left (stage 5): real XP and DNA earnings credited to the account; the rolled parts in the inventory
+      (do not save the account in --check-scripts); the bonus flag; possibly one cash-out copy instead
+      of two (the DebugPing answer and the subtype-4 answer, now byte-identical); ReallocateStream still
+      leaves gaps unzeroed in ChainVoteData (0x4D-0xD8 on a vote for a level not yet completed) and in the
+      Lob/Projectile padding, where verifiers found nothing the client reads (the systemic finding was
+      refuted), so nothing was changed
+- [ ] Watch in the next play test: 4 real part names on the cash-out, each with a colour and an icon (if
+      one is still "undefined", note its rarity and the rigblock in the server log); the XP bar still,
+      at level 99, "XP EARNED" 0 (review: at exactly 100 % Chain4.swf's XpBar draws the bar empty, as
+      `currentXp % 100`, so expect an empty bar that does not move); "50 DNA Collected"; no "Invalid state
+      change from ChainCashOut to ChainCashOut" line; the in-level HUD XP bar full, as before; the
+      account file's `<xp>` becomes 2410500 after the next save; the hub's level and XP after a login;
+      the 4 cash-out items are display-only and will not be in the Arsenal
+
+Deaths, "one enemy stayed alive even after slain": most likely Reparatron 299, killed at 14:11:07, which
+got up at 14:11:16 and was killed again by Goliath. Reparatron 300 raised it, already dead itself: 300
+died during its Repair wait and the cast ran on on its corpse. The same bug made 14 ranged Zelems that
+died during Blink teleport, attack and fire 0.45-3.2 s after their death (8 hits on heroes), and left
+them standing in the attack pose.
+- [x] A dead mob's casts that need their agent end at its death (`Instance::EndCastsAtDeath`,
+      `deathrules.h` `EndsWithAgentDeath`), before its death animation goes out, as the client's death
+      leaf does (0xa21160 takes the agent, the runner calls the ability action type's stop 0xa20dd0 ->
+      0x9e12d0). Heroes are left as before. A cast that already called nAbility.ReleaseAgent runs on:
+      0xa65360 clears the cast instance's +0x2c and 0xa20dd0 skips a cast with it clear. The Lua
+      ReleaseAgent sets cast.agentReleased for every requiresAgent cast; in the data that is
+      FourShotHail (after 0.17 s), NocturnaBasicHealthDrain, Split, 0xB0071453, 0xC1F4DF46 and the PBAoE
+      template when timetoStartEffect > 0 (only LightningStorm sets it; the NPC novas, slams and
+      ZelemSpecialTwo_Push never release and still end at death). INFERRED: the client stops only the
+      cast its brain started (+0x23c), Phylum every unreleased requiresAgent cast of the agent; pets are
+      gated as mobs (0x9d6860 gives them the creature tree; not stepped). CitadelMinionSuicide_Suicide
+      checks its own agent's hit points after its wait, a hint that EA's server let a cast outlive its
+      agent for up to a think; ending at the death is a deliberate tightening
+- [x] A script's RequestAbility of a requiresAgent ability on a dead mob is refused (the brain queue
+      0x9e1540 -> 0xa20c30, which a corpse never serves). Leaves room for deathAbility (not built yet)
+- [x] OnAgentDeath modifiers asked for on a corpse are refused (`MODIFIER refused-dead`): the killing
+      hit's Death's Embrace fear walked 12 corpses; Pummel, EnergySentinelHealDebuff and Shock also landed
+      on corpses. INFERRED, not the client's own rule: natively the brain's death leaf freezes the corpse
+      before the modifier's first step. finishOnDeath modifiers (knockbacks, pulls, resurrects) and
+      BeingRepaired (OnAgentDestroyed) still apply. Healing-reduction and other stat debuffs of the
+      killing hit are dropped too, unlike the client if a repair lands inside their time
+- [x] A revive leaves nBehavior_Death at once (`AI::OnRevived` from `Object::OnResurrect`), so
+      RepairResurrected's get-up animation is not reset to idle 50 ms later
+- [x] A revived creature gets gfx state 0 and its pre-death collision back (`OnObjectRevived`,
+      `mCollisionAtDeath`). Its end-of-level kill is given back, so a re-kill counts once (`KillCredit`,
+      INFERRED). Both forget an id at its removal (`Instance::OnObjectRemoved`; ids are reused), and
+      KillCredit also at a death no player is credited with
+- [x] A mob whose brain runs nBehavior_Death (AI_MOBS on) gets only the behavior's death animation (the
+      client sends none of its own), is not deleted at once on a critical kill (Behavior_Death keeps it
+      0.1 s + 3 s; the 1-1 captain is NPC type 7, not Boss), and the server's corpse list waits for the
+      behavior's 10 s timer (with SetDeathTimer extensions) + 5 s fade + 1 s (INFERRED margin) before it
+      removes the body itself. With AI_MOBS off the old path (engine death animation, crit delete,
+      10 s) stays
+- [x] Self-checks `dead-caster-cast-ends`, `dead-repairer-repairs-nothing`, `released-cast-outlives-agent`,
+      `dead-agent-refuses-requested-cast`, `revive-clears-dead-state`, `re-kill-counts-once`,
+      `revive-plays-resurrected`, `crit-corpse-stays`, `corpse-outlasts-death-timer` (times the
+      behavior's MarkForDelete at about 15.1 s, before the 16 s fallback); `fear-on-a-corpse-plans-once`
+      expects the fear refused, so it no longer covers the 12,700-walk regression, now unreachable (a
+      fear on a living mob ends at its death; the finishOnDeath knockbacks and pulls do not use
+      MoveToPointExact or GoToPoint; `fear-runs-from-point-to-point` still checks the walk wait). The
+      brain-only checks use `AI::SetDeathBehaviorForCheck`, which reaches only Die, OnRevived and
+      RunsDeathBehavior (`AI::RunsBrainDeath`), not UsesBrain. Fail-before patches:
+      `notes2/deaths2/disable-all.patch`, `notes2/deaths2/disable-released.patch`
+- [ ] The finishOnDeath hold-off (0x9def90): the death leaf waits while a requiresAgent + finishOnDeath
+      modifier (a knockback, a pull) runs on the agent; Phylum starts nBehavior_Death on the next update,
+      so a knockback kill gets its death pose in flight. Needs requiresAgent on ModifierSpec and a check
+      in AI::OnTick's death branch
+- [ ] The previous behavior (Wander, CombatIdle) still runs one step on the death update (walk commands
+      at speed 0, a 0x102 face); invisible on the client per the verifiers
+- [ ] The revived health (CombatantDataUpdate) goes out after the get-up animation in the same update.
+      INFERRED harmless; check whether the client's SetAnimationState handler skips a creature it still
+      holds at 0 health, or watch whether a repaired robot's get-up is missing
+- [ ] A body raised without OnResurrect (SetHealth, FullHealObject) and killed again before the next AI
+      tick keeps mDead, so its second death plays no animation and lies until the 16 s fallback (review)
+- [ ] MoveToObject/WaitForNearGoal on a corpse (INFERRED, optional): not needed once the cast ends
+- [ ] Phylum sends gfx "dead" and clears mbHasCollision at every creature death, which the client never
+      does (no hash of "dead" in the exe); now undone at a revive, removing it at death is cleaner
+- [ ] common_death_*_effect / crit_fadeaway_generic ServerEventDefs are never sent
+- [ ] The trace's COMBAT hp= is whole hit points lost, not health left (not a bug; two self-checks and
+      `docs/damage.md` parse it)
+- [ ] Watch in the next play test (AI_MOBS on): no "TELEPORT ... ability=543395600" or CAST/COMBAT
+      source=<id> from a mob after its "STOP cause=death"; "CAST ended by death" at Zelem and Reparatron
+      deaths; no "MODIFIER started guid=3025391257" from a dead initiator; no flags=0x100 unless a living
+      Reparatron did it, and then ANIM state=0 before ANIM 1980855751; one death ANIM per death (from
+      nBehavior_Death, about 50 ms after the kill); crit kills stay about 3.1 s, other bodies fade at
+      about 10 s and go at about 15 s; DeathsEmbraceDebuff (guid=3676264161) on a corpse is "refused-dead"
+
+Ability, "his ability 2 was not seen" (Goliath's Zeta Beam, TechRandom 0xcc1e09d0: its damage and arm
+animation reached the client, the beam cyber_randomAbility_1 and the hit sparks cyber_common_hit_large
+did not):
+- [x] nEvent.Notify and nEvent.NotifyPlayer are bound; Notify was an empty Lua stub, so every effect the
+      scripts send through it was lost (130 Notify and 3 NotifyPlayer call sites: the melee, projectile,
+      point-blank, nova and trap templates, TargetUtils.ChainHitTargets). Notify (0xa11560) sends one
+      ServerEvent to every player, NotifyPlayer (0xa115d0) to one player's client (INFERRED: retail
+      broadcasts with ignore bits ~(1 << n)); neither takes an effect slot. `game/notifyevent.cpp` reads
+      the table's keys in any case (0xad9b60 mode 1: objectID, secondaryObjectID, bCritical,
+      bForceAttach, simpleSwarmEffectID), plus clientEventID (ServerEvent field 15), objectFxIndex,
+      textValue and clientIgnoreFlags, and skips keys that name no field and orientation. An objectId of
+      an object that is gone is kept (INFERRED). Game.Notify and Player.Notify use the same reader and no
+      longer take effect slots nothing frees. `SetIgnoredPlayerBits` stores its bits. Unit tests
+      `tests/notifyevent_test.cpp`, self-check `zeta-beam-shows`
+- [x] A `SERVEREVENT` trace line for every ServerEvent and ClientEvent sent: `SERVEREVENT asset=<id>
+      object=<id> index=<n> [secondary= attacker= swarm= event= remove= ... target=x,y,z]
+      to=all|playerN|dropped`, a ClientEvent as `SERVEREVENT event=<id> object= text=`. Loot and catalyst
+      pickups go through `Instance::SendServerEvent` and are traced too. The horde check matches the
+      HordeIncoming event, not any ServerEvent packet
+- [x] The client's resend of a request already accepted is dropped silently (`ACTION ignored ...
+      cause=resend of accepted`). The pursuit sends type 7 again with the same sync once it reaches the
+      target (0x4d5f50: target 0, rank 0, the index of the first slot holding the ability, 4 for the
+      hero's own squad ability); within the busy window for that sync (INFERRED span) it is the same
+      request. Before, it was refused "no ability" (index 4), or held and dropped or cast again (seen:
+      EnergySentinelActive, sync 211). Unit test in `heroaction_test.cpp`, self-check
+      `resend-of-accepted-is-ignored`
+- [x] Key mapping, from the client: Q/W/E send SwitchCharacter 0/1/2 (0x451d50 -> 0x4e5910; fr-fr A/Z/E).
+      UseCharacterAbility index 0 = basic attack (left mouse, command 0x10000010), 2 = key 1
+      (specialAbility2), 3 = key 2 (specialAbility3), 6/7/8 = keys 3/4/5 (passiveAbility of squad slots
+      0/1/2), 4 = the deployed hero's own squad ability (0x9c25c0), sent only by the pursuit resend.
+      Index 1 and 4 are not mapped in Player::GetAbilityId
+- [ ] Index 4 in Player::GetAbilityId (0x9c25c0 maps it to the deployed hero's passive): needed only for
+      a pursuit of a squad ability answered reply=8, which AnswerSquadRequest never sends
+- [ ] A pursuit resend after the busy window ends (freeAt) but before the release is answered as before;
+      the client should ignore its type 2 (0x4d64d0 case 2 does not end the accepted action, the client
+      verifier's reading)
+- [ ] nEvent.NotifyObjects (0xa057b0) and NotifyOptionalInteractibleEvent (0xa05810) are not bound; the
+      watcher records them in missing.txt if a script calls them
+- [ ] EffectList hands out indexes up to 255, the client keeps only 1..16 (0x506d90): AddEffect past 16
+      on one object gives effects the client cannot remove
+- [ ] Whether the client aims Zeta Beam by targetPoint: 0x506d90 reads +0x4c only for attached effects,
+      so the beam may point the way Goliath faces (INFERRED); the server sends what the script gives
+- [ ] For the damage track: TechRandom hit the boss for 103.17 and object 331 for 95.62, against damage
+      {20,30} with coefficient 0.05
+- [ ] Watch in the next play test: Zeta Beam (W, then 2) shows a beam and a hit spark; basic attacks show
+      hit sparks; Ghostform its enter and exit; the Electron Sphere its muzzle, impact and lash-out; Plasma
+      Wreath orbs show beams. Grep live.txt for `asset=1408572010` (the beam) and `asset=1556380108` (its
+      hit). One ServerEvent per hit or impact now, and one flushed trace line each: watch for stutter and
+      for effects in odd places (a bad position from a script). `ACTION ignored ... cause=resend of
+      accepted` where the trace showed `reply=2 ... cause=no ability` or a held resend. Tunnel
+      teleporters and cages send PlayerEnteredTunnel / PlayerTrapped (NotifyPlayer was nil, so the tunnel
+      modifier raised a Lua error)
+
+Sync, "still feels desynced, not smooth":
+- [x] Hero pursuit retries are known by their sync. The client can send its pursuit-arrival retry twice
+      with the same sync (0x4d5f50 refills its slot through 0x4d5a90's local range check, result 3), and
+      it retries requests it judged out of range itself after the server ran them. A type-7/8 command
+      shaped as a retry (target 0, flag byte 1) whose sync got a type 1 in the last 3 s is dropped
+      unanswered (`ACTION duplicate ... cause=accepted`); before, it displaced the real queued swing with
+      "held dropped", and once ran as a 0.9 s targetless swing (sync 151). A retry for a live chase casts
+      the chased ability, index and rank whatever index it names (0x4d50e0: squad slot 7 came back as 4;
+      `ACTION retry ... index=a->b`). One for a chase the server already ended gets type 2 at once
+      (`cause=chase ended`). A retry-shaped copy whose sync the server still holds (busy or cooldown) is
+      dropped (`cause=held`); before, it displaced the held one or got "chase ended" for a sync still
+      held. A retry held for cooldown keeps the target its chase resolved. Records: `Game::RequestSyncs`
+      per client on the game clock, `CastPursuit::Chase` holds sync, index and rank. The sync rules are
+      confirmed (0x4d64d0 cases 1, 2 and 8, 0x4d5a90 gate byte, 0x4d5f50, 0x4d53c0); the 3 s and 8 s
+      windows are INFERRED
+- [x] The chase is kept through type 10 (Cancel): 0x4dfb20 does not touch the client's pursuit slot. It
+      ends on a move or stop (0x4e5b90 tail), any type 1, or a type 2 for its sync. A fresh request at the
+      chased target after a type 10 gets the 1 m slack; after a move it does not
+- [x] The player's own StopMovement is not echoed to its client; other clients get it as an LDU 0x94. A
+      server-driven hero walk or jump is stopped on the owner and sent to everyone as before (a jump cut
+      short is a teleport down to the ground)
+- [x] A script's nLocomotion.Stop on a hero is an ObjectPlayerMove 0x020 (native 0xa00610 sends message
+      0x12) plus the one LocomotionDataUpdate the owner always takes, not an ObjectTeleport to the last
+      command's position (teleporter start, obelisk, beam-out, about 2 units at the exit). The debug
+      click-teleport uses TeleportAndFace. INFERRED: that EA's server sent the owner that LDU; a late
+      script Stop on a walking hero (cast end) can stop the next walk
+- [x] Dead NPCs' casts end at death (merged with the deaths track's rule above: the requiresAgent casts
+      that have not released their agent). No ability sets finishOnDeath; only modifiers do (26 Modifiers
+      files; nModifier_QuantumKnockback is a modifier in QuantumState's file; field table 0xf895d0 is
+      shared). Side effect: what a cast does after its next wait is dropped, so a shot fired just before
+      its shooter dies can show and deal no damage. Self-checks `npc-death-ends-casts`,
+      `dead-repair-bot-stops`
+- [x] The death animation is sent once: OnObjectDeath gets the killing hit's bits, sends the death
+      0xa018d0 picks from them (with AI_MOBS on, nBehavior_Death sends it instead) and keeps the bits on
+      the victim; SetAnimationStateToDeath skips a state already playing (INFERRED: native 0xa018d0 always
+      sends, but there it is the only send). Self-check `npc-death-animates-once`
+- [x] Director spawns pass over a try on a live creature or on one placed earlier in the same wave (sum
+      of footprints, 2D; `IsClearOf`, `Instance::mDirectorWave`): DirectorSpawner::Update places a whole
+      wave before any of it is created, which was the reported case (objects 88 and 92). If every try is
+      refused, the first is used. The search margin is 15 m beyond the bounding-box query (INFERRED
+      stand-in for 0x9fb180's physics box test). Unit test in `navigation_test.cpp`; no self-check runs a
+      director wave
+- [x] RakNet send receipts are counted by packet: `[NET] receipts lost/acked: <packet>=lost/acked` once a
+      minute on stdout. Nothing is resent yet
+- [x] `PLAYER left=1 clients=N` is traced when a client leaves; `scripts/npc_sync.py` stops reading there
+      (`--after-exit` reads on)
+- [ ] NPC pursuit stop-go at the range edge: the client walks to each new partial goal and stands there.
+      A smooth follow needs the partial goal to lead the walker every update (or an 0x400/0x001+target
+      follow), and whether a 0x95 alone restarts an arrived remote creature is unconfirmed: check
+      0x9ea1a0 / 0x539810 first (PLAN item "A walk after an object that has arrived starts again")
+- [ ] Resending a lost walker 0x91: read the `[NET]` lines first. If 0x91 losses show, resend the current
+      command plus 0x95 on ID_SND_RECEIPT_LOSS, or move walker 0x91s to RELIABLE_ORDERED on their own
+      ordering channel (not 0)
+- [ ] The owner's LDU for a hero's script Stop: check whether native code marks locomotion for
+      replication after 0xa14d70; if not, send it to the owner only as ObjectPlayerMove
+- [ ] A pursuit retry held for busy (not cooldown) still stores target 0 and needs its chase to live
+      until the release; a long walk plus a 3 s busy hold can pass the chase's 8 s timeout (review)
+- [ ] Corpse walks from nBehavior_Wander's one-think lag (2 cases, both invisible); AI::OnDeath at the
+      moment of death would remove them
+- [ ] The instance runs on for minutes after the last client left (no stop on mPlayers.empty())
+- [ ] The multiplayer side of the stop changes is untested (one client in the self-check rig): a
+      two-player run should see the player's own stop as 0x94 only and a script stop as 0x91 plus 0x94
+- [ ] The hero's chase is not forgotten on hero death; the sync match and the 8 s timeout cover it
+- [ ] Watch in the next play test: in live.txt `ACTION duplicate` (about 9 a session, no "held dropped"
+      next to it), `ACTION retry`, `cause=chase ended`, `cause=held` (with no `chase ended` for the same
+      sync), no `CAST ... target=0` right after a type 10, `CAST ended by death`, `MODIFIER refused-dead`;
+      no TELEPORT for a dead object, no COMBAT with a dead source, no `MODIFIER started` on a body but
+      BeingRepairedModifier. In server.log one SetAnimationState per NPC death, no ObjectTeleport for a
+      hero at teleporters, obelisks or beam-out but the warp itself, and the `[NET]` loss lines. Does the
+      hero still stop right at teleporters and obelisks, and does a stop followed quickly by a move still
+      walk? A walking hero stopped right after a cast ends; no two spawns of one wave closer than their
+      footprints
+
+Merge notes: the deaths and sync tracks fixed the same corpse casts, corpse modifiers and death
+animation. The merge keeps one rule for each: the deaths track's `EndCastsAtDeath` (it spares a cast that
+released its agent, which the sync track's end-every-cast pass did not), its `CorpseRefusesModifier`
+(which lets finishOnDeath modifiers start; the sync track's check refused those too), and the sync
+track's hit-picked death animation, not sent for a mob that runs nBehavior_Death. The sync track's
+retry-shape drop (`ACTION duplicate`) runs before the ability track's resend drop (`ACTION ignored`), so a
+resend that has the retry shape is traced as `duplicate ... cause=accepted`.
 
 ## Server health
 

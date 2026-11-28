@@ -9,6 +9,7 @@
 #include "facing.h"
 #include "finitevector.h"
 #include "gambitrunner.h"
+#include "hitdescriptors.h"
 #include "conditionregistry.h"
 #include "config.h"
 #include "director.h"
@@ -31,6 +32,8 @@
 #include "pursuit.h"
 #include "scripttriggervolumes.h"
 
+#include "raknet/client.h"
+#include "raknet/server.h"
 #include "sporenet/room.h"
 #include "sporenet/user.h"
 
@@ -97,6 +100,18 @@ namespace {
 
 		function ModifierCheckWitnessGuid()
 			return nUtil.SPID("ModifierCheckWitness")
+		end
+
+		-- A script asking a mob to cast, as a summon or a charge's hit does.
+		function ModifierCheckRequestAbility(name, agent, target)
+			nAbility.RequestAbility(nUtil.SPID(name), agent, target, 0, 0, 0)
+		end
+
+		-- What BeingRepairedModifier's last stack does to a dead robot: a heal that raises it, then its
+		-- get-up (modifier_beingrepaired).
+		function ModifierCheckRepairRevive(id)
+			nGameObject.HealDamage(false, id, 500, 0, 0, false, true)
+			nAbility.RequestAbility(nUtil.SPID("RepairResurrected"), id, kObjIDNone, 0, 0, 0)
 		end
 
 		-- Reads a property of its own request, as modifier_pushpullboss does.
@@ -326,6 +341,26 @@ namespace {
 			ModifierCheckChannel.ended = ModifierCheckChannel.ended + 1
 		end
 
+		-- A mob's cast with a long windup, as ZelemBasicRanged_Blink's 3.2 s (InstantCast's WaitUntilTime, then
+		-- its BeforeRelease teleports and attacks), and one that says finishOnDeath. No ability in the game
+		-- data sets that flag (only modifiers do); the second one checks the exemption the code keeps for it.
+		ModifierCheckCorpseCast = { ended = 0, released = 0, finished = 0 }
+		local corpseCast = { requiresAgent = true, descriptors = 0 }
+		nAbility.RegisterAbility("ModifierCheckCorpseCast", corpseCast)
+		corpseCast[nAbilityFns.Tick] = function()
+			nThread.WaitForXSeconds(1.0)
+			ModifierCheckCorpseCast.released = ModifierCheckCorpseCast.released + 1
+		end
+		corpseCast[nAbilityFns.Deactivate] = function()
+			ModifierCheckCorpseCast.ended = ModifierCheckCorpseCast.ended + 1
+		end
+		local finishCast = { finishOnDeath = true, descriptors = 0 }
+		nAbility.RegisterAbility("ModifierCheckFinishOnDeath", finishCast)
+		finishCast[nAbilityFns.Tick] = function()
+			nThread.WaitForXSeconds(0.5)
+			ModifierCheckCorpseCast.finished = ModifierCheckCorpseCast.finished + 1
+		end
+
 		-- A player's channel, set up as Missile Tempest's (ability_missiletempestactive.lua): it needs its
 		-- agent, is channelled and lets go at its release; minimumChannelTimeMs is shorter than the game's
 		-- 1500, for a quick check. The client counts its hero free once that has passed (0x4dec20).
@@ -425,6 +460,8 @@ namespace {
 			nAbility.scripts.ModifierCheckHeroChannel = nil
 			nAbility.scripts.ModifierCheckHeroActive = nil
 			nAbility.scripts.ModifierCheckHeroAnimates = nil
+			nAbility.scripts.ModifierCheckCorpseCast = nil
+			nAbility.scripts.ModifierCheckFinishOnDeath = nil
 			nAbility.scripts.ModifierCheckWatcher = nil
 			nAbility.scripts.ModifierCheckWaits = nil
 			nAbility.scripts.ModifierCheckFails = nil
@@ -437,7 +474,8 @@ namespace {
 			for _, name in ipairs({ "ModifierCheckWaits", "ModifierCheckFails", "ModifierCheckCancelled", "ModifierCheckDeactivateFails",
 				"ModifierCheckStealthCast", "ModifierCheckCancelledWithChild", "ModifierCheckFinishes",
 				"ModifierCheckListensCast", "ModifierCheckSendsToItself", "ModifierCheckChannel", "ModifierCheckWatcher",
-				"ModifierCheckReadsTargetLater", "ModifierCheckHeroChannel", "ModifierCheckHeroActive", "ModifierCheckHeroAnimates" }) do
+				"ModifierCheckReadsTargetLater", "ModifierCheckHeroChannel", "ModifierCheckHeroActive", "ModifierCheckHeroAnimates",
+				"ModifierCheckCorpseCast", "ModifierCheckFinishOnDeath" }) do
 				nModifier.registered[nUtil.SPID(name)] = nil
 			end
 		end
@@ -670,6 +708,17 @@ namespace {
 				CheckDamageEventNamesAttackerAndKill();
 				CheckNearGoalWaitAlwaysYields();
 				CheckRemovedCasterEndsItsCast();
+				CheckDeadCasterCastEnds();
+				CheckDeadRepairerRepairsNothing();
+				CheckReleasedCastOutlivesAgent();
+				CheckReKillCountsOnce();
+				CheckDeadAgentRefusesRequestedCast();
+				CheckReviveClearsDeadState();
+				CheckRevivePlaysResurrected();
+				CheckCritCorpseStays();
+				CheckCorpseOutlastsDeathTimer();
+				CheckNpcDeathEndsCasts();
+				CheckNpcDeathAnimatesOnce();
 				CheckRunawayThreadIsStopped();
 				CheckFearOnCorpsePlansOnce();
 				CheckFearRunsFromPointToPoint();
@@ -706,6 +755,7 @@ namespace {
 				CheckStealthCastKeepsItsStealth();
 				CheckTimeBubbleEnds();
 				CheckElectronSphereFlies();
+				CheckZetaBeamShows();
 				CheckCancelledCastUndoesItsChanges("ModifierCheckCancelled", "cancelled-cast-undoes-its-changes");
 				CheckCancelledCastUndoesItsChanges("ModifierCheckCancelledWithChild", "cancelled-cast-with-child-undoes-its-changes");
 				CheckJumpLandsWhereItAimed();
@@ -718,8 +768,15 @@ namespace {
 				CheckHeroBasicAnimatesAtAgentSpeed();
 				CheckHeroRequestRefusedOutOfWorld();
 				CheckLockedIndexIsRefused();
+				CheckResendOfAcceptedIsIgnored();
 				CheckInteractAnswersRequest();
 				CheckStaleCommandResendsStamp();
+				CheckHeroDuplicateRetryIgnored();
+				CheckHeldRetryCopyDropped();
+				CheckCancelKeepsChase();
+				CheckRetryUsesChasedAbility();
+				CheckStopNotEchoedToOwner();
+				CheckHeroScriptStopNoTeleport();
 				CheckSquadStartRunsOnePassive();
 				CheckEnemyScalingHealthAndHits();
 				CheckOrbDrops();
@@ -738,6 +795,7 @@ namespace {
 				CheckHordeRunsItsWaves();
 				CheckLevelObjectivesAndEnd();
 				CheckLevelPacketLayouts();
+				CheckCashOutRequestKeepsState();
 				CheckBossArenaSpawnsTheCaptain();
 				mGame.ObservePacketReliability(nullptr);
 				CheckLevelStateGoesReliably(*reliability, *updates);
@@ -1456,6 +1514,35 @@ namespace {
 			// The objective packets are built as raw little-endian bytes (objectivepackets.h) and copied into
 			// the stream; the server's own Write must give the same order. The cash-out goes as 0xAB, its
 			// subtype and 712 bytes (0x4499d0).
+			// ChainPlayerMsgs subtype 4 is the client's cash-out state asking for the data (0x449850), after
+			// subtype 2 has put the server's client in ChainCashOut. Setting that state again was refused and
+			// logged "Invalid state change from ChainCashOut to ChainCashOut"; the answer must still go.
+			void CheckCashOutRequestKeepsState() {
+				const auto client = mGame.GetServer().GetClient(uint8_t { 0 });
+				if (!client) {
+					Report("cash-out-request-keeps-state", false, "no client");
+					return;
+				}
+				const auto stateBefore = client->GetGameState();
+				client->SetGameState(GameState::Login);
+				client->SetGameState(GameState::ChainVoting);
+				const bool inCashOut = client->SetGameState(GameState::ChainCashOut);
+
+				const auto sentBefore = std::count(mPackets->begin(), mPackets->end(), "ChainCashOutMsgs");
+				std::ostringstream log;
+				auto* const coutBuffer = std::cout.rdbuf(log.rdbuf());
+				mGame.GetServer().OnCashOutRequest(client);
+				std::cout.rdbuf(coutBuffer);
+				const auto sent = std::count(mPackets->begin(), mPackets->end(), "ChainCashOutMsgs") - sentBefore;
+				const bool stillCashOut = client->GetGameState() == GameState::ChainCashOut;
+				const bool invalidLogged = log.str().find("Invalid state change") != std::string::npos;
+
+				client->SetGameState(GameState::Login);
+				client->SetGameState(stateBefore);
+				Report("cash-out-request-keeps-state", inCashOut && stillCashOut && sent == 1 && !invalidLogged,
+					std::format("inCashOut={} stillCashOut={} sent={} invalidLogged={}", inCashOut, stillCashOut, sent, invalidLogged));
+			}
+
 			void CheckLevelPacketLayouts() {
 				Game::ObjectiveRecord record;
 				record.id = 0x61c07561;
@@ -1472,6 +1559,54 @@ namespace {
 				const auto cashOutBytes = cashOut.GetNumberOfBytesUsed();
 				Report("level-packets-have-the-client-layout", sameOrder && cashOutBytes == 1 + 1 + 712,
 					std::format("sameOrder={} cashOutBytes={}", sameOrder, cashOutBytes));
+
+				// The cash-out block is written whole: RakNet never zeroes a stream's new space, and the bytes
+				// WriteTo skipped went out as old memory, which the client read as XP before and after
+				// (0x14/0x24), the player's presence (roll 0's rigblock at 0x90, 0x407ec9) and the item
+				// records (0x406c90). Written into a stream that already holds 0xCD, the padding (0x88-0x8f
+				// and the last 8 bytes of each 0x24 record) must come out 0. CompleteLevel ran above, so
+				// player 0 must be there with DNA as an int (not float 50.0), XP the client's level table
+				// can hold (at most 2,410,500; 0x9cea00 calls anything above level 1) and four items.
+				{
+					RakNet::BitStream dirty(8);
+					const std::vector<char> fill(2 + 0x2C8 + 16, static_cast<char>(0xCD));
+					dirty.Write(fill.data(), static_cast<unsigned int>(fill.size()));
+					dirty.SetWriteOffset(0);
+					dirty.Write(RakNet::PacketID::ChainCashOutMsgs);
+					RakNet::Write<uint8_t>(dirty, 0);
+					mGame.GetCashOutData().WriteTo(dirty);
+					const auto* block = reinterpret_cast<const uint8_t*>(dirty.GetData()) + 2;
+					const auto dword = [block](size_t offset) {
+						uint32_t value = 0;
+						std::memcpy(&value, block + offset, sizeof(value));
+						return value;
+					};
+					size_t staleBytes = 0;
+					for (size_t i = 0x88; i < 0x90; ++i) {
+						staleBytes += block[i] != 0;
+					}
+					for (size_t record = 0; record < 15; ++record) {
+						for (size_t i = 0x1c; i < 0x24; ++i) {
+							staleBytes += block[0x90 + 0x24 * record + i] != 0;
+						}
+					}
+					const auto dna = dword(0x04);
+					const auto xpBefore = dword(0x14);
+					const auto xpAfter = dword(0x24);
+					size_t items = 0;
+					bool rollsInRange = true;
+					for (size_t slot = 0; slot < 4; ++slot) {
+						items += dword(0x90 + 0x24 * slot) != 0;
+						const auto roll = dword(0x90 + 0x24 * slot + 0x18);
+						const auto rarity = dword(0x90 + 0x24 * slot + 0x14);
+						rollsInRange = rollsInRange && roll >= 1 && roll <= 100 && rarity <= 6;
+					}
+					Report("cash-out-block-is-whole-and-sane",
+						staleBytes == 0 && dna == 50 && xpBefore <= 2410500 && xpAfter <= 2410500 && xpBefore <= xpAfter &&
+							items == 4 && rollsInRange,
+						std::format("staleBytes={} dna={:#x} xpBefore={} xpAfter={} items={} rollsInRange={}", staleBytes, dna,
+							xpBefore, xpAfter, items, rollsInRange));
+				}
 
 				// The vote's end-of-level panel names row p after the player whose index is at 0x75+0x19p of
 				// the vote data, and reads that row's kills at 0x76+0x19p (0x43e9a0). The index went last in
@@ -2632,6 +2767,575 @@ namespace {
 				Wait(60);
 			}
 
+			Game::ObjectPtr SpawnNoun(const char* noun) {
+				auto object = mGame.GetObjectManager().Create(utils::hash_id(noun));
+				if (object) {
+					object->SetAttributeValue(Game::AttributeType::MaxHealth, mobHealth);
+					object->SetHealth(mobHealth);
+				}
+				return object;
+			}
+
+			// The trace lines that contain any of the tags while run() goes.
+			std::vector<std::string> TraceWith(const std::vector<std::string>& tags, const std::function<void()>& run) {
+				auto lines = std::make_shared<std::vector<std::string>>();
+				mLua.SetTraceObserver([lines, tags](const std::string& line) {
+					for (const auto& tag : tags) {
+						if (line.find(tag) != std::string::npos) {
+							lines->push_back(line);
+							return;
+						}
+					}
+				});
+				run();
+				mLua.SetTraceObserver(nullptr);
+				return *lines;
+			}
+
+			static std::string TraceField(const std::string& line, std::string_view key) {
+				const auto at = line.find(key);
+				if (at == std::string::npos) {
+					return {};
+				}
+				const auto start = at + key.size();
+				const auto end = line.find(' ', start);
+				return line.substr(start, end == std::string::npos ? std::string::npos : end - start);
+			}
+
+			// A dead mob's cast that needs it ends at its death, as the client's death leaf stops the ability
+			// its brain started (0xa21160, 0xa20dd0 -> 0x9e12d0). In 1-1, 14 ranged Zelems killed during their
+			// 3.2 s Blink teleported 0.45-3.2 s after dying, played their attack and fired; 8 shots hit.
+			void CheckDeadCasterCastEnds() {
+				auto caster = SpawnNoun("ZelemBasicRanged.Noun");
+				auto target = Spawn();
+				const auto blink = mLua.GetAbility(utils::hash_id("ZelemBasicRanged_Blink"));
+				if (!caster || !target || !blink) {
+					Report("dead-caster-cast-ends", false, blink ? "no agent" : "no Blink ability");
+					return;
+				}
+				caster->SetPosition(glm::vec3(760.f, -760.f, 0.f));
+				target->SetPosition(glm::vec3(770.f, -760.f, 0.f));
+				Wait(60);
+
+				const auto id = caster->GetId();
+				const auto& casts = mLua.GetRunningCasts();
+				blink->FindNumberedTick();
+				blink->Tick(caster, target, target->GetPosition(), 1);
+				Wait(500);
+				const bool blinking = casts.Any(id);
+
+				bool endedAtDeath = false;
+				const auto tag = std::format("object={} ", id);
+				const auto lines = TraceWith({ tag }, [&] {
+					caster->Kill();
+					endedAtDeath = !casts.Any(id);
+					// Past the Blink's 3.2 s hit, where the corpse teleported and cast its shot.
+					Wait(3500);
+				});
+				size_t teleports = 0;
+				size_t shots = 0;
+				for (const auto& line : lines) {
+					teleports += line.starts_with("TELEPORT ") ? 1 : 0;
+					shots += line.starts_with("CAST ability=2401835763 ") ? 1 : 0;
+				}
+				Report("dead-caster-cast-ends", blinking && endedAtDeath && teleports == 0 && shots == 0,
+					std::format("blinking={} endedAtDeath={} teleports={} shots={} stillRunning={}", blinking, endedAtDeath,
+						teleports, shots, casts.Any(id)));
+				caster->MarkForDeletion();
+				target->MarkForDeletion();
+				Wait(60);
+			}
+
+			// A Reparatron killed in its repair's wait repairs nothing: its Repair ends with it. In 1-1 the dead
+			// 300 went on and gave the corpse 299 both stacks of BeingRepairedModifier, which raised it again.
+			void CheckDeadRepairerRepairsNothing() {
+				auto repairer = SpawnNoun("ZelemBasicRepair.Noun");
+				auto corpse = SpawnNoun("ZelemBasicRepair.Noun");
+				const auto ability = mLua.GetAbility(utils::hash_id("Repair"));
+				if (!repairer || !corpse || !ability) {
+					Report("dead-repairer-repairs-nothing", false, ability ? "no agent" : "no Repair ability");
+					return;
+				}
+				repairer->SetPosition(glm::vec3(760.f, 760.f, 0.f));
+				corpse->SetPosition(glm::vec3(761.f, 760.f, 0.f));
+				corpse->Kill();
+				Wait(60);
+
+				ability->FindNumberedTick();
+				ability->Tick(repairer, corpse, corpse->GetPosition(), 1);
+				gRanAway = false;
+				if (auto* thread = repairer->GetLuaThread()) {
+					lua_sethook(thread->lua_state(), StopRanAway, LUA_MASKCOUNT, 10'000'000);
+				}
+				// Past its 1.17 s alert, into its 3.23 s wait.
+				Wait(2000);
+				const auto repairerId = repairer->GetId();
+				const auto& casts = mLua.GetRunningCasts();
+				const bool repairing = casts.Any(repairerId);
+
+				bool endedAtDeath = false;
+				const auto lines = TraceWith({ "guid=3025391257 ", std::format("ANIM object={} ", repairerId) }, [&] {
+					repairer->Kill();
+					endedAtDeath = !casts.Any(repairerId);
+					// Past the end of the wait, and past a second round of the repair's loop.
+					Wait(5000);
+				});
+				size_t repairs = 0;
+				size_t animations = 0;
+				for (const auto& line : lines) {
+					repairs += line.starts_with("MODIFIER ") ? 1 : 0;
+					// The death animation is sent by the kill itself.
+					animations += line.starts_with("ANIM ") && TraceField(line, "state=") != "0" ? 1 : 0;
+				}
+				const bool stillDead = corpse->GetHealth() <= 0.f;
+				const bool ranAway = gRanAway;
+				gRanAway = false;
+				Report("dead-repairer-repairs-nothing", repairing && endedAtDeath && repairs == 0 && stillDead && animations <= 1 && !ranAway,
+					std::format("repairing={} endedAtDeath={} repairs={} stillDead={} animations={} ranAway={}", repairing, endedAtDeath,
+						repairs, stillDead, animations, ranAway));
+				repairer->MarkForDeletion();
+				corpse->MarkForDeletion();
+				Wait(60);
+			}
+
+			// A cast that let go of its agent (nAbility.ReleaseAgent, 0xa65360 clears the instance's +0x2c) runs
+			// on after the agent dies, as the death leaf's stop skips it (0xa20dd0); one killed before its
+			// release ends. FourShotHail releases at 0.17 s, then hits every 2 s (numticks 5 over 10 s).
+			void CheckReleasedCastOutlivesAgent() {
+				const auto hail = mLua.GetAbility(utils::hash_id("FourShotHail"));
+				if (!hail) {
+					Report("released-cast-outlives-agent", false, "no FourShotHail ability");
+					return;
+				}
+				hail->FindNumberedTick();
+				const auto& casts = mLua.GetRunningCasts();
+
+				// Whether the dead caster's hail still hit, and whether its cast survived the kill.
+				const auto run = [&](const glm::vec3& base, int killAfterMs, bool& runningAfterKill, size_t& hits) {
+					auto caster = Spawn();
+					auto target = Spawn();
+					runningAfterKill = false;
+					hits = 0;
+					if (!caster || !target) {
+						return false;
+					}
+					caster->SetTeam(2);
+					target->SetTeam(1);
+					caster->SetPosition(base);
+					target->SetPosition(base + glm::vec3(4.f, 0.f, 0.f));
+					Wait(60);
+					const auto id = caster->GetId();
+					hail->Tick(caster, target, target->GetPosition(), 1);
+					if (killAfterMs > 0) {
+						Wait(killAfterMs);
+					}
+					const auto tag = std::format("COMBAT target={} source={} ", target->GetId(), id);
+					const auto lines = TraceWith({ tag }, [&] {
+						caster->Kill();
+						runningAfterKill = casts.Any(id);
+						// Past the first hit at 0.17 + 2 s.
+						Wait(2600);
+					});
+					for (const auto& line : lines) {
+						hits += TraceField(line, "delta=").starts_with("-") ? 0 : 1;
+					}
+					caster->MarkForDeletion();
+					target->MarkForDeletion();
+					Wait(60);
+					return true;
+				};
+
+				bool releasedRuns = false;
+				size_t releasedHits = 0;
+				bool heldRuns = false;
+				size_t heldHits = 0;
+				const bool ran = run(glm::vec3(-820.f, 820.f, 0.f), 400, releasedRuns, releasedHits) &&
+					run(glm::vec3(-820.f, -820.f, 0.f), 0, heldRuns, heldHits);
+				Report("released-cast-outlives-agent", ran && releasedRuns && releasedHits >= 1 && !heldRuns && heldHits == 0,
+					std::format("killedAfterRelease running={} hits={} killedBeforeRelease running={} hits={}", releasedRuns,
+						releasedHits, heldRuns, heldHits));
+			}
+
+			// A player's kill, a revive (a repair's heal) and a second kill count once on the end-of-level panel
+			// (KillCredit, INFERRED: the client only shows the number the server sends).
+			void CheckReKillCountsOnce() {
+				auto hero = Spawn();
+				auto mob = Spawn();
+				if (!hero || !mob) {
+					Report("re-kill-counts-once", false, "no agent");
+					return;
+				}
+				hero->SetPlayerIndex(0);
+				hero->SetTeam(1);
+				mob->SetTeam(2);
+				hero->SetPosition(glm::vec3(820.f, 820.f, 0.f));
+				mob->SetPosition(glm::vec3(822.f, 820.f, 0.f));
+				Wait(60);
+
+				const auto before = mGame.GetKillsForCheck(0);
+				mob->SetHealth(0.f);
+				mGame.OnObjectDeath(mob, false, false, hero->GetId());
+				const auto afterKill = mGame.GetKillsForCheck(0);
+				Wait(60);
+				sol::protected_function heal = mState["nGameObject"]["HealDamage"];
+				heal(false, mob->GetId(), 500.f, 0.f, 0, false, true);
+				const bool revived = mob->GetHealth() > 0.f;
+				const auto afterRevive = mGame.GetKillsForCheck(0);
+				Wait(60);
+				mob->SetHealth(0.f);
+				mGame.OnObjectDeath(mob, false, false, hero->GetId());
+				const auto afterReKill = mGame.GetKillsForCheck(0);
+				Report("re-kill-counts-once", revived && afterKill == before + 1 && afterRevive == before && afterReKill == before + 1,
+					std::format("before={} afterKill={} revived={} afterRevive={} afterReKill={}", before, afterKill, revived,
+						afterRevive, afterReKill));
+				hero->MarkForDeletion();
+				mob->MarkForDeletion();
+				Wait(60);
+			}
+
+			// A script's request of an ability that needs its agent is not served for a dead mob (the brain's
+			// queue, 0x9e1540 -> 0xa20c30), and is for a living one.
+			void CheckDeadAgentRefusesRequestedCast() {
+				auto dead = Spawn();
+				auto living = Spawn();
+				auto target = Spawn();
+				if (!dead || !living || !target) {
+					Report("dead-agent-refuses-requested-cast", false, "no agent");
+					return;
+				}
+				dead->SetPosition(glm::vec3(-760.f, 760.f, 0.f));
+				living->SetPosition(glm::vec3(-762.f, 760.f, 0.f));
+				target->SetPosition(glm::vec3(-750.f, 760.f, 0.f));
+				Wait(60);
+				dead->Kill();
+
+				sol::protected_function request = mState["ModifierCheckRequestAbility"];
+				const auto& casts = mLua.GetRunningCasts();
+				const auto called = request("ZelemBasicRanged_Blink", dead->GetId(), target->GetId());
+				const bool deadRefused = called.valid() && !casts.Any(dead->GetId());
+				request("ZelemBasicRanged_Blink", living->GetId(), target->GetId());
+				const bool livingCasts = casts.Any(living->GetId());
+				Report("dead-agent-refuses-requested-cast", deadRefused && livingCasts,
+					std::format("deadRefused={} livingCasts={}", deadRefused, livingCasts));
+				dead->MarkForDeletion();
+				living->MarkForDeletion();
+				target->MarkForDeletion();
+				Wait(60);
+			}
+
+			// A revived mob is not left with what its death put on it: its collision comes back and the
+			// "dead" graphics state is taken off (OnObjectDeath set both, and nothing undid them).
+			void CheckReviveClearsDeadState() {
+				auto agent = Spawn();
+				if (!agent) {
+					Report("revive-clears-dead-state", false, "no agent");
+					return;
+				}
+				agent->SetPosition(glm::vec3(-760.f, -760.f, 0.f));
+				Wait(60);
+				agent->Kill();
+				const bool lostCollision = !agent->HasCollision();
+				Wait(60);
+				mPackets->clear();
+				sol::protected_function heal = mState["nGameObject"]["HealDamage"];
+				heal(false, agent->GetId(), 500.f, 0.f, 0, false, true);
+				const bool alive = agent->GetHealth() > 0.f;
+				const bool collision = agent->HasCollision();
+				const bool gfxSent = Saw("SetObjectGfxState");
+				Report("revive-clears-dead-state", lostCollision && alive && collision && gfxSent,
+					std::format("lostCollision={} alive={} collision={} gfxSent={}", lostCollision, alive, collision, gfxSent));
+				agent->MarkForDeletion();
+				Wait(60);
+			}
+
+			// A repaired robot plays its get-up animation (RepairResurrected's zlm_minn_tc_2_resurrected): the
+			// death behavior is left at the revive, so its exit's ResetAnimationState comes before it. It came
+			// an update after and cut the animation at 50 ms (1-1, object 299). Its brain's death and revive run
+			// for this one mob, as with AI_MOBS on.
+			void CheckRevivePlaysResurrected() {
+				auto bot = SpawnNoun("ZelemBasicRepair.Noun");
+				if (!bot || !bot->GetAI()) {
+					Report("revive-plays-resurrected", false, "no agent");
+					return;
+				}
+				bot->GetAI()->SetDeathBehaviorForCheck(true);
+				bot->SetPosition(glm::vec3(780.f, 780.f, 0.f));
+				Wait(60);
+
+				const auto tag = std::format("object={} ", bot->GetId());
+				bool dying = false;
+				std::vector<std::string> animations;
+				const auto lines = TraceWith({ tag }, [&] {
+					bot->Kill();
+					Wait(200);
+					sol::protected_function revive = mState["ModifierCheckRepairRevive"];
+					revive(bot->GetId());
+					Wait(1000);
+				});
+				for (const auto& line : lines) {
+					dying = dying || line.find("start=nBehavior_Death") != std::string::npos;
+				}
+				// The animations from the revive on: the last must be the get-up, with no reset after it.
+				bool revived = false;
+				for (const auto& line : lines) {
+					revived = revived || line.starts_with("CAST ability=1763328248 ");
+					if (revived && line.starts_with("ANIM ")) {
+						animations.push_back(TraceField(line, "state="));
+					}
+				}
+				const bool getsUp = !animations.empty() && animations.back() == "1980855751";
+				std::string seen;
+				for (const auto& state : animations) {
+					seen += " " + state;
+				}
+				Report("revive-plays-resurrected", dying && revived && getsUp && bot->GetHealth() > 0.f,
+					std::format("dying={} revived={} getsUp={} animations:{}", dying, revived, getsUp, seen));
+				bot->MarkForDeletion();
+				Wait(60);
+			}
+
+			// A mob killed by a critical hit keeps its body for nBehavior_Death's 0.1 s + 3 s, and gets one
+			// death animation, the behavior's. The server deleted it on the next update and sent its own melee
+			// death animation first, so the behavior's switched it 50 ms in (1-1: 25 crit kills, the captain).
+			void CheckCritCorpseStays() {
+				auto mob = Spawn();
+				if (!mob || !mob->GetAI()) {
+					Report("crit-corpse-stays", false, "no agent");
+					return;
+				}
+				mob->GetAI()->SetDeathBehaviorForCheck(true);
+				mob->SetPosition(glm::vec3(-780.f, 780.f, 0.f));
+				Wait(60);
+
+				const auto id = mob->GetId();
+				const uint32_t critical = mState["nHitDescriptors"]["Critical"].get_or(1u);
+				mLua.CreatePrivateTable(id)["hitDescriptors"] = critical;
+				const auto& objects = mGame.GetObjectManager();
+				const auto lines = TraceWith({ std::format("ANIM object={} ", id) }, [&] {
+					mob->SetHealth(0.f);
+					mGame.OnObjectDeath(mob, true, false, 0);
+					Wait(100);
+				});
+				const auto deathAnimations = CountLines(lines, "ANIM ");
+				Wait(2800);
+				const bool presentAt3 = objects.Get(id) != nullptr;
+				Wait(700);
+				const bool goneBy = objects.Get(id) == nullptr;
+				Report("crit-corpse-stays", deathAnimations == 1 && presentAt3 && goneBy,
+					std::format("deathAnimations={} presentAt3={} goneBy3.6={}", deathAnimations, presentAt3, goneBy));
+				if (objects.Get(id)) {
+					mob->MarkForDeletion();
+				}
+				Wait(60);
+			}
+
+			// A mob's body lasts nBehavior_Death's 10 s wait and 5 s fade (Behavior_Death: npcFadeOut, fadeTime),
+			// then the behavior removes it. The server's 10 s corpse list removed it just before the behavior's
+			// wait ran out, so its fadeaway effect went out one update before the body went.
+			void CheckCorpseOutlastsDeathTimer() {
+				auto mob = Spawn();
+				if (!mob || !mob->GetAI()) {
+					Report("corpse-outlasts-death-timer", false, "no agent");
+					return;
+				}
+				mob->GetAI()->SetDeathBehaviorForCheck(true);
+				mob->SetPosition(glm::vec3(-780.f, -780.f, 0.f));
+				Wait(60);
+
+				const auto id = mob->GetId();
+				const auto& objects = mGame.GetObjectManager();
+				const auto killed = utils::get_milliseconds();
+				mob->Kill();
+				Wait(10600);
+				const bool presentAt10 = objects.Get(id) != nullptr;
+				// When the body goes, on the game's clock (wall time): the behavior's own MarkForDelete at
+				// about 15.1 s, before the server's fallback at death + 16 s (ScriptedCorpseDeadline).
+				uint64_t goneAfter = 0;
+				while (objects.Get(id) && utils::get_milliseconds() - killed < 20000) {
+					Wait(20);
+				}
+				if (!objects.Get(id)) {
+					goneAfter = utils::get_milliseconds() - killed;
+				}
+				const uint64_t fallbackMs = Game::ScriptedCorpseDeadline(0, 0);
+				const bool byBehavior = goneAfter >= 15000 && goneAfter < fallbackMs;
+				Report("corpse-outlasts-death-timer", presentAt10 && byBehavior,
+					std::format("presentAt10.6={} goneAfter={}ms fallback={}ms", presentAt10, goneAfter, fallbackMs));
+				if (objects.Get(id)) {
+					mob->MarkForDeletion();
+				}
+				Wait(60);
+			}
+
+			// A dead NPC's casts end at its death, but for one whose ability says finishOnDeath (+0x152, which
+			// the client's death node waits for, 0xa21160). No ability in the game data sets it, so this only
+			// keeps the exemption honest for a made-up one. Left to run, a ranged Zelem killed in its Blink
+			// windup teleported its body and shot from it, and a killed repair bot went on repairing (play test 5).
+			void CheckNpcDeathEndsCasts() {
+				constexpr const char* names[] = { "npc-death-ends-casts", "dead-repair-bot-stops" };
+				auto mob = Spawn();
+				const auto castId = utils::hash_id("ModifierCheckCorpseCast");
+				const auto finishId = utils::hash_id("ModifierCheckFinishOnDeath");
+				const auto cast = mLua.GetAbility(castId);
+				const auto finish = mLua.GetAbility(finishId);
+				if (!mob || !cast || !finish) {
+					for (const auto name : names) {
+						Report(name, false, std::format("mob={} cast={} finish={}", mob != nullptr, cast != nullptr, finish != nullptr));
+					}
+					return;
+				}
+				cast->FindNumberedTick();
+				finish->FindNumberedTick();
+				mob->SetPosition(glm::vec3(740.f, -700.f, 0.f));
+				sol::table counts = mState["ModifierCheckCorpseCast"];
+				const auto& casts = mLua.GetRunningCasts();
+				auto running = [&](uint32_t agent) {
+					size_t count = 0;
+					for (const auto& entry : casts.Of(agent)) {
+						count += casts.IsRunning(entry);
+					}
+					return count;
+				};
+
+				RakNet::CombatData data {};
+				data.abilityId = castId;
+				data.abilityRank = 1;
+				mGame.UseAbility(mob, data);
+				data.abilityId = finishId;
+				mGame.UseAbility(mob, data);
+				Wait(100);
+				const auto before = running(mob->GetId());
+				mob->Kill();
+				Wait(60);
+				const auto after = running(mob->GetId());
+				const int ended = counts.get_or("ended", 0);
+				Wait(1300);
+				const int released = counts.get_or("released", 0);
+				const int finished = counts.get_or("finished", 0);
+				Report(names[0], before == 2 && after == 1 && ended == 1 && released == 0 && finished == 1,
+					std::format("before={} after={} ended={} released={} finished={}", before, after, ended, released, finished));
+				mob->MarkForDeletion();
+
+				// A repair bot killed while it repairs a dead ally stops (nAbility_Repair loops while its target
+				// is dead and never looks at its own agent).
+				auto repairer = Spawn();
+				auto corpse = Spawn();
+				const auto repair = mLua.GetAbility(utils::hash_id("Repair"));
+				if (!repairer || !corpse || !repair) {
+					Report(names[1], false, repair ? "no agent" : "no Repair ability");
+					return;
+				}
+				repairer->SetPosition(glm::vec3(760.f, -700.f, 0.f));
+				corpse->SetPosition(glm::vec3(761.f, -700.f, 0.f));
+				corpse->Kill();
+				Wait(60);
+				repair->FindNumberedTick();
+				repair->Tick(repairer, corpse, corpse->GetPosition(), 1);
+				Wait(1500);
+				const bool repairing = casts.Any(repairer->GetId());
+				const auto lines = TraceOf(repairer, [&] {
+					repairer->Kill();
+					Wait(4000);
+				});
+				const bool stopped = !casts.Any(repairer->GetId());
+				const auto walks = std::count_if(lines.begin(), lines.end(), [](const std::string& line) {
+					return line.starts_with("COMMAND ") && line.find("flags=0x020") == std::string::npos;
+				});
+				Report(names[1], repairing && stopped && walks == 0 && corpse->GetHealth() <= 0,
+					std::format("repairing={} stopped={} walks={} corpseHealth={:.0f}", repairing, stopped, walks, corpse->GetHealth()));
+				repairer->MarkForDeletion();
+				corpse->MarkForDeletion();
+				Wait(60);
+			}
+
+			// An NPC's death animation goes once: the server sends the one SetAnimationStateToDeath picks from the
+			// killing hit (0xa018d0), and nBehavior_Death's call of it 50 ms later sends nothing more. Twice, a
+			// death whose shouldInterruptSelf is set restarted with another clip (0x4d8e70), and a critical kill
+			// switched from a placeholder (the melee critical death) to its family's death.
+			void CheckNpcDeathAnimatesOnce() {
+				constexpr const char* name = "npc-death-animates-once";
+				const char* kill = R"lua(
+					return function(attackerId, targetId, source)
+						local target = nObjectManager.GetObject(targetId)
+						local snapshot = nAttribute.CreateAttributeSnapshot_FromObject(attackerId)
+						target:TakeDamage(nObjectManager.GetObject(attackerId), snapshot, { 1000000, 1000000 }, 0, source, 0, 0)
+						nGameObject.SetAnimationStateToDeath(targetId)
+					end
+				)lua";
+				sol::protected_function_result made = mState.safe_script(kill, sol::script_pass_on_error);
+				if (!made.valid()) {
+					Report(name, false, "no kill script");
+					return;
+				}
+				sol::protected_function killAndDie = made;
+
+				auto sends = std::make_shared<std::map<uint32_t, std::vector<uint32_t>>>();
+				mGame.ObservePacketBytes([sends](uint8_t id, const std::vector<uint8_t>& bytes) {
+					if (id == static_cast<uint8_t>(RakNet::PacketID::SetAnimationState) && bytes.size() >= 8) {
+						(*sends)[Field<uint32_t>(bytes, 0)].push_back(Field<uint32_t>(bytes, 4));
+					}
+				});
+				auto attacker = Spawn();
+				auto plain = Spawn();
+				auto critical = Spawn();
+				std::string details;
+				bool good = attacker && plain && critical;
+				if (good) {
+					attacker->SetPosition(glm::vec3(780.f, -700.f, 0.f));
+					plain->SetPosition(glm::vec3(781.f, -700.f, 0.f));
+					critical->SetPosition(glm::vec3(781.f, -701.f, 0.f));
+					Wait(60);
+					sends->clear();
+					// A plain physical kill, and a critical Technology energy one.
+					// The hits as the victims keep them (a mob's own crit chance can make the first one critical too),
+					// read before a critical kill's body goes with its private table.
+					using Game::HitDescriptors;
+					auto hitOf = [&](const Game::ObjectPtr& victim) {
+						const sol::table data = mLua.GetPrivateTable(victim->GetId());
+						return data.valid() ? data.get_or<uint32_t>(HitDescriptors::privateKey, 0) : 0u;
+					};
+					killAndDie(attacker->GetId(), plain->GetId(), 0);
+					const auto plainHit = hitOf(plain);
+					attacker->SetAttributeValue(Game::AttributeType::AutoCrit, 1.f);
+					killAndDie(attacker->GetId(), critical->GetId(), 1);
+					const auto criticalHit = hitOf(critical);
+					Wait(60);
+					const auto& plainSends = (*sends)[plain->GetId()];
+					const auto& criticalSends = (*sends)[critical->GetId()];
+					// What 0xa018d0 picks for each hit, from the noun's own deaths.
+					auto pick = [&](uint32_t hit) {
+						const auto& animations = plain->GetNoun() ? plain->GetNoun()->GetCharacterAnimation() : nullptr;
+						for (const auto type : Game::HitDescriptors::DeathAnimations(hit)) {
+							if (const auto [death, _] = animations ? animations->GetAnimationData(type) : Game::AnimationData { 0u, 0.f }; death != 0) {
+								return death;
+							}
+						}
+						return Game::HitDescriptors::fallbackDeathState;
+					};
+					const auto plainDeath = pick(plainHit);
+					const auto criticalDeath = pick(criticalHit);
+					good = plain->GetHealth() <= 0 && critical->GetHealth() <= 0 && (criticalHit & HitDescriptors::Critical) &&
+						plainSends == std::vector<uint32_t> { plainDeath } && criticalSends == std::vector<uint32_t> { criticalDeath };
+					auto list = [](const std::vector<uint32_t>& states) {
+						std::string text;
+						for (const auto state : states) {
+							text += std::format("{}{:#x}", text.empty() ? "" : ",", state);
+						}
+						return text.empty() ? std::string("none") : text;
+					};
+					details = std::format("plain={} (hit {:#x} wants {:#x}) critical={} (hit {:#x} wants {:#x}) health={:.0f},{:.0f}", list(plainSends),
+						plainHit, plainDeath, list(criticalSends), criticalHit, criticalDeath, plain->GetHealth(), critical->GetHealth());
+				}
+				mGame.ObservePacketBytes(nullptr);
+				Report(name, good, details.empty() ? "no mobs" : details);
+				for (const auto& object : { attacker, plain, critical }) {
+					if (object) {
+						object->MarkForDeletion();
+					}
+				}
+				Wait(60);
+			}
+
 			// A script thread that runs on without waiting is stopped with an error after a set count of
 			// instructions, from its start and after a wait. Lua::Update resumes threads on the game
 			// thread, so one that never waits stopped every update and packet: the 1-1 freeze.
@@ -2665,7 +3369,10 @@ namespace {
 
 			// Fear's GoToPoint waits for its walk only when MoveToPointExact answers true, as the client's
 			// does (0xa09dc0 pushes its control check). It answered nothing, so each update planned a new
-			// walk: Death's Embrace on three dead repair bots planned some 12,700 walks in 5 s.
+			// walk: Death's Embrace on three dead repair bots planned some 12,700 walks in 5 s. The fear
+			// itself (OnAgentDeath) is now refused on a corpse (CorpseRefusesModifier), so it plans none:
+			// in 1-1 the killing hit's fear walked 12 corpses off their spot. fear-runs-from-point-to-point
+			// checks the walks on a living mob.
 			void CheckFearOnCorpsePlansOnce() {
 				auto agent = Spawn();
 				auto hero = Spawn();
@@ -2691,7 +3398,9 @@ namespace {
 				});
 				const auto goals = CountLines(lines, "GOAL ");
 				const auto commands = CountLines(lines, "COMMAND ");
-				Report("fear-on-a-corpse-plans-once", id != 0 && goals <= 2 && commands <= 2 && unknownRefused,
+				// A fear (OnAgentDeath) is not started on a corpse at all now (ModifierSystem::Request): asked
+				// for by the killing blow after the death, it walked the body for its full 5 s.
+				Report("fear-on-a-corpse-plans-once", id == 0 && goals == 0 && commands == 0 && unknownRefused,
 					std::format("id={} goals={} commands={} unknownRefused={}", id, goals, commands, unknownRefused));
 				if (id != 0 && Manager().Get(id)) {
 					mGame.GetModifiers().MarkForDelete(id);
@@ -4026,6 +4735,42 @@ namespace {
 				StopHero(rig);
 			}
 
+			// The client's pursuit sends a request again with its sync byte once it reaches the target
+			// (0x4d5f50: type 7, target 0, the index of the ability's first slot, 4 for the hero's squad
+			// ability). For a request the server accepted already, that is the same request: no second cast
+			// and no type 2 for it. Play test 2026-11-28: EnergySentinelActive's sync 211 came again with
+			// index 4 and was refused "no ability".
+			void CheckResendOfAcceptedIsIgnored() {
+				constexpr const char* name = "resend-of-accepted-is-ignored";
+				const auto abilityId = utils::hash_id("EnergySentinelBasic");
+				auto rig = StartHero(glm::vec3(-740.f, 400.f, 0.f));
+				if (!rig.hero || !rig.enemy || !mLua.GetAbility(abilityId)) {
+					Report(name, false, std::format("hero={} ability={}", rig.hero != nullptr, mLua.GetAbility(abilityId) != nullptr));
+					StopHero(rig);
+					return;
+				}
+				const auto replies = [&rig](uint8_t type, uint8_t sync) {
+					return std::ranges::count_if(*rig.sent, [type, sync](const SentPacket& packet) {
+						return packet.id == static_cast<uint8_t>(RakNet::PacketID::ActionCommandResponse) && packet.bytes.size() >= 0x38 &&
+							packet.bytes[1] == type && packet.bytes[0] == sync;
+					});
+				};
+
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 151, 0), abilityId);
+				const bool accepted = replies(1, 151) == 1;
+				// The pursuit's resend as seen in play (index 4, no ability for it), and one whose index resolves.
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::UseCharacterAbility, 151, 0, 4), 0);
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::UseCharacterAbility, 151, 0, 0), abilityId);
+				RunHero(1500, [&] { return replies(4, 151) > 0; });
+				const auto ignored = std::ranges::count_if(*rig.actions, [](const std::string& line) {
+					return line.starts_with("ACTION ignored ") && line.find(" sync=151 ") != std::string::npos;
+				});
+
+				Report(name, accepted && replies(1, 151) == 1 && replies(2, 151) == 0 && replies(4, 151) == 1 && ignored == 2,
+					std::format("accepted={} type1={} type2={} type4={} ignored={}", accepted, replies(1, 151), replies(2, 151), replies(4, 151), ignored));
+				StopHero(rig);
+			}
+
 			// A touch (type 11) and a pickup (type 9) are predicted by the client as requests (0x4e5b90 cases
 			// 0xb and 9 -> 0x4d5a90), which keep its hero busy until they are answered (0x4de940), 3 s at most.
 			// An obelisk's touch is accepted with the obelisk's ability (commit at its timetorelease, 0.6 s) and
@@ -4131,6 +4876,287 @@ namespace {
 
 				Report(name, stamp != oldStamp && stayed && resent && quiet,
 					std::format("stamp={}->{} stayed={} resent={} currentQuiet={}", oldStamp, stamp, stayed, resent, quiet));
+				StopHero(rig);
+			}
+
+			// A pursuit as the client sends it: the request at a target out of reach (type 8), and the arrival
+			// retry 0x4d5f50 builds from the pursuit slot (0x4d53c0): the same sync, target 0, the flag byte 1
+			// with stack garbage above it, and the index 0x4d50e0 picks again.
+			static RakNet::ActionCommandData RetryCommand(const Game::ObjectPtr& hero, const Game::ObjectPtr& target, uint8_t sync, uint8_t index) {
+				auto command = HeroCommand(hero, nullptr, RakNet::ActionCommand::UseCharacterAbility, sync, 1, index);
+				command.ability.unk = 0xFFFFFF01u;
+				if (target) {
+					command.ability.cursorPosition = target->GetPosition();
+					command.ability.targetPosition = target->GetPosition();
+				}
+				return command;
+			}
+
+			// The ACTION lines and the pursuit's, for the checks below.
+			void TraceHeroPursuit(HeroRig& rig) {
+				auto actions = rig.actions;
+				mLua.SetTraceObserver([actions](const std::string& line) {
+					if (line.starts_with("ACTION ") || line.starts_with("ARRIVED ") || line.starts_with("PURSUE ") || line.starts_with("REACH ")) {
+						actions->push_back(line);
+					}
+				});
+			}
+
+			static size_t CountReplies(const HeroRig& rig, uint8_t type, uint8_t sync) {
+				return std::count_if(rig.sent->begin(), rig.sent->end(), [&](const SentPacket& packet) {
+					return packet.id == static_cast<uint8_t>(RakNet::PacketID::ActionCommandResponse) && packet.bytes.size() >= 0x38 &&
+						packet.bytes[1] == type && packet.bytes[0] == sync;
+				});
+			}
+
+			static size_t CountFor(const HeroRig& rig, RakNet::PacketID id, uint32_t objectId) {
+				return std::count_if(rig.sent->begin(), rig.sent->end(), [&](const SentPacket& packet) {
+					return packet.id == static_cast<uint8_t>(id) && Field<uint32_t>(packet.bytes, 0) == objectId;
+				});
+			}
+
+			bool SawArrival(const HeroRig& rig, uint32_t targetId) const {
+				const auto tag = std::format("target={} ", targetId);
+				return std::ranges::any_of(*rig.actions, [&](const std::string& line) { return line.starts_with("ARRIVED ") && line.find(tag) != std::string::npos; });
+			}
+
+			// The client can send its pursuit arrival twice with one sync (play test 5: syncs 74, 134, 151). The
+			// copy is dropped unanswered: taken as new, it was held behind its own swing, displaced the player's
+			// real next request with "held dropped", and ran later as a second, targetless swing.
+			void CheckHeroDuplicateRetryIgnored() {
+				constexpr const char* name = "hero-duplicate-retry-ignored";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-760.f, 400.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy || !mLua.GetAbility(basicId)) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				TraceHeroPursuit(rig);
+				rig.enemy->SetPosition(base + glm::vec3(10.f, 0.f, 0.f));
+				RunHero(60, [] { return false; });
+				const auto near = rig.enemy->GetPosition() - glm::vec3(2.f, 0.f, 0.f);
+
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 141, 1), basicId);
+				const bool pursued = rig.Reply(8, 141).has_value();
+				rig.hero->SetPosition(near);
+				mGame.DriveActionCommand(rig.hero, RetryCommand(rig.hero, rig.enemy, 141, 0), basicId);
+				const bool ran = rig.Reply(1, 141).has_value() && SawArrival(rig, rig.enemy->GetId());
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 142, 2), basicId);
+				const bool held = !rig.Reply(1, 142) && !rig.Reply(2, 142);
+				// The copy.
+				mGame.DriveActionCommand(rig.hero, RetryCommand(rig.hero, rig.enemy, 141, 0), basicId);
+				const bool kept = !rig.Reply(2, 142);
+				RunHero(2000, [&] { return rig.Reply(1, 142).has_value() || rig.Reply(2, 142).has_value(); });
+				RunHero(400, [] { return false; });
+				const auto second = rig.Reply(1, 142);
+				Report(name, pursued && ran && held && kept && second && !rig.Reply(2, 142) && CountReplies(rig, 1, 141) == 1,
+					std::format("pursued={} ran={} held={} kept={} answered={} dropped={} accepted141={}", pursued, ran, held, kept,
+						second.has_value(), rig.Reply(2, 142).has_value(), CountReplies(rig, 1, 141)));
+				StopHero(rig);
+			}
+
+			// A pursuit's retry held for its cooldown, then sent again with the same sync. The copy is dropped while
+			// the first is held: taken as new, it found the chase already ended by the first and was answered
+			// "chase ended", a type 2 for a request the server still held. The held one keeps the chased target,
+			// which its retry came without, so its release casts at it (a REACH line for the target).
+			void CheckHeldRetryCopyDropped() {
+				constexpr const char* name = "held-retry-copy-dropped";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-960.f, 400.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy || !mLua.GetAbility(basicId)) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				TraceHeroPursuit(rig);
+				rig.enemy->SetPosition(base + glm::vec3(10.f, 0.f, 0.f));
+				RunHero(60, [] { return false; });
+				const auto near = rig.enemy->GetPosition() - glm::vec3(2.f, 0.f, 0.f);
+
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 181, 1), basicId);
+				const bool pursued = rig.Reply(8, 181).has_value();
+				rig.hero->SetPosition(near);
+				// Still cooling down when the hero arrives.
+				rig.hero->GetCooldowns().Start(basicId, mGame.GetTime(), 600);
+				mGame.DriveActionCommand(rig.hero, RetryCommand(rig.hero, rig.enemy, 181, 0), basicId);
+				const bool held = !rig.Reply(1, 181) && !rig.Reply(2, 181) && SawArrival(rig, rig.enemy->GetId());
+				// The copy.
+				mGame.DriveActionCommand(rig.hero, RetryCommand(rig.hero, rig.enemy, 181, 0), basicId);
+				const bool dropped = !rig.Reply(2, 181) && std::ranges::any_of(*rig.actions, [](const std::string& line) {
+					return line.starts_with("ACTION duplicate ") && line.find(" sync=181 ") != std::string::npos && line.find("cause=held") != std::string::npos;
+				});
+				const auto before = rig.actions->size();
+				RunHero(2000, [&] { return rig.Reply(1, 181).has_value() || rig.Reply(2, 181).has_value(); });
+				const auto reach = std::format("target={} ", rig.enemy->GetId());
+				const bool atTarget = std::any_of(rig.actions->begin() + static_cast<std::ptrdiff_t>(before), rig.actions->end(), [&](const std::string& line) {
+					return line.starts_with("REACH ") && line.find(reach) != std::string::npos;
+				});
+				const bool answered = CountReplies(rig, 1, 181) == 1 && !rig.Reply(2, 181);
+				Report(name, pursued && held && dropped && answered && atTarget,
+					std::format("pursued={} held={} dropped={} answered={} atTarget={} rejected={}", pursued, held, dropped, answered, atTarget,
+						rig.Reply(2, 181).has_value()));
+				StopHero(rig);
+			}
+
+			// Type 10 (0x4dfb20) leaves the client's pursuit slot alone, so its arrival retry still comes: the chase
+			// stays, and the retry runs at the chased target (sync 228, play test 5, ran at none). A new request
+			// after the type 10 is checked like any cast: still far, it pursues.
+			void CheckCancelKeepsChase() {
+				constexpr const char* name = "cancel-keeps-chase";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-800.f, 400.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy || !mLua.GetAbility(basicId)) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				TraceHeroPursuit(rig);
+				rig.enemy->SetPosition(base + glm::vec3(10.f, 0.f, 0.f));
+				RunHero(60, [] { return false; });
+				const auto near = rig.enemy->GetPosition() - glm::vec3(2.f, 0.f, 0.f);
+
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 151, 1), basicId);
+				const bool pursued = rig.Reply(8, 151).has_value();
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0), basicId);
+				rig.hero->SetPosition(near);
+				mGame.DriveActionCommand(rig.hero, RetryCommand(rig.hero, rig.enemy, 151, 0), basicId);
+				const bool ran = rig.Reply(1, 151).has_value();
+				const bool atTarget = SawArrival(rig, rig.enemy->GetId());
+				RunHero(2000, [&] { return rig.Reply(4, 151).has_value() && mGame.IsCastReady(rig.hero, basicId, 1); });
+
+				rig.hero->SetPosition(base);
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 152, 1), basicId);
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0), basicId);
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 153, 1), basicId);
+				const bool newPursues = rig.Reply(8, 152).has_value() && rig.Reply(8, 153).has_value() && !rig.Reply(1, 153);
+				Report(name, pursued && ran && atTarget && newPursues,
+					std::format("pursued={} ran={} atTarget={} newPursues={}", pursued, ran, atTarget, newPursues));
+				StopHero(rig);
+			}
+
+			// A retry casts what its chase was asked for, whatever index it names (0x4d50e0 picks the first bar slot
+			// with the same id: sync 211 came back as index 4, sync 233 as index 3). A retry for a chase the server
+			// ended (another cast in between) is answered at once; a new target-0 request with the same flag byte is
+			// an ordinary cast.
+			void CheckRetryUsesChasedAbility() {
+				constexpr const char* name = "retry-uses-chased-ability";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-840.f, 400.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy || !mLua.GetAbility(basicId)) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				TraceHeroPursuit(rig);
+				rig.enemy->SetPosition(base + glm::vec3(10.f, 0.f, 0.f));
+				RunHero(60, [] { return false; });
+				const auto near = rig.enemy->GetPosition() - glm::vec3(2.f, 0.f, 0.f);
+
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 161, 1), basicId);
+				rig.hero->SetPosition(near);
+				// No ability given: the index alone would name another slot.
+				mGame.DriveActionCommand(rig.hero, RetryCommand(rig.hero, rig.enemy, 161, 3), 0);
+				const auto accepted = rig.Reply(1, 161);
+				const bool chased = accepted && Field<uint32_t>(accepted->bytes, 0x04) == basicId && Field<uint32_t>(accepted->bytes, 0x08) == 0 &&
+					SawArrival(rig, rig.enemy->GetId());
+				RunHero(2000, [&] { return rig.Reply(4, 161).has_value() && mGame.IsCastReady(rig.hero, basicId, 1); });
+
+				rig.hero->SetPosition(base);
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 162, 1), basicId);
+				const bool secondPursued = rig.Reply(8, 162).has_value();
+				rig.hero->SetPosition(near);
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 163, 1), basicId);
+				mGame.DriveActionCommand(rig.hero, RetryCommand(rig.hero, rig.enemy, 162, 3), 0);
+				const bool endedAtOnce = rig.Reply(1, 163).has_value() && rig.Reply(2, 162).has_value();
+				RunHero(2000, [&] { return rig.Reply(4, 163).has_value() && mGame.IsCastReady(rig.hero, basicId, 1); });
+				const bool notCast = CountReplies(rig, 1, 162) == 0;
+
+				auto ground = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::UseCharacterAbility, 164, 1);
+				ground.ability.unk = 0x7BEE1E01u;
+				mGame.DriveActionCommand(rig.hero, ground, basicId);
+				const bool groundCast = rig.Reply(1, 164).has_value();
+				RunHero(1500, [&] { return rig.Reply(4, 164).has_value(); });
+
+				Report(name, chased && secondPursued && endedAtOnce && notCast && groundCast,
+					std::format("chased={} ability={} index={} secondPursued={} endedAtOnce={} notCast={} groundCast={}", chased,
+						accepted ? Field<uint32_t>(accepted->bytes, 0x04) : 0, accepted ? Field<uint32_t>(accepted->bytes, 0x08) : 0, secondPursued,
+						endedAtOnce, notCast, groundCast));
+				StopHero(rig);
+			}
+
+			// The player's StopMovement is not sent back to its own client, which stopped the hero itself as it
+			// sent it (0x4e5b90 case 4 -> 0xa14d70) and takes a LocomotionDataUpdate for its own hero too
+			// (0x539900): one arriving after its next move order stopped that walk. The server has the hero
+			// where the command says.
+			void CheckStopNotEchoedToOwner() {
+				constexpr const char* name = "stop-not-echoed-to-owner";
+				const glm::vec3 base(-880.f, 400.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				auto move = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Movement, 0, 0);
+				move.movement.goalPosition = base + glm::vec3(5.f, 0.f, 0.f);
+				move.movement.goalFlags = 0x001;
+				mGame.DriveActionCommand(rig.hero, move, 0);
+				RunHero(100, [] { return false; });
+
+				rig.sent->clear();
+				const auto at = base + glm::vec3(1.f, 0.f, 0.f);
+				auto stop = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::StopMovement, 0, 0);
+				stop.data.position = at;
+				mGame.DriveActionCommand(rig.hero, stop, 0);
+				RunHero(100, [] { return false; });
+				const auto echoes = CountFor(rig, RakNet::PacketID::LocomotionDataUpdate, rig.hero->GetId()) +
+					CountFor(rig, RakNet::PacketID::ObjectPlayerMove, rig.hero->GetId());
+				const auto off = glm::distance(rig.hero->GetPosition(), at);
+				const bool stopped = (rig.hero->GetLocomotionData()->GetGoalFlags() & 0x020) != 0;
+				Report(name, echoes == 0 && off < 0.01f && stopped, std::format("echoes={} off={:.2f} stopped={}", echoes, off, stopped));
+				StopHero(rig);
+			}
+
+			// A script's nLocomotion.Stop on a hero is a stop, not a teleport: native Stop (0xa00610) sends
+			// ObjectPlayerMove (message 0x12), and as an ObjectTeleport it put the hero back where its last command
+			// was sent from (a teleporter's start, an obelisk, the exit). Its client still gets one
+			// LocomotionDataUpdate 0x020 (0x539900 takes it unbusy, and stops the mover where it is). A
+			// TeleportObject still teleports and raises the stamp (0xa09b39).
+			void CheckHeroScriptStopNoTeleport() {
+				constexpr const char* name = "hero-script-stop-no-teleport";
+				const glm::vec3 base(-920.f, 400.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				RunHero(100, [] { return false; });
+				rig.sent->clear();
+				const auto stamp = rig.hero->GetInputSyncStamp();
+				sol::protected_function stop = mState["nLocomotion"]["Stop"];
+				const bool called = stop(rig.hero->GetId()).valid();
+				RunHero(100, [] { return false; });
+				const auto teleports = CountFor(rig, RakNet::PacketID::ObjectTeleport, rig.hero->GetId());
+				const auto moves = CountFor(rig, RakNet::PacketID::ObjectPlayerMove, rig.hero->GetId());
+				const auto updates = CountFor(rig, RakNet::PacketID::LocomotionDataUpdate, rig.hero->GetId());
+				const bool sameStamp = rig.hero->GetInputSyncStamp() == stamp;
+
+				rig.sent->clear();
+				const auto to = base + glm::vec3(3.f, 0.f, 0.f);
+				sol::protected_function teleport = mState["nLocomotion"]["TeleportObject"];
+				teleport(rig.hero->GetId(), to.x, to.y, to.z);
+				RunHero(100, [] { return false; });
+				const bool teleported = CountFor(rig, RakNet::PacketID::ObjectTeleport, rig.hero->GetId()) >= 1 &&
+					rig.hero->GetInputSyncStamp() != stamp;
+				Report(name, called && teleports == 0 && moves == 1 && updates == 1 && sameStamp && teleported,
+					std::format("called={} teleports={} moves={} updates={} sameStamp={} teleported={}", called, teleports, moves, updates,
+						sameStamp, teleported));
 				StopHero(rig);
 			}
 
@@ -4325,6 +5351,59 @@ namespace {
 				Wait(1000);
 				const auto during = count();
 				Report("electron-sphere-flies", during > before, "before=" + std::to_string(before) + " during=" + std::to_string(during));
+			}
+
+			// Goliath's Zeta Beam (TechRandom, ability_tech_random.lua) shows itself only through nEvent.Notify:
+			// the beam cyber_randomAbility_1 on the caster towards the beam's end, and cyber_common_hit_large
+			// on each enemy it hits. The client's Notify (0xa11560) sends each as a ServerEvent and takes no
+			// effect slot, so both go with index 0. Play test 2026-11-28: cast 4 times, the damage was there
+			// but no beam, as Notify did nothing.
+			void CheckZetaBeamShows() {
+				constexpr const char* name = "zeta-beam-shows";
+				const glm::vec3 spot(-520.f, 560.f, 0.f);
+				auto agent = Spawn();
+				auto enemy = Spawn();
+				if (!agent || !enemy || !mLua.GetAbility(utils::hash_id("TechRandom"))) {
+					Report(name, false, "no agent, enemy or ability");
+					return;
+				}
+				agent->SetTeam(1);
+				enemy->SetTeam(2);
+				agent->SetPosition(spot);
+				enemy->SetPosition(spot + glm::vec3(10.f, 0.f, 0.f));
+				// New objects reach the spatial index on a later update.
+				Wait(200);
+				const float before = enemy->GetHealth();
+
+				auto events = std::make_shared<std::vector<std::string>>();
+				mLua.SetTraceObserver([events](const std::string& line) {
+					if (line.starts_with("SERVEREVENT ")) {
+						events->push_back(line);
+					}
+				});
+				RakNet::CombatData cast {};
+				cast.abilityId = utils::hash_id("TechRandom");
+				cast.abilityRank = 1;
+				cast.targetId = enemy->GetId();
+				cast.cursorPosition = enemy->GetPosition();
+				cast.targetPosition = enemy->GetPosition();
+				mGame.UseAbility(agent, cast);
+				Wait(600);
+				mLua.SetTraceObserver(nullptr);
+
+				const auto count = [&events](const std::string& text) {
+					return std::ranges::count_if(*events, [&text](const std::string& line) { return line.find(text) != std::string::npos; });
+				};
+				const auto beam = count(std::format("asset={} object={} index=0 ", utils::hash_id("cyber_randomAbility_1.ServerEventDef"), agent->GetId()));
+				const auto hit = count(std::format("asset={} object={} index=0 ", utils::hash_id("cyber_common_hit_large.ServerEventDef"), enemy->GetId()));
+				const float after = enemy->GetHealth();
+				Report(name, beam == 1 && hit == 1 && after < before,
+					std::format("beam={} hit={} health={:.1f}->{:.1f} events={}", beam, hit, before, after, events->size()));
+				for (size_t i = 0; i < events->size() && i < 4; ++i) {
+					mReport << "  " << (*events)[i] << "\n";
+				}
+				agent->MarkForDeletion();
+				enemy->MarkForDeletion();
 			}
 
 			// Blitz's Plasma Wreath (bytecode of modifier_lightningrogue_support.lua): every checkInterval
@@ -4733,7 +5812,8 @@ namespace {
 				mGame.GetEncounters()->SetDirector(std::move(director));
 
 				mLua.SetTraceObserver([this](const std::string& line) {
-					for (const char* prefix : { "HORDE", "DOOR", "GATE", "LEVELEVENT", "LEVELTRIGGER", "ACTIVATEHORDESPAWN", "BOSS", "CAPTAIN", "ELITE", "UNLOCK", "ENGINE-MODIFIER", "EXIT", "LEVEL complete", "UNDEPLOY" }) {
+					// SERVEREVENT event=: the client events (ClientEvent's lines), such as HordeIncoming.
+					for (const char* prefix : { "SERVEREVENT event=", "HORDE", "DOOR", "GATE", "LEVELEVENT", "LEVELTRIGGER", "ACTIVATEHORDESPAWN", "BOSS", "CAPTAIN", "ELITE", "UNLOCK", "ENGINE-MODIFIER", "EXIT", "LEVEL complete", "UNDEPLOY" }) {
 						if (line.starts_with(prefix)) {
 							mEncounterTrace.emplace_back(utils::get_milliseconds(), line);
 							return;
@@ -4824,7 +5904,9 @@ namespace {
 				const bool started = horde->IsActive();
 				const size_t closed = DoorsIn(true);
 				const size_t gates = encounters->GetTriggers().Count() - triggersBefore;
-				const bool incoming = Traced("HORDE incoming marker=2244983668 wave=1") == 1 && Saw("ServerEvent");
+				// The HordeIncoming client event itself: any effect a script notifies is a ServerEvent too.
+				const bool incoming = Traced("HORDE incoming marker=2244983668 wave=1") == 1 &&
+					Traced(std::format("SERVEREVENT event={} ", std::to_underlying(Game::ClientEventID::HordeIncoming))) == 1;
 				const size_t spawners = horde->GetSpawners().size();
 
 				RunEncounters(2300, nullptr, [horde] { return horde->GetMemberCount() > 0; });

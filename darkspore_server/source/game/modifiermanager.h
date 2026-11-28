@@ -39,6 +39,7 @@ namespace Game {
 		ActivationType activation = ActivationType::Default;
 		DeactivationType deactivation = DeactivationType::Default;
 		bool bound = false; // Blocks actions in the client, not only movement
+		bool finishOnDeath = false; // Definition +0x152: runs on when its agent dies (knockbacks, resurrects)
 	};
 
 	// ModifierInstance

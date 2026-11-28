@@ -77,11 +77,23 @@ namespace Game {
 	// the point moved by unit() * scatter along +x and along +y (0x9fe816 passes 10), each put on the
 	// creature's layer (0x9eac50) and kept when it is reachable from the point (0x9eaf30, tolerance
 	// 0.01); the point itself when no try is. The client also drops a try whose box (0.4 of the noun's
-	// extents) its physics finds blocked; the server has no physics, so that check is left out.
+	// extents) its physics finds blocked (an overlap query on the world, 0x9bc6e0's vtable +0x58); the
+	// server has no physics, so isFree stands in for it: a try it refuses is passed over, and when every
+	// reachable try was refused the first of them is used. INFERRED: whether the client's query sees
+	// creatures is not known; the server's stand-in refuses a try on top of a live one.
 	constexpr float spawnScatter = 10.f;
 	constexpr int spawnScatterTries = 8;
 	glm::vec3 ScatterSpawn(const NavMesh& mesh, uint32_t layer, const glm::vec3& point, float scatter,
-		const std::function<float()>& unit);
+		const std::function<float()>& unit, const std::function<bool(const glm::vec3&)>& isFree = {});
+
+	// Where a creature stands, or is about to, and its footprint radius.
+	struct SpawnFootprint {
+		glm::vec3 position {};
+		float radius = 0;
+	};
+	// Whether a creature of this radius at `at` overlaps none of them: in 2D, closer than the sum of the
+	// two radii. INFERRED: the server's stand-in for isFree above.
+	bool IsClearOf(const glm::vec3& at, float radius, const std::vector<SpawnFootprint>& others);
 }
 
 #endif

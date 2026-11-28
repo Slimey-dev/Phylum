@@ -11,13 +11,17 @@
 #include "objectmanager.h"
 #include "serverevent.h"
 
+#include "xptable.h"
+
 #include "raknet/server.h"
+#include "sporenet/user.h"
 #include "utils/functions.h"
 
 #include <algorithm>
 #include <cmath>
 #include <format>
 #include <iostream>
+#include <random>
 
 // Instance's part in the level's objectives, clock and end, and in hero death and losing
 // (docs/objectives.md). The rules are in ObjectiveSystem, LevelObjectives, LevelExit, LevelEnd,
@@ -223,6 +227,44 @@ namespace Game {
 		}
 	}
 
+	void Instance::FillCashOutRewards() {
+		// Its own generator: the cash-out also runs in --check-scripts, whose checks rely on the order of
+		// utils::random's draws.
+		std::mt19937 generator(static_cast<uint32_t>(utils::get_milliseconds()) ^ mData.id);
+		const auto draw = [&generator](uint32_t low, uint32_t high) {
+			return std::uniform_int_distribution<uint32_t>(low, high)(generator);
+		};
+
+		for (const auto& [_, player] : mPlayers) {
+			const auto index = player ? player->GetId() : CashOutBlock::players;
+			if (index >= CashOutBlock::players) {
+				continue;
+			}
+
+			uint32_t level = 1;
+			uint32_t xp = 0;
+			if (const auto& user = player->GetUser()) {
+				const auto& account = user->get_account();
+				level = XpTable::NormaliseLevel(account.level);
+				xp = XpTable::ClientXp(XpTable::NormaliseXp(account.level, account.xp));
+			}
+
+			// INFERRED placeholders (PLAN stage 5): no DNA or XP rule for a level was found in the game
+			// data, so the DNA stays the old 50 and no XP is earned (before == after stops the XP bar at
+			// once). Neither is credited to the account.
+			mCashOutData.dna[index] = 50;
+			mCashOutData.xpBefore[index] = xp;
+			mCashOutData.xpAfter[index] = xp;
+
+			// Four rolled items. A nonzero rigblock in slot 0 is also what makes the client count the
+			// player as there (0x407ec9) and fill its XP bar. INFERRED: shown only; the parts are not
+			// added to the inventory yet.
+			for (auto& roll : mCashOutData.rolls[index]) {
+				roll = MakeCashOutRoll(draw, level, mCashOutData.uniqueChances[index], mCashOutData.rareChances[index]);
+			}
+		}
+	}
+
 	void Instance::CompleteLevel() {
 		if (!Config::GetBool(ConfigKey::CONFIG_LEVEL_END) || !mLevelEnd.Complete()) {
 			return;
@@ -255,13 +297,14 @@ namespace Game {
 			const auto* definition = mLevelObjectives ? mLevelObjectives->GetSystem().Find(id) : nullptr;
 			return definition && definition->groupObjective;
 		});
-		mCashOutData.mGoldMedals = medals.gold;
-		mCashOutData.mSilverMedals = medals.silver;
-		mCashOutData.mBronzeMedals = medals.bronze;
-		mCashOutData.mDna = 50;
-		mCashOutData.mPlanetsCompleted = mChainData.GetProgression();
-		mCashOutData.mUniqueChances.fill(50);
-		mCashOutData.mRareChances.fill(30);
+		mCashOutData = {};
+		mCashOutData.goldMedals = medals.gold;
+		mCashOutData.silverMedals = medals.silver;
+		mCashOutData.bronzeMedals = medals.bronze;
+		mCashOutData.planetsCompleted = mChainData.GetProgression();
+		mCashOutData.uniqueChances.fill(50);
+		mCashOutData.rareChances.fill(30);
+		FillCashOutRewards();
 
 		if (!mServer) {
 			return;
@@ -493,9 +536,8 @@ namespace Game {
 
 			player->mCharacterData[slot].SetHealth(hero->GetHealth());
 			player->SetUpdateBits(PlayerUpdateBits::CharacterBits << slot);
+			// It also takes off the "dead" state it fell with (OnObjectDeath, through OnObjectRevived).
 			hero->OnResurrect();
-			// The "dead" state it fell with (OnObjectDeath) would come back with it.
-			SendObjectGfxState(hero, 0);
 			mDeadHeroSince.erase(player->GetId());
 
 			// INFERRED: the client also deploys the revived hero at the orb when it is that player's only

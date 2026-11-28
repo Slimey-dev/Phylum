@@ -5,6 +5,7 @@
 // #define PACKET_LOGGING
 
 // Include
+#include "sendreceipts.h"
 #include "predefined.h"
 #include "types.h"
 #include "client.h"
@@ -155,6 +156,10 @@ namespace RakNet {
 
 			Game::Instance& GetGame();
 
+			ClientPtr GetClient(uint8_t id) const;
+			// ChainPlayerMsgs subtype 4: the client in its cash-out state asks for the data.
+			void OnCashOutRequest(const ClientPtr& client);
+
 		private:
 			void ParseRakNetPackets(Packet* packet, uint8_t packetType);
 			void ParseSporeNetPackets(Packet* packet, uint8_t packetType);
@@ -162,7 +167,6 @@ namespace RakNet {
 			ClientPtr AddClient(Packet* packet);
 			void RemoveClient(Packet* packet);
 			ClientPtr GetClient(Packet* packet) const;
-			ClientPtr GetClient(uint8_t id) const;
 
 			const auto& GetClients() const { return mClients; }
 
@@ -310,6 +314,8 @@ namespace RakNet {
 			PacketObserver mPacketObserver;
 			PacketBytesObserver mPacketBytesObserver;
 			PacketReliabilityObserver mPacketReliabilityObserver;
+			// What became of the unreliable sends (ID_SND_RECEIPT_ACKED / ID_SND_RECEIPT_LOSS), by packet.
+			SendReceipts mReceipts;
 
 			// When the chain vote's countdown ends, on the game clock (SendChainVoteMessages subtype 1).
 			uint64_t mVoteDeadlineMs = 0;

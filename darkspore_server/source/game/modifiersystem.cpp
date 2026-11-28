@@ -3,6 +3,7 @@
 #include "modifiersystem.h"
 
 #include "actionevents.h"
+#include "deathrules.h"
 #include "instance.h"
 #include "lua.h"
 #include "object.h"
@@ -45,6 +46,19 @@ namespace Game {
 		// A deactivate script can ask for a modifier on an agent that is on its way out.
 		const auto object = mGame.GetObjectManager().Get(agent);
 		if (!object || object->IsMarkedForDeletion()) {
+			return 0;
+		}
+		// One that ends with its agent's death is not started on a corpse (CorpseRefusesModifier, INFERRED).
+		// A hero's ability hits first and asks for its debuffs after (PointBlankAoE and the others): the
+		// killing blow had killed the target, whose OnAgentDeath modifiers OnObjectDeath had already ended,
+		// and its debuffs then ran their full time on the body (Death's Embrace's fear walked it for 5 s; 139
+		// on 98 bodies in play test 5). The ones meant for the dead (BeingRepairedModifier, modifier_resurrect,
+		// BeingConsumedModifier: OnAgentDestroyed) and the ones that finish on death (knockbacks, pulls,
+		// resurrects) still start. INFERRED: native RequestModifier (0xa65600 -> 0x9e16c0 -> 0x9e0fb0) has no
+		// health test; this stands in for EA's death timing, which the client cannot show.
+		if (object->HasCombatantData() && object->GetHealth() <= 0 &&
+			CorpseRefusesModifier(spec.deactivation == DeactivationType::OnAgentDeath, spec.finishOnDeath)) {
+			Trace("refused-dead", spec.guid, 0, agent, initiator);
 			return 0;
 		}
 

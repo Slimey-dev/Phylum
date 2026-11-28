@@ -23,6 +23,10 @@ Lines read (time in ms first, then the kind):
   NAV object=N route=mesh|offmesh|nopath layer=L points=K length=... straight=... goalOff=...
                                         how a walk was planned on the navmesh (counted per object;
                                         only on levels with a mesh)
+  PLAYER left=1 clients=N                a client left (Server::RemoveClient). With no client left
+                                        nothing is sent any more, so the report ends there unless
+                                        --after-exit is given (the instance walks its NPCs on)
+  LEVEL complete                        the level ended; shown in the report
 
 The client model: each NPC walks straight at the latest speed toward the latest partial goal it was
 sent, from where it appeared, as the client's mover walks every creature but its own hero to its
@@ -31,7 +35,7 @@ their point. The real client walks a navmesh path to the partial goal and avoids
 partial goal stays within about 0.75 s of walking ahead on the server's own path, so a straight
 walk to it is close, but expect some distance in crowds.
 
-  python3 -I scripts/npc_sync.py <script-live.txt> [--session last|all|N] [--object N] [--gap SECONDS]
+  python3 -I scripts/npc_sync.py <script-live.txt> [--session last|all|N] [--object N] [--gap SECONDS] [--after-exit]
 """
 import argparse
 import math
@@ -188,9 +192,25 @@ def describe(values, unit=''):
         percentile(values, 0.5), percentile(values, 0.9), max(values), u=unit)
 
 
-def print_session(index, session, only_object):
+def cut_at_exit(session):
+    """The session up to the last client leaving (PLAYER left=1 clients=0), and that time or None."""
+    for position, (time, kind, fields) in enumerate(session):
+        if kind == 'PLAYER' and fields.get('left') == '1' and fields.get('clients', '0') == '0':
+            return session[:position + 1], time
+    return session, None
+
+
+def print_session(index, session, only_object, after_exit=False):
     start, end = session[0][0], session[-1][0]
     print('== session {} ({} lines, {:.0f} s, game time {}..{})'.format(index, len(session), (end - start) / 1000.0, start, end))
+    level = next((time for time, kind, fields in session if kind == 'LEVEL' and 'seconds' in fields), None)
+    if level is not None:
+        print('  level complete at +{:.1f} s'.format((level - start) / 1000.0))
+    if not after_exit:
+        session, left = cut_at_exit(session)
+        if left is not None:
+            print('  client left at +{:.1f} s; the {:.0f} s after it are not read (--after-exit reads them)'.format(
+                (left - start) / 1000.0, (end - left) / 1000.0))
     nouns, report = analyse(session, only_object)
     if not report:
         print('  no walking NPCs (no POS or PARTIAL lines; the server is older than the NPC walk tracing?)')
@@ -232,6 +252,7 @@ def main():
     parser.add_argument('--session', default='last', help='last (default), all, or a session number from 1')
     parser.add_argument('--object', type=int, help='only this object id')
     parser.add_argument('--gap', type=float, default=60.0, help='seconds between lines that start a new session')
+    parser.add_argument('--after-exit', action='store_true', help='also read the lines after the last client left')
     args = parser.parse_args()
 
     sessions = split_sessions(read_lines(args.trace), int(args.gap * 1000))
@@ -250,7 +271,7 @@ def main():
             return 1
         chosen = [(number, sessions[number - 1])]
     for index, session in chosen:
-        print_session(index, session, args.object)
+        print_session(index, session, args.object, args.after_exit)
     return 0
 
 

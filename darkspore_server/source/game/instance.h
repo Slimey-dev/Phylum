@@ -23,10 +23,13 @@
 #include <functional>
 
 #include "animationtrace.h"
+#include "cashout.h"
 #include "castpursuit.h"
 #include "heroaction.h"
 #include "director.h"
 #include "directorspawner.h"
+#include "deathrules.h"
+#include "navigation.h"
 #include "killtally.h"
 #include "orbdrops.h"
 #include "triggeroccupancy.h"
@@ -95,22 +98,10 @@ namespace Game {
 	};
 
 	// CashOutData
-	class CashOutData {
+	// The cash-out block (game/cashout.h), written whole.
+	class CashOutData : public CashOutBlock {
 		public:
 			void WriteTo(RakNet::BitStream& stream) const;
-
-		private:
-			std::array<uint32_t, 4> mGoldMedals {};
-			std::array<uint32_t, 4> mSilverMedals {};
-			std::array<uint32_t, 4> mBronzeMedals {};
-			std::array<uint32_t, 4> mUniqueChances {};
-			std::array<uint32_t, 4> mRareChances {};
-
-			uint32_t mPlanetsCompleted = 0;
-
-			float mDna = 0;
-
-			friend class Instance;
 	};
 
 	// Predefined
@@ -295,6 +286,8 @@ namespace Game {
 			void SetOrbDropsForCheck(bool on) { mOrbDropsForCheck = on; }
 			// For the checks: every dropped orb dropped ms earlier.
 			void AgeOrbsForCheck(uint64_t ms);
+			// Self-checks: a player's end-of-level kill count (PlanetData kills).
+			uint32_t GetKillsForCheck(uint8_t player) const { return player < mLevelResults.size() ? mLevelResults[player].kills : 0; }
 
 			// A player's squad as the client judges it (living heroes, swap admission).
 			SquadState GetSquadState(const PlayerPtr& player) const;
@@ -313,9 +306,15 @@ namespace Game {
 			void OnObjectCreate(const ObjectPtr& object);
 			void OnObjectDestroy(const ObjectPtr& object);
 			// killerId: who dealt the killing blow, 0 when not known (a script's KillObject).
-			void OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId = 0);
+			// hit: the killing hit's HitDescriptors bits, when it was a hit (not KillObject).
+			void OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId = 0,
+				std::optional<uint32_t> hit = std::nullopt);
 			// A dead object brought back (a Zelem repair, a resurrect orb): a counted spawn is alive again.
 			void OnObjectRevived(const ObjectPtr& object);
+			// An object that goes: what its death left kept by its id is forgotten, as ids are used again.
+			void OnObjectRemoved(uint32_t id);
+			// A dead NPC's casts that need their agent end (deathrules.h, EndsWithAgentDeath).
+			void EndCastsAtDeath(const ObjectPtr& object);
 
 			void OnPlayerStart(const PlayerPtr& player);
 			// OnPlayerStart's end: the objectives, every object and the squad, sent to the player's client.
@@ -365,7 +364,13 @@ namespace Game {
 
 			// Whether a hero's cast waits for the client to walk the hero into range (CastPursuit).
 			// Asked before PayForCast: a waiting cast costs nothing. Gives the retry on arrival its target back.
-			bool PursueBeforeCast(const ObjectPtr& object, RakNet::CombatData& combatData);
+			// sync, index: the request's sync byte and ability index, which the chase keeps for its retry.
+			bool PursueBeforeCast(const ObjectPtr& object, RakNet::CombatData& combatData, uint8_t sync = 0, uint32_t index = 0);
+			// The live chase of this hero whose retry carries this sync (CastPursuit::Find).
+			std::optional<CastPursuit::Chase> FindChase(uint32_t objectId, uint8_t sync) const;
+			// The client gave up its pursuit (0x4d64d0 case 1 for any request, case 2 for the chase's sync; a
+			// move or a stop, 0x4e5b90's tail): so does the server. sync: only the chase with that sync.
+			void ForgetChase(uint32_t objectId, std::optional<uint8_t> sync = std::nullopt);
 
 			// Trace lines for tools/ingame/probe.py: an object's footprint after its SPAWN line, and the
 			// range and server gap (edge to edge) of a targeted cast as it is decided.
@@ -394,9 +399,6 @@ namespace Game {
 			void InteractWithObject(const PlayerPtr& player, const ObjectPtr& hero, uint32_t objectId,
 				const std::optional<HeroAction::CastRequest>& request = std::nullopt);
 			void CancelAction(const PlayerPtr& player, const ObjectPtr& object);
-			// A held or repeating basic attack ended on the client (action command type 10): the chase for a
-			// cast is forgotten; the cast under way plays on, as it does there.
-			void EndHeldInput(const ObjectPtr& object);
 
 			// Loot
 			void DropLoot(const PlayerPtr& player, uint64_t lootInstanceId);
@@ -445,6 +447,8 @@ namespace Game {
 			void SendLabsPlayerUpdate(const PlayerPtr& player);
 
 		private:
+			void TraceServerEvent(const ServerEventBase& serverEvent, std::string_view to);
+
 			// Loot
 			void PickupLoot(const PlayerPtr& player, const ObjectPtr& object);
 			void PickupCatalyst(const PlayerPtr& player, const ObjectPtr& object);
@@ -470,6 +474,8 @@ namespace Game {
 			// RETURN TO SHIP (PlayerStatusUpdate 0x20) with LEVEL_END on: once the boss is dead, the
 			// player's living hero beams out where it stands (ReturnToShip).
 			void BeamOutAtLevelEnd(const PlayerPtr& player);
+			// Each player's DNA, XP and four item rolls in mCashOutData, after its medals and chances.
+			void FillCashOutRewards();
 			// Every hero of every player is dead: the clients go to Game Over.
 			void FailLevel();
 			// A hero died (objective events are raised for every death).
@@ -525,13 +531,26 @@ namespace Game {
 			bool mTeleportersCreated = false;
 
 			// Dead mobs and when their bodies go (OnObjectDeath). Approximate: the time is not known yet.
+			// A mob whose brain runs nBehavior_Death removes its own body; for it the list is a fallback
+			// after the behavior's end (ScriptedCorpseDeadline).
 			static constexpr uint64_t corpseMilliseconds = 10'000;
-			std::vector<std::pair<std::weak_ptr<Object>, uint64_t>> mCorpses;
+			struct Corpse {
+				std::weak_ptr<Object> object;
+				uint64_t deathMs = 0;
+				bool scripted = false;
+			};
+			std::vector<Corpse> mCorpses;
+			// Whose end-of-level kill each dead enemy counted for, so a revive gives it back.
+			KillCredit mKillCredit;
+			// A dead creature's collision before OnObjectDeath cleared it, given back at a revive.
+			std::unordered_map<uint32_t, bool> mCollisionAtDeath;
 
 			// The AI director (docs/director.md): the level's enemy types by section, and its spawn points.
 			DefaultDirectorRandom mDirectorRandom;
 			DirectorPool mDirectorPool {};
 			DirectorSpawner mDirectorSpawner;
+			// Where this update's director spawns go: a wave is placed whole before any of it is created.
+			std::vector<SpawnFootprint> mDirectorWave;
 			// The markersets the director chose for this run: every one of group "none" and one of each
 			// other group (ChooseMarkersets).
 			std::vector<std::string> mChosenMarkersets;

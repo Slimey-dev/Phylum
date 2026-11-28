@@ -892,6 +892,7 @@ namespace Game {
 		mScalingAttribute = mSelf.get_or("scalingAttribute", utils::enum_wrapper<AttributeType>().bnot().value());
 		mInterface = mSelf.get_or("interfaceType", InterfaceType::Position);
 		mRequiresAgent = mSelf.get_or("requiresAgent", false);
+		mFinishOnDeath = mSelf.get_or("finishOnDeath", false);
 		mHasGlobalCooldown = mSelf.get_or("noGlobalCooldown", false) == false;
 		mShouldPursue = mSelf.get_or("shouldPursue", false);
 		// The field table 0xf895d0 gives minimumChannelTimeMs a default of 1500 (0x5dc); no hero channel sets it.
@@ -921,6 +922,10 @@ namespace Game {
 
 	bool Ability::RequiresAgent() const {
 		return mRequiresAgent;
+	}
+
+	bool Ability::FinishOnDeath() const {
+		return mFinishOnDeath;
 	}
 
 	bool Ability::HasGlobalCooldown() const {

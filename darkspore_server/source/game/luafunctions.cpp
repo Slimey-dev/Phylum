@@ -1,6 +1,7 @@
 
 // Include
 #include "lua.h"
+#include "deathrules.h"
 
 #include "instance.h"
 #include "behaviorrunner.h"
@@ -9,6 +10,7 @@
 #include "damageevents.h"
 #include "actionevents.h"
 #include "serverevent.h"
+#include "notifyevent.h"
 #include "scripttriggervolumes.h"
 #include "finitevector.h"
 #include "hitdescriptors.h"
@@ -25,6 +27,7 @@
 #include <glm/gtx/quaternion.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 
 // Helpers
@@ -73,7 +76,7 @@ namespace {
 	// SetCorpseFadingAway 0xa02b10) and its death timer (+0x48, SetDeathTimer 0xa03740 -> 0x9d9030).
 	// They live in the object's private table, which goes with the object (ObjectManager).
 	constexpr const char* hitDirectionKey = "hitDirection";
-	constexpr const char* hitDescriptorsKey = "hitDescriptors";
+	constexpr const char* hitDescriptorsKey = Game::HitDescriptors::privateKey;
 	constexpr const char* corpseFadingKey = "corpseFadingAway";
 	// The game time the death timer runs out, kept instead of the client's countdown; 0 is none.
 	constexpr const char* deathTimerKey = "deathTimerEndMs";
@@ -110,46 +113,51 @@ namespace {
 		return result;
 	}
 
-	// Scripts give a point as a vector or as a plain list of three numbers (the targeted AOE template
-	// notifies its aoeEffect at {x, y, z}). Anything else leaves the point as it was.
-	void LuaReadPoint(const sol::object& value, glm::vec3& point) {
-		if (value.is<glm::vec3>()) {
-			point = value.as<glm::vec3>();
-		} else if (value.get_type() == sol::type::table) {
-			const auto list = value.as<sol::table>();
-			const sol::optional<float> x = list[1], y = list[2], z = list[3];
-			if (x && y && z) {
-				point = glm::vec3(*x, *y, *z);
+	// A script's notify table as a ServerEvent, read as the client's nEvent.Notify reads it (notifyevent.h):
+	// keys of any case, and no effect slot taken. Ids stay as the table gives them, also for an object
+	// that is gone (INFERRED: the client's Notify copies the table as it is; its receiver then plays the
+	// effect at the event's position, 0x506d90).
+	Game::ServerEvent LuaReadNotify(const sol::table& table) {
+		Game::NotifyReaders readers;
+		// Phylum's own bindings hand scripts Objects and vectors as userdata.
+		readers.id = [](lua_State* L, int index) -> std::optional<uint32_t> {
+			sol::object value(L, index);
+			if (value.is<Game::ObjectPtr>()) {
+				const auto object = value.as<Game::ObjectPtr>();
+				return object ? object->GetId() : 0;
 			}
-		}
-	}
+			return std::nullopt;
+		};
+		readers.point = [](lua_State* L, int index) -> std::optional<glm::vec3> {
+			sol::object value(L, index);
+			if (value.is<glm::vec3>()) {
+				return value.as<glm::vec3>();
+			}
+			return std::nullopt;
+		};
 
-	auto LuaGetServerEvent(const Game::ObjectManager& objectManager, const sol::table& value) {
+		lua_State* L = table.lua_state();
+		table.push();
+		const auto fields = Game::ReadNotifyTable(L, -1, readers);
+		lua_pop(L, 1);
+
 		Game::ServerEvent serverEvent;
-		serverEvent.mServerEventDef = value.get_or<uint32_t>("asset", 0);
-		serverEvent.mObjectId = value.get_or<uint32_t>("objectId", 0);
-		serverEvent.mSimpleSwarmEffectId = value.get_or<uint32_t>("simpleSwarmEffectId", 0);
-
-		LuaReadPoint(value["position"], serverEvent.mPosition);
-		LuaReadPoint(value["facing"], serverEvent.mFacing);
-		LuaReadPoint(value["targetPoint"], serverEvent.mTargetPoint);
-
-		const auto& object = objectManager.Get(serverEvent.mObjectId);
-		if (object) {
-			serverEvent.mEffectIndex = object->AddEffect(serverEvent.mServerEventDef);
-			if (serverEvent.mEffectIndex != 0xFF) {
-				serverEvent.mSecondaryObjectId = value.get_or<uint32_t>("secondaryObjectId", 0);
-				serverEvent.mAttackerId = value.get_or<uint32_t>("attackerId", 0);
-
-				serverEvent.mRemove = value.get_or<bool>("remove", 0);
-				serverEvent.mHardStop = value.get_or<bool>("hardStop", 0);
-				serverEvent.mForceAttach = value.get_or<bool>("forceAttach", 0);
-				serverEvent.mCritical = value.get_or<bool>("critical", 0);
-			}
-		} else {
-			serverEvent.mObjectId = 0;
-		}
-
+		serverEvent.mServerEventDef = fields.asset;
+		serverEvent.mSimpleSwarmEffectId = fields.simpleSwarmEffectId;
+		serverEvent.mObjectId = fields.objectId;
+		serverEvent.mSecondaryObjectId = fields.secondaryObjectId;
+		serverEvent.mAttackerId = fields.attackerId;
+		serverEvent.mClientEventId = fields.clientEventId;
+		serverEvent.mPosition = fields.position;
+		serverEvent.mFacing = fields.facing;
+		serverEvent.mTargetPoint = fields.targetPoint;
+		serverEvent.mTextValue = fields.textValue;
+		serverEvent.mEffectIndex = fields.objectFxIndex;
+		serverEvent.mRemove = fields.remove;
+		serverEvent.mHardStop = fields.hardStop;
+		serverEvent.mForceAttach = fields.forceAttach;
+		serverEvent.mCritical = fields.critical;
+		serverEvent.SetIgnoredPlayerBits(fields.clientIgnoreFlags);
 		return serverEvent;
 	}
 
@@ -1060,6 +1068,15 @@ namespace LuaFunction {
 					break;
 				}
 			}
+			// The death the server sent at the moment of death (Instance::OnObjectDeath picks it from the same
+			// hit) is not sent again by nBehavior_Death 50 ms later: a second one restarts a death whose
+			// shouldInterruptSelf is set (the repair bot's zlm_minn_tc_2_death_melee, random playback) with
+			// another clip (0x4d8e70). INFERRED: native 0xa018d0 always sends, but there it is the only send;
+			// skipping a repeat of the playing state stands in for that. A revive's exit step sets state 0, so
+			// a later death still goes.
+			if (object->GetLastAnimationState() == state) {
+				return;
+			}
 			game.SendAnimationState(object, state);
 		}
 
@@ -1598,7 +1615,18 @@ namespace LuaFunction {
 				const auto& objectManager = game.GetObjectManager();
 
 				auto object = LuaGetObject(objectManager, objectValue);
-				if (object) {
+				// A script's request of an ability that needs its agent is queued on the agent's brain
+				// (0xa67920 -> 0x9e1540 -> 0xa20c30), which a dead mob's never serves: its death leaf comes
+				// first, and the request's stimulus is cleared after each think (0xa21800). One that does not
+				// need its agent starts at once on a corpse in the client too (0x9e1540 -> 0x9e0ae0).
+				// A death ability (AIDefinition deathAbility, 0xa21aa0) would start through the tree, not
+				// here; the server has none yet. INFERRED: a hero's summon (pet) is gated as a mob, since
+				// 0x9d6860 gives it the creature tree too; not stepped.
+				if (object && !object->IsPlayerControlled() && object->HasCombatantData() && object->GetHealth() <= 0 &&
+					object->GetNoun() && object->GetNoun()->IsCreature() &&
+					Game::EndsWithAgentDeath(ability->RequiresAgent(), ability->FinishOnDeath())) {
+					game.GetLua().Trace(std::format("CAST refused dead agent ability={} object={}", abilityId, object->GetId()));
+				} else if (object) {
 					auto targetObject = LuaGetObject(objectManager, targetObjectValue);
 					ability->Tick(object, targetObject, targetPosition, std::max(1, rank.value_or(1)));
 				}
@@ -1857,6 +1885,11 @@ namespace Game {
 	}
 
 	// Lua
+	uint64_t Lua::GetDeathTimerEndMs(uint32_t id) const {
+		const sol::table data = GetPrivateTable(id);
+		return data.valid() ? data.get_or<uint64_t>(deathTimerKey, 0) : 0;
+	}
+
 	void Lua::RegisterEnums() {
 		// Attribute
 		mState.new_enum<AttributeType>("Attribute", {
@@ -2608,8 +2641,7 @@ namespace Game {
 		};
 
 		gameMetatable["Notify"] = [this](sol::this_state L, sol::table serverEventTable) {
-			auto serverEvent = LuaGetServerEvent(mGame.GetObjectManager(), serverEventTable);
-			mGame.SendServerEvent(serverEvent);
+			mGame.SendServerEvent(LuaReadNotify(serverEventTable));
 		};
 
 		// meta
@@ -2677,6 +2709,33 @@ namespace Game {
 		locomotion["SetTargetPosition"] = &LuaFunction::Locomotion::SetTargetPosition;
 	}
 
+	// The game scripts' nEvent, as the client registers it (0xa11670). Notify (0xa11560) sends its table
+	// as one ServerEvent to every player; NotifyPlayer (0xa115d0) to one (the client sets clientIgnoreFlags
+	// to every other player's bit, ~(1 << round(arg 2)); here it goes to that player's client alone).
+	// Neither takes an effect slot: one-shot effects such as Zeta Beam's beam and hit sparks, a melee
+	// hit, a projectile's muzzle and impact. NotifyObjects and NotifyOptionalInteractibleEvent are not
+	// bound yet.
+	void Lua::RegisterEvent() {
+		sol::table event = mState["nEvent"].get_or_create<sol::table>();
+		event["Notify"] = [this](sol::table serverEventTable) {
+			mGame.SendServerEvent(LuaReadNotify(serverEventTable));
+		};
+		event["NotifyPlayer"] = [this](sol::table serverEventTable, sol::object playerValue) {
+			Game::PlayerPtr player;
+			if (playerValue.get_type() == sol::type::number) {
+				const auto index = std::lround(playerValue.as<double>());
+				if (index >= 0 && index <= 0xFF) {
+					player = mGame.GetPlayerByIndex(static_cast<uint8_t>(index));
+				}
+			} else {
+				player = LuaGetPlayer(mGame, playerValue);
+			}
+			if (player) {
+				mGame.SendServerEvent(player, LuaReadNotify(serverEventTable));
+			}
+		};
+	}
+
 	void Lua::RegisterPlayer() {
 		auto player = mState.new_usertype<Player>("Player", sol::no_constructor);
 		player["GetCharacter"] = &Player::GetCharacterObject;
@@ -2685,8 +2744,7 @@ namespace Game {
 		player["Notify"] = [this](sol::this_state L, sol::object playerValue, sol::table serverEventTable) {
 			auto player = LuaGetPlayer(mGame, playerValue);
 			if (player) {
-				auto serverEvent = LuaGetServerEvent(mGame.GetObjectManager(), serverEventTable);
-				mGame.SendServerEvent(player, serverEvent);
+				mGame.SendServerEvent(player, LuaReadNotify(serverEventTable));
 			}
 		};
 

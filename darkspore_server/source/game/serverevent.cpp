@@ -9,6 +9,8 @@
 
 #include "utils/functions.h"
 
+#include <format>
+
 // Game
 namespace Game {
 	// ServerEvent & others
@@ -57,13 +59,42 @@ namespace Game {
 	*/
 
 	// ServerEventBase
+	// clientIgnoreFlags: a player whose bit is set skips the event (0x539e90).
 	void ServerEventBase::SetIgnoredPlayerBits(uint8_t bits) {
-		mIgnoreFlags = 0;
+		mIgnoreFlags = bits;
 	}
 
 	// ServerEvent
 	ServerEvent::operator bool() const {
-		return mServerEventDef != 0 || mSimpleSwarmEffectId != 0 || (mRemove != false && mEffectIndex != 0);
+		return mServerEventDef != 0 || mSimpleSwarmEffectId != 0 || mClientEventId != 0 || (mRemove != false && mEffectIndex != 0);
+	}
+
+	std::string ServerEvent::Describe() const {
+		std::string text = std::format("asset={} object={} index={}", mServerEventDef, mObjectId, static_cast<uint32_t>(mEffectIndex));
+		const auto number = [&text](std::string_view name, uint32_t value) {
+			if (value != 0) {
+				text += std::format(" {}={}", name, value);
+			}
+		};
+		const auto point = [&text](std::string_view name, const glm::vec3& value) {
+			if (value != glm::vec3(0.f)) {
+				text += std::format(" {}={:.2f},{:.2f},{:.2f}", name, value.x, value.y, value.z);
+			}
+		};
+		number("secondary", mSecondaryObjectId);
+		number("attacker", mAttackerId);
+		number("swarm", mSimpleSwarmEffectId);
+		number("event", mClientEventId);
+		number("remove", mRemove);
+		number("hardStop", mHardStop);
+		number("attach", mForceAttach);
+		number("critical", mCritical);
+		number("text", static_cast<uint32_t>(mTextValue));
+		number("ignore", mIgnoreFlags);
+		point("position", mPosition);
+		point("facing", mFacing);
+		point("target", mTargetPoint);
+		return text;
 	}
 
 	void ServerEvent::WriteReflection(RakNet::BitStream& stream) const {
@@ -86,7 +117,9 @@ namespace Game {
 		if (mTextValue != 0) {
 			reflector.write<14>(mTextValue);
 		}
-		// 15 (unused)
+		if (mClientEventId != 0) {
+			reflector.write<15>(mClientEventId);
+		}
 		reflector.write<16>(mIgnoreFlags);
 		// 17-25 (unused)
 		reflector.end();
@@ -95,6 +128,10 @@ namespace Game {
 	// ClientEvent
 	ClientEvent::operator bool() const {
 		return mEventId != ClientEventID::None;
+	}
+
+	std::string ClientEvent::Describe() const {
+		return std::format("event={} object={} text={}", static_cast<uint32_t>(mEventId), mObjectId, mTextValue);
 	}
 
 	void ClientEvent::SetEventId(ClientEventID eventId) {

@@ -44,6 +44,9 @@ namespace Game {
 			static std::vector<CharacterAnimationType> DeathAnimations(uint32_t hit);
 
 			static constexpr uint32_t fallbackDeathState = 0xF302994E;
+
+			// Where the server keeps the victim's last hit: its private Lua table (Lua::CreatePrivateTable).
+			static constexpr const char* privateKey = "hitDescriptors";
 	};
 }
 

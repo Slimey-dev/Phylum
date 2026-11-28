@@ -251,6 +251,24 @@ namespace Game {
 			// Before the object goes: its behavior's exit step still finds it.
 			void OnRemoved();
 
+			// Brought back (Object::OnResurrect): nBehavior_Death is left now, before the script that healed
+			// it goes on. The client's brain leaves its death leaf (whose exit resets the animation) before
+			// it serves the RepairResurrected that the repair queued (0x9e1540 -> 0xa20c30), so the get-up
+			// animation comes last. INFERRED: the order is drawn from the queueing and the tree, not stepped.
+			void OnRevived();
+
+			// Whether its death runs nBehavior_Death (Die), which sends the death animation and removes the
+			// body itself.
+			bool RunsDeathBehavior() const;
+			// Whether its death and revive go through the brain (Die, OnRevived): UsesBrain, or a self-check's
+			// SetDeathBehaviorForCheck.
+			bool RunsBrainDeath() const;
+
+			// Self-checks only: runs the brain's death and revive (Die, OnRevived) with AI_MOBS off, so the
+			// game's nBehavior_Death can be checked. Only those read the flag (RunsBrainDeath); UsesBrain,
+			// and with it the living think, aggro and threat, are not changed.
+			void SetDeathBehaviorForCheck(bool on) { mDeathBehaviorForCheck = on; }
+
 			// nAgent's aggro list (GetTargetsOnAggroList 0xa07f50). A mob's is its threat list, highest
 			// first; a summon's is the live hostile creatures within its aggro range, nearest first
 			// (OrderHostiles).
@@ -372,6 +390,7 @@ namespace Game {
 			bool mFirstAggro = false;
 			// Its object died and the AI let go of its behavior; it stays still until resurrected.
 			bool mDead = false;
+			bool mDeathBehaviorForCheck = false;
 			// Brain init rolled the secondary start (blackboard +0x588).
 			bool mSecondaryStart = false;
 			// Hidden at creation for its invisible pre-aggro idle, which has not started yet.
@@ -602,6 +621,8 @@ namespace Game {
 			// When the script that set the current animation started (ms), so an older one's reset
 			// leaves it alone.
 			uint64_t GetAnimationScriptStart() const;
+			// The last whole-body animation state sent (Instance::SendAnimationState, not an overlay's).
+			uint32_t GetLastAnimationState() const { return mLastAnimationState; }
 			void SetAnimationScriptStart(uint64_t startedMs);
 
 			uint32_t GetInputSyncStamp() const;

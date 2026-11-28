@@ -6,6 +6,7 @@
 #include "config.h"
 #include "instance.h"
 #include "objectmanager.h"
+#include "xptable.h"
 
 #include "sporenet/user.h"
 
@@ -16,45 +17,6 @@
 // Game
 namespace Game {
 	// Player
-	uint32_t Player::GetXPForLevel(uint32_t level) {
-		constexpr std::array<uint32_t, 101> xpTable {
-			// 0
-			0,
-
-			// 1-20
-			100, 200, 3000, 6000, 9000,
-			12000, 15000, 18000, 21000, 24500,
-			28500, 33000, 38000, 43000, 48000,
-			53000, 58000, 63000, 68000, 73000,
-
-			// 21-40
-			78000, 83000, 88000, 93500, 99500,
-			106000, 113000, 120500, 128500, 137000,
-			146000, 155500, 165500, 176000, 187000,
-			198500, 210500, 223000, 236000, 249500,
-
-			// 41-60
-			263500, 278000, 293000, 308500, 324500,
-			341000, 358000, 375500, 393500, 412000,
-			431000, 451000, 471500, 492500, 514000,
-			536000, 558500, 581500, 605000, 629000,
-
-			// 61-80
-			653500, 678500, 704500, 731500, 759500,
-			788500, 818500, 849500, 881500, 914500,
-			948500, 983500, 1019500, 1056500, 1094500,
-			1133500, 1173500, 1214500, 1256500, 1299500,
-
-			// 81-100
-			1343500, 1388500, 1434500, 1481500, 1529500,
-			1578500, 1628500, 1679500, 1731500, 1784500,
-			1839500, 1896500, 1955500, 2016500, 2080500,
-			2149500, 2225500, 2310500, 2410500, 2510500
-		};
-
-		return (level < xpTable.size() ? xpTable[level] : 0);
-	}
-
 	Player::Player(Instance& instance, const SporeNet::UserPtr& user, uint8_t playerIndex) : mInstance(instance), mUser(user) {
 		mPlayerIndex = playerIndex;
 		mDataBits.set(PlayerDataBits::PlayerIndex);
@@ -217,12 +179,13 @@ namespace Game {
 		// mbIsCharged = true;
 
 		const auto& accountData = mUser->get_account();
-		mAvatarLevel = accountData.level;
+		mAvatarLevel = XpTable::NormaliseLevel(accountData.level);
 		mDNA = accountData.dna;
 
-		auto prevXP = GetXPForLevel(accountData.level);
-		auto nextXP = GetXPForLevel(accountData.level + 1);
-		mAvatarXP = (accountData.xp - prevXP) / static_cast<float>(std::max<uint32_t>(1, nextXP - prevXP));
+		// Total XP, which the client turns into a level and a fill with its own table (game/xptable.h).
+		// It was sent as a fraction of the level, from a table one row past the client's, in uint32
+		// arithmetic that wrapped at level 100 (1.0000023).
+		mAvatarXP = XpTable::AvatarXpField(accountData.level, accountData.xp);
 
 		mDataBits.set(PlayerDataBits::DataSetup);
 		mDataBits.set(PlayerDataBits::Team);

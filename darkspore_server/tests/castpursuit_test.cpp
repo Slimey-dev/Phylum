@@ -106,3 +106,52 @@ TEST_CASE("a repeat cast at the chased target just past its range runs, further 
 	stillFar.gap = 14;
 	CHECK(pursuit.Decide(stillFar, 300).decision == CastPursuit::Decision::Pursue);
 }
+
+TEST_CASE("the arrival is known by its sync: another sync without a target is a new cast") {
+	CastPursuit pursuit;
+	auto far = Far();
+	far.sync = 151;
+	CHECK(pursuit.Decide(far, 0).decision == CastPursuit::Decision::Pursue);
+
+	// A ground-aimed basic of a newer request (target 0 too) does not take the chased target.
+	auto ground = far;
+	ground.targetId = 0;
+	ground.sync = 152;
+	const auto fresh = pursuit.Decide(ground, 100);
+	CHECK(fresh.decision == CastPursuit::Decision::Run);
+	CHECK(fresh.targetId == 0);
+
+	CHECK(pursuit.Decide(far, 200).decision == CastPursuit::Decision::Pursue);
+	auto arrived = far;
+	arrived.targetId = 0;
+	const auto run = pursuit.Decide(arrived, 300);
+	CHECK(run.decision == CastPursuit::Decision::Run);
+	CHECK(run.targetId == 9);
+	// The chase is spent: a second copy of the same retry finds none.
+	CHECK_FALSE(pursuit.Find(2, 151, 400).has_value());
+	CHECK(pursuit.Decide(arrived, 400).targetId == 0);
+}
+
+TEST_CASE("a chase is found by its sync and keeps what the request asked for") {
+	CastPursuit pursuit;
+	auto far = Far();
+	far.sync = 233;
+	far.index = 0;
+	far.rank = 2;
+	pursuit.Decide(far, 1000);
+	const auto chase = pursuit.Find(2, 233, 1500);
+	REQUIRE(chase.has_value());
+	CHECK(chase->abilityId == far.abilityId);
+	CHECK(chase->targetId == 9);
+	CHECK(chase->index == 0);
+	CHECK(chase->rank == 2);
+	CHECK_FALSE(pursuit.Find(2, 234, 1500).has_value());
+	CHECK_FALSE(pursuit.Find(3, 233, 1500).has_value());
+	CHECK_FALSE(pursuit.Find(2, 233, 1000 + CastPursuit::timeoutMs + 1).has_value());
+
+	// A type 2 for another sync leaves it; one for its own ends it.
+	pursuit.Forget(2, 232);
+	CHECK(pursuit.Find(2, 233, 1500).has_value());
+	pursuit.Forget(2, 233);
+	CHECK_FALSE(pursuit.Find(2, 233, 1500).has_value());
+}

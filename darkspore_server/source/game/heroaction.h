@@ -117,6 +117,16 @@ namespace Game::HeroAction {
 	};
 	bool IsBusy(const std::optional<BusyWindow>& window, uint32_t objectId, uint64_t nowMs);
 
+	// A type 7 with the sync byte of the request the window is for is that request again, not a new one:
+	// the client's own pursuit sends it once it reaches the target (0x4d60a0 -> 0x4d5f50 -> 0x4d53c0:
+	// the pursued request's sync from +0x38, target 0, rank 0, the index of the first slot 0x4d50e0 finds
+	// the ability in, so 4 for the hero's own squad ability). It goes before the client has the type-1
+	// answer, whose case 1 (0x4d64d0) then clears both that pursuit and its prediction. Answered again it
+	// would cast twice; refused (a type 2) it named a request the client no longer waits on, or, with
+	// the index 4 the server maps to no ability, refused it outright. The sync byte is new for each new
+	// request (0x4dfbe0), so within a window it names only the one request.
+	bool IsResendOfAccepted(const std::optional<BusyWindow>& window, uint32_t objectId, uint8_t sync, uint64_t nowMs);
+
 	// The type-1 reply's 0x38 bytes after the packet id, as the client reads them (0x537d90 reads 0x38,
 	// 0x4d64d0 case 1 uses them). Fields the client code does not read are filled as the native server
 	// fills them (0x9bd980) where it is known.
