@@ -264,8 +264,14 @@ namespace Game {
 		return nullptr;
 	}
 
-	std::vector<ObjectPtr> ObjectManager::GetObjectsInRegion(const BoundingBox& region, const std::vector<NounType>& types) const {
-		return mOctTree->GetObjectsInRegion(region, types);
+	std::vector<ObjectPtr> ObjectManager::GetObjectsInRegion(const BoundingBox& region, const std::vector<NounType>& types, bool breakables) const {
+		auto objects = mOctTree->GetObjectsInRegion(region, types);
+		// The level's scenery (LEVEL_DESTRUCTIBLES) is for the clients to see: no area query finds it,
+		// but one that asks for the breakable machines (a shot's sweep, a script's own query).
+		std::erase_if(objects, [breakables](const ObjectPtr& object) {
+			return object->IsLevelScenery() && !(breakables && object->IsBreakable());
+		});
+		return objects;
 	}
 
 	std::vector<ObjectPtr> ObjectManager::GetObjectsOfOwner(uint32_t ownerId) const {
@@ -280,12 +286,15 @@ namespace Game {
 		return owned;
 	}
 
-	std::vector<ObjectPtr> ObjectManager::GetObjectsInRadius(const BoundingSphere& region, const std::vector<NounType>& types) const {
+	std::vector<ObjectPtr> ObjectManager::GetObjectsInRadius(const BoundingSphere& region, const std::vector<NounType>& types, bool breakables) const {
 		auto objects = mOctTree->GetObjectsInRadius(region, types);
 		// A hero waiting in the squad is not in the world: nothing finds, hits or buffs it (Tork's
 		// Field Medic buff used to land on a parked Meditron).
-		std::erase_if(objects, [](const ObjectPtr& object) {
-			return object->IsInSquadReserve();
+		// Nor is the level's scenery (LEVEL_DESTRUCTIBLES), there only for the clients to see: no AI perceives
+		// it and no area attack, trigger volume or death witness list takes it in.
+		// A query that asks for them (a shot's sweep, a script's own query) gets the breakable machines.
+		std::erase_if(objects, [breakables](const ObjectPtr& object) {
+			return object->IsInSquadReserve() || (object->IsLevelScenery() && !(breakables && object->IsBreakable()));
 		});
 		return objects;
 	}
@@ -295,11 +304,11 @@ namespace Game {
 	constexpr float largestTargetRadius = 15.f;
 
 	std::vector<SweepHit> ObjectManager::SweepObjects(const glm::vec3& from, const glm::vec3& to, const glm::vec3& halfExtent,
-		const std::vector<NounType>& types, uint32_t intendedId, const std::function<bool(const ObjectPtr&)>& canHit) const {
+		const std::vector<NounType>& types, uint32_t intendedId, const std::function<bool(const ObjectPtr&)>& canHit, bool breakables) const {
 		const BoundingSphere area((from + to) * 0.5f, glm::length(to - from) * 0.5f + glm::length(halfExtent) + largestTargetRadius);
 
 		std::vector<SweepTarget> targets;
-		for (const auto& object : GetObjectsInRadius(area, types)) {
+		for (const auto& object : GetObjectsInRadius(area, types, breakables)) {
 			if (canHit && !canHit(object)) {
 				continue;
 			}

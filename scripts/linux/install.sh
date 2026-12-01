@@ -68,6 +68,7 @@ if [ ! -f "$data/version_bin.txt" ] || [ ! -d "$data/noun" ] || [ ! -d "$data/ph
 	echo "  python3 -I \"$scripts/phase_gambits.py\" --game \"$game\" --phases \"$data/phase\""
 	echo "  python3 -I \"$scripts/serverdata_fix.py\" --game \"$game\" --data \"$data\""
 	echo "  python3 -I \"$scripts/navmesh_extract.py\" --game \"$game\" --data \"$data\""
+	echo "  python3 -I \"$scripts/animstate_extract.py\" --game \"$game\" --data \"$data\""
 	echo "or run this script again."
 elif ! command -v python3 >/dev/null; then
 	echo "python3 not found, so the game data was not repaired (see $scripts/serverdata_fix.py)." >&2
@@ -82,6 +83,10 @@ else
 	# The levels' navmeshes (Levels.package) and the layer radii, for the server's paths; written to data/serverdata/navmesh.
 	python3 -I "$scripts/navmesh_extract.py" --game "$game" --package "$package" --data "$data" >> "$log" 2>&1 ||
 		echo "navmesh_extract.py failed, see $log; the server has no navmesh and walks in straight lines." >&2
+	# Which animation states may interrupt another (Creatures.package), for the death animations the server
+	# sends again; written to data/serverdata/animstate.
+	python3 -I "$scripts/animstate_extract.py" --game "$game" --data "$data" >> "$log" 2>&1 ||
+		echo "animstate_extract.py failed, see $log; a death animation is then sent once only." >&2
 	grep -E '^[a-z][a-z ]*:' "$log" || true
 fi
 

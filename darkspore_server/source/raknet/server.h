@@ -23,11 +23,14 @@
 #define __BITSTREAM_NATIVE_END
 #include <BitStream.h>
 
+#include <atomic>
 #include <cstdint>
 #include <thread>
 #include <mutex>
 #include <vector>
 #include <map>
+
+#include "game/votetimer.h"
 #include <set>
 #include <array>
 #include <queue>
@@ -145,13 +148,44 @@ namespace RakNet {
 			Server(Game::Instance& game);
 			~Server();
 
-			void start(uint16_t port);
+			// Starts the game's thread on the port. With GAME_START_CHECK on it waits for RakNet's Startup and
+			// gives whether the port opened (false: the log says so and the thread has ended). Off: true at
+			// once, as before.
+			bool start(uint16_t port);
 			void stop();
 			bool is_running();
+			// Whether the RakNet socket is open and the loop runs (any thread).
+			bool IsServing() const { return mServing.load(); }
+			// A check's offline client (ConnectOffline) stands in for a running server.
+			bool IsOffline() const { return mOffline; }
+
+			// The game's last player left (GameManager on the Blaze/HTTP thread, docs/campaign.md "When a game
+			// goes"): from now on UpdateClose tells GameManager once the game may go.
+			void RequestClose(uint64_t nowMs);
+			bool CloseRequested() const { return mCloseRequested.load(); }
+			// Each loop turn (and by the checks, offline): once a close was asked for and GameClose::Ready
+			// (no vote countdown that could still hand rewards over; the client gone, or the grace over), it
+			// posts GameManager::OnCloseReady to the Blaze/HTTP thread, once. Gives whether it did now.
+			bool UpdateClose(uint64_t nowMs);
+			// Whether a running vote countdown could still cash a connected client out and hand its chain's
+			// rewards over (the between-levels countdown with CHAIN_CONTINUE and CHAIN_VOTE_TIMEOUT on).
+			bool HandOverCouldStillCome() const;
+			// When a game whose close was asked for stops anyway before such a countdown ended (a new mission's
+			// sweep, a joinGame of it, the server's exit): each such client cashes out now, as the countdown
+			// would at 0, so the chain's rewards still reach its account. On the game's thread (the loop's last
+			// turn), or the check's for an offline server (stop). Gives how many cashed out.
+			size_t HandOverBeforeClose();
+			// Check-only, offline: the offline client disconnects, as ID_DISCONNECTION_NOTIFICATION removes one.
+			void DisconnectOfflineForCheck();
 
 			void run_one();
 
 			void add_task(std::function<void(void)> task);
+			// Check-only, offline: runs the queued server tasks now, as the server loop does each turn.
+			void RunTasksForCheck();
+			// Check-only, offline (StartOffline): a packet from the offline client, its bytes after the id,
+			// handled as run_one would (PlayerStatusUpdate, ChainPlayerMsgs, DebugPing).
+			void HandleOfflinePacket(PacketID packet, const std::vector<uint8_t>& bytes);
 			void add_client_task(uint8_t id, PacketID packet);
 
 			Game::Instance& GetGame();
@@ -159,6 +193,24 @@ namespace RakNet {
 			ClientPtr GetClient(uint8_t id) const;
 			// ChainPlayerMsgs subtype 4: the client in its cash-out state asks for the data.
 			void OnCashOutRequest(const ClientPtr& client);
+			// The vote's Cash Out (ChainPlayerMsgs [02], or a refused Continue): 0xA9 2 takes the client to
+			// its cash-out state.
+			void CashOut(const ClientPtr& client);
+			// A chain move (Instance::BeginNextLevel): the per-level state of every client (held requests,
+			// the busy window, request syncs) and of the server (the vote's countdown, the cash-out sent).
+			void EndLevel();
+			// While on, nothing is sent: the world of the level just won is torn down after the client
+			// unloaded it (0x4e6670). Turning it off gives how many packets were held back.
+			size_t SetMutedForLevelChange(bool muted);
+			// Each loop turn (and by the checks, offline): the vote countdowns' resends and their ends.
+			void UpdateVotes(uint64_t nowMs);
+			// Whether the server keeps a vote's countdown (resends subtype 1, acts at 0): after a won level
+			// only with CHAIN_CONTINUE, before a run only with CHAIN_DEPLOY_TIMEOUT. Otherwise the client
+			// counts down alone from the one subtype 1 it was sent, as before (base4).
+			bool VoteTimerActive(Game::VoteKind kind) const;
+			// Whether the client is still in that vote. Before a run the real client stays in Spaceship
+			// (OnNewIncomingConnection sets it; the DebugPing answer there changes only the state it reports).
+			bool VoteStillOpen(const ClientPtr& client, Game::VoteKind kind) const;
 
 		private:
 			void ParseRakNetPackets(Packet* packet, uint8_t packetType);
@@ -166,6 +218,7 @@ namespace RakNet {
 
 			ClientPtr AddClient(Packet* packet);
 			void RemoveClient(Packet* packet);
+			void RemoveClientAt(const SystemAddress& address);
 			ClientPtr GetClient(Packet* packet) const;
 
 			const auto& GetClients() const { return mClients; }
@@ -211,6 +264,11 @@ namespace RakNet {
 			// date; false while it still waits.
 			bool AnswerPendingIfReady(const ClientPtr& client, bool squad);
 			void UpdatePendingBasicAttacks();
+			// An obelisk's touch from out of reach: kept until the hero is there. False when it can be answered now.
+			bool HoldInteraction(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t targetId,
+				uint32_t predictedId);
+			void UpdatePendingInteraction(const ClientPtr& client);
+			void RejectPendingInteraction(const ClientPtr& client, const std::string& cause);
 			void ReportNet();
 			// The cast of an accepted request let go of the hero: type 4, and its busy window ends.
 			void ReleaseHeroRequest(const ClientPtr& client, uint32_t objectId, uint8_t sync, const std::string& cause);
@@ -220,6 +278,10 @@ namespace RakNet {
 				uint32_t predictedId);
 			// ACTION lines in the Lua trace (script-live.txt): every command and every answer to it.
 			void TraceAction(const std::string& line);
+			// What a request of the player's own hero does to its walk (Game::HeroWalker::OnRequest), or, released,
+			// what a held one does once the server lets it go (Game::HeroWalker::OnReleased).
+			void OnHeroRequest(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t abilityId,
+				bool stale, bool released = false);
 			void OnChainPlayerMsgs(const ClientPtr& client);
 			void OnCrystalDragMessage(const ClientPtr& client);
 			void OnLootDropMessage(const ClientPtr& client);
@@ -318,8 +380,10 @@ namespace RakNet {
 			// The "[NET]" line a minute per client, from RakNet's statistics (receipts are not requested).
 			NetReport mNetReport;
 
-			// When the chain vote's countdown ends, on the game clock (SendChainVoteMessages subtype 1).
-			uint64_t mVoteDeadlineMs = 0;
+			// Each client's chain vote countdown (game/votetimer.h), on the game clock.
+			std::map<uint8_t, Game::VoteTimer> mVoteTimers;
+			bool mMuted = false;
+			size_t mMutedPackets = 0;
 			// The clients that got the cash-out data since they last chose to cash out (sent once).
 			std::set<uint8_t> mCashOutSent;
 
@@ -341,6 +405,13 @@ namespace RakNet {
 			RakPeerInterface* mSelf = nullptr;
 
 			bool mRunning = true;
+
+			// The game's close (RequestClose, UpdateClose).
+			std::atomic<bool> mServing { false };
+			std::atomic<bool> mCloseRequested { false };
+			std::atomic<uint64_t> mCloseRequestedAt { 0 };
+			bool mCloseReported = false;
+			bool mOffline = false;
 
 			friend class Game::Instance;
 	};

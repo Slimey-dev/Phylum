@@ -54,7 +54,7 @@ namespace SporeNet {
 			part.SetMarketStatus(0xAB);
 			part.SetCost(0x1234);
 			part.SetLevel(30);
-			part.SetRarity(PartRarity::Rare);
+			part.SetRarity(StoredPartRarity::Uncommon); // stored 2 (client Uncommon), as before the rename
 			part.SetStatus(0x62);
 			part.SetUsage(0x55);
 

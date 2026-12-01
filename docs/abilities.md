@@ -250,3 +250,48 @@ Approximate:
   `RemovePhysicsForObject` and `SetObjectAsCollidable` do nothing.
 - `nObjectManager.GetObjectsInRadius_SortedByFurthestDistance` is the nearest-first list turned
   around.
+
+## Overdrive (OVERDRIVE)
+
+Built on 2026-11-30, not play-tested. The code is `game/overdrive.h` (the meter, pure, `tests/overdrive_test.cpp`),
+`Player` (the three LabsPlayer fields) and `Instance::RequestOverdrive`, `StartOverdrive`, `UpdateOverdrive`.
+
+What the client holds, and the server now follows:
+
+- The meter is LabsPlayer field 10, mEnergyPoints (client player +0x123c). A player starts at 20 (0x9c33ed)
+  and may start overdrive at 100 (0x1164ae8), when it is not locked (field 19, mbLockedOverdrive, +0x136c)
+  and not running (field 11, mbIsCharged, +0x1244): CanUseOverdrive, 0x9c29f0. The HUD raises its own
+  OverdriveReady when its copy of the meter allows it (0x4e29f0).
+- The HUD's button (MaxisOverdrive.OnOverdriveClicked, 0x4e84f0) sends action command 6 with one byte and
+  installs no request, so nothing is predicted and no reply is owed.
+- `nPlayer.StartOverdrive(i)` (0xa04fd0 -> 0x9c34e0) sets the running flag; `nPlayer.IsOverdriveActive(i)`
+  reads it (0x9c2a20); `nPlayer.UnlockOverdrive(i)` (0xa051be) clears the lock and fills the meter.
+- ability_overdrive.lua ("Overdrive"): the hero stops and stands 0.4 s with overdrive_initiate, and
+  StartOverdrive comes 0.3 s in. modifier_overdrive.lua ("OverdriveModifier"): half the damage taken, free
+  casts, cooldowns 40% shorter, attack speed +20%, immunities, no swap; its tick ends when
+  IsOverdriveActive is false.
+
+INFERRED, the server's own choices, since the client has no code for them:
+
+- Command 6 runs the Overdrive ability on the commanding hero (`OVERDRIVE request`), refused when the
+  player may not (`OVERDRIVE refused ... energy= active= locked=`).
+- StartOverdrive asks for OverdriveModifier on that hero and sends overdrive_start.ServerEventDef on it
+  (`OVERDRIVE start ... modifier=`). The client's 0x9c34e0 does something with its deployed hero's
+  modifiers after setting the flag; what was not read.
+- The meter fills by kills counted for the player (its heroes' and their pets'): 3.3 each, times
+  1 + the hero's OverdriveBuildup, so 25 kills from a fresh 20 (`OVERDRIVE ready`). 3.3 is the client's
+  unnamed player float at +0x1240, set beside the 20; that it is the kill's share is a guess.
+- It runs 15 s times 1 + OverdriveDuration, the meter draining from 100 to 0, then ends with
+  overdrive_end.ServerEventDef (`OVERDRIVE end cause=ran out`), or at once when the hero dies. The HUD
+  code reads the meter against 3.3 x (1 - OverdriveDuration) while it runs (0x4e2a3e, parameter
+  0xb221faad), which the server's 100-to-0 drain does not match: what that parameter draws is not known.
+- The lock: an account that has not beaten 2-1 (chain progression below 5) starts locked, and 2-1's
+  tutorial job unlocks it with a full meter. `ABILITY_UNLOCKS` false opens it for everyone, and
+  `OVERDRIVE_UNLOCKED` true does so without touching the ability unlocks (for testing before 2-1). The
+  meter is kept through a chain; a running overdrive ends at a Continue.
+
+`OVERDRIVE` false: an empty, unlocked meter that nothing moves and a button that does nothing, as before.
+
+Self-checks: `overdrive-is-locked-until-its-tutorial`, `overdrive-button-starts-it-and-it-runs-out`,
+`overdrive-meter-fills-by-kills`.
+

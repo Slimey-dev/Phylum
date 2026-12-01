@@ -4,6 +4,7 @@
 
 // Include
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace pugi {
@@ -21,6 +22,11 @@ namespace Game {
 				std::vector<float> ratingConversions;
 				std::vector<float> healthIncreases;
 				std::vector<float> damageIncreases;
+				// ItemLevelRange (x, y) per difficulty: y is the Special item level, x for d >= 2 the
+				// Uncommon one (0x9cadd0 gives the same, docs/loot.md).
+				std::vector<std::pair<float, float>> itemLevelRanges;
+				// ExpectedAvatarLevel per difficulty (72 entries: 4, 5, 5, 6, ...).
+				std::vector<float> expectedAvatarLevels;
 				float starModeHealthMult = 1.f;
 				float starModeDamageMult = 1.f;
 			};
@@ -44,6 +50,12 @@ namespace Game {
 			// and 1 when the table is empty.
 			float GetHealthIncrease(uint32_t difficulty) const;
 			float GetDamageIncrease(uint32_t difficulty) const;
+
+			// ItemLevelRange's (x, y) of a difficulty; (0, 0) outside the table.
+			std::pair<float, float> GetItemLevelRange(uint32_t difficulty) const;
+			size_t ItemLevelRangeCount() const { return mTables.itemLevelRanges.size(); }
+			// ExpectedAvatarLevel of a difficulty; 0 outside the table.
+			uint32_t GetExpectedAvatarLevel(uint32_t difficulty) const;
 
 			// Per star level. 1 when the file has none.
 			float GetStarModeHealthMult() const { return mTables.starModeHealthMult; }

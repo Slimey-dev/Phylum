@@ -63,6 +63,10 @@ namespace {
 		// A shot passes a mob that wins a roll against Incorporeal, or has Intangible (0xa2f7f0).
 		float incorporeal = 0;
 		float intangible = 0;
+		// Dead (0 health), or its body switched off as Behavior_Death and ability_burrow do
+		// (nPhysics.SetObjectAsCollidable): the client's shot finds no body to hit (0xa2f990).
+		bool dead = false;
+		bool bodyOff = false;
 	};
 
 	struct Shot {
@@ -73,6 +77,8 @@ namespace {
 		std::vector<Mob> mobs;
 		// Indexes into mobs, in the order they should be hit.
 		std::vector<size_t> expected;
+		// The mob the shot is aimed at (its target id), or none.
+		int target = -1;
 	};
 
 	std::vector<Shot> GetShots() {
@@ -87,7 +93,14 @@ namespace {
 			{ "mob-past-range-is-missed", false, 20, 8, { { { 25, 0 } } }, {} },
 			{ "ally-is-not-hit", false, 20, 30, { { stack, shooterTeam } }, {} },
 			{ "intangible-mob-is-passed", false, 20, 30, { { { 7, 0 }, enemyTeam, 0, 1 }, { { 14, 0 } } }, { 1 } },
-			{ "incorporeal-mob-is-passed", false, 20, 30, { { { 7, 0 }, enemyTeam, 1, 0 }, { { 14, 0 } } }, { 1 } }
+			{ "incorporeal-mob-is-passed", false, 20, 30, { { { 7, 0 }, enemyTeam, 1, 0 }, { { 14, 0 } } }, { 1 } },
+			// A corpse stopped every shot that crossed it until it faded (play test of 2026-11-29). Alone in
+			// their lanes, so a shot that passes rolls nothing (PassesThrough) and the checks after this
+			// one draw what they drew before.
+			{ "corpse-is-passed", false, 20, 30, { { { 7, 0 }, enemyTeam, 0, 0, true } }, {} },
+			{ "body-switched-off-is-passed", false, 20, 30, { { { 7, 0 }, enemyTeam, 0, 0, false, true } }, {} },
+			// Its own target too, when that died while the shot flew.
+			{ "dead-target-is-passed", false, 20, 30, { { { 7, 0 }, enemyTeam, 0, 0, true } }, {}, 0 }
 		};
 	}
 
@@ -282,9 +295,18 @@ namespace Game {
 				if (object) {
 					object->SetAttributeValue(Game::AttributeType::Incorporeal, mob.incorporeal);
 					object->SetAttributeValue(Game::AttributeType::Intangible, mob.intangible);
+					if (mob.dead) {
+						object->SetHealth(0);
+					}
+					if (mob.bodyOff) {
+						// As the game's scripts ask it.
+						sol::protected_function collidable = state["nPhysics"]["SetObjectAsCollidable"];
+						collidable(object->GetId(), false);
+					}
 				}
 				mobIds.push_back(object ? object->GetId() : 0);
 			}
+			const uint32_t aimedAt = shot.target >= 0 && static_cast<size_t>(shot.target) < mobIds.size() ? mobIds[shot.target] : 0;
 			for (size_t index : shot.expected) {
 				expected.push_back(mobIds[index]);
 			}
@@ -299,6 +321,10 @@ namespace Game {
 
 			int ticks = 0;
 			for (; ticks < maximumTicks && !hits.get_or("done", false); ++ticks) {
+				if (aimedAt != 0) {
+					// Each tick: the shot's own start clears its target.
+					projectile->GetLocomotionData()->SetTargetId(aimedAt);
+				}
 				objects.Update(tickSeconds);
 				lua.Update();
 			}

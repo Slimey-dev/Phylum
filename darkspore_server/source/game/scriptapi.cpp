@@ -968,13 +968,42 @@ namespace {
 			return object and object:GetHealth() or 0
 		end
 
-		function nGameObject.GetLinearVelocity()
+		-- A player's hero's walk velocity (HERO_VELOCITY; TargetUtils' leadTarget aims ahead with it), else none.
+		function nGameObject.GetLinearVelocity(id)
+			local object = get(id)
+			if object then
+				local velocity = object:GetWalkVelocity()
+				return velocity.x, velocity.y, velocity.z
+			end
 			return 0, 0, 0
 		end
 
 		function nGameObject.GetNPCType(id)
 			local object = get(id)
 			return object and object:GetNpcType() or 0
+		end
+
+		-- 0xa03d10: the two objects' noun records compared (an object's +4 is its noun, which
+		-- GetAssetNameWithType reads at 0xa080e4); false when either is missing. The Zelem packfly's and the
+		-- Scaldron copter's passives and the rooted heal ask it of their neighbours.
+		-- 0xa080d0: the name of the object's noun, its type included ("ZelemBasicMelee.Noun"), as the client
+		-- pushes the noun record's name; nothing for a missing object. modifier_resurrect and the DefeatSameType
+		-- objective compare two of them.
+		function nGameObject.GetAssetNameWithType(id)
+			local object = get(id)
+			local name = object and object:GetName() or ""
+			if name ~= "" then
+				return name
+			end
+		end
+
+		function nGameObject.IsSameSpecies(first, second)
+			local a, b = get(first), get(second)
+			if not a or not b then
+				return false
+			end
+			local name = a:GetName()
+			return name ~= "" and name == b:GetName()
 		end
 
 		function nGameObject.GetOwnerID(id)
@@ -1771,10 +1800,13 @@ namespace {
 			return result.x, result.y, result.z
 		end
 
-		-- Locomotion functions take an object, then a position, then anything else
+		-- Locomotion functions take an object, then a position, then anything else.
+		-- MoveToPointWhileFacingTarget(id, x, y, z, target) is how Behavior_Strafe and its kin call it;
+		-- left out of this list, every strafe ended in a Lua error (156 in one 1-2 run).
 		for _, name in ipairs({
 			"TeleportObject", "JumpInDirection", "SlideToPoint", "MoveToPointExact", "MoveToCircleEdge",
-			"MoveToPointWithinRange", "ApplyExternalVelocity", "TurnToFace", "SetTargetPosition"
+			"MoveToPointWithinRange", "ApplyExternalVelocity", "TurnToFace", "SetTargetPosition",
+			"MoveToPointWhileFacingTarget", "MoveTowardPoint"
 		}) do
 			local move = Locomotion[name]
 			nLocomotion[name] = function(id, x, y, z, ...)
@@ -1785,6 +1817,24 @@ namespace {
 			end
 		end
 		nGameObject.SetTargetPosition = nLocomotion.SetTargetPosition
+
+		-- nThread.MoveTowardPoint(agent, x, y, z, [distance]) (client 0xa08ea0): walks there and waits for it.
+		nThread.MoveTowardPoint = nLocomotion.MoveTowardPoint
+
+		-- nThread.MoveTowardObject(agent, target, [distance, face, flag, timeout, flag800, stuck]) (client
+		-- 0xa08fd0): walks at the target and waits until it is within reach (true), or the target is gone or
+		-- dead or the timeout ran out (false). The client reads the distance and the timeout as numbers
+		-- (none: about 0, and no timeout) and the rest with lua_toboolean, so ability_swipe's 0.9 in the
+		-- fourth place is a true `face`. Without the agent or the target it answers false at once.
+		local moveTowardObject = Locomotion.MoveTowardObject
+		function nThread.MoveTowardObject(agentId, targetId, distance, face, flag, timeout, flag800, stuck)
+			local agent, target = get(agentId), get(targetId)
+			if not agent or not target then
+				return false
+			end
+			return moveTowardObject(agent, target, tonumber(distance) or 0, face and true or false, flag and true or false,
+				tonumber(timeout) or 0, flag800 and true or false, stuck and true or false)
+		end
 
 		-- TeleportAndFace(id, x, y, z, dx, dy, dz): the client reads six numbers and turns the last three,
 		-- a direction, into the facing (0xa099c0).
@@ -1871,7 +1921,17 @@ namespace {
 		end
 		function nPhysics.RemovePhysicsForObject(id)
 		end
+		-- SetObjectAsCollidable(id, collidable): the client takes the object's physics body out of, or
+		-- back into, what collides (0xa24400). The server has no bodies, but its shots look for
+		-- creatures, so it keeps the answer: a body that is off stops no shot (Behavior_Death at a
+		-- death, ability_burrow under ground, ability_stagnantnova).
 		function nPhysics.SetObjectAsCollidable(id, collidable)
+			local object = get(id)
+			-- The ability test's stand-in objects have no such method (script-combat.txt, StagnantNova).
+			local set = object and object.SetBodyCollidable
+			if set then
+				set(object, collidable and true or false)
+			end
 		end
 
 		-- The server keeps no terrain, so a point is already on the ground.
@@ -1916,6 +1976,16 @@ namespace {
 			return Game.NavIsPositionReachable(agent:GetId(), tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0)
 		end
 		nLocomotion.IsPositionReachableExact = nLocomotion.IsPositionReachable
+
+		-- DistanceToObstacle(agent, dx, dy, dz): how far the agent gets along the direction before its
+		-- mesh ends (client 0xa0a6e0, a cast of 1000). 0 without the agent.
+		function nLocomotion.DistanceToObstacle(agentId, dx, dy, dz)
+			local agent = get(agentId)
+			if not agent then
+				return 0
+			end
+			return Game.NavDistanceToObstacle(agent:GetId(), tonumber(dx) or 0, tonumber(dy) or 0, tonumber(dz) or 0)
+		end
 
 		-- FindBallRollPosition(agent, x, y, z): found, x, y, z. The client rolls along its navigation
 		-- mesh toward the point to the last spot it reaches (0xa0a600).
@@ -2167,6 +2237,42 @@ namespace Game {
 			const auto player = playerAt(index);
 			return player && player->HasBeatenLevel(GetGame().GetChainData().GetLevelIndex());
 		};
+		// The tutorial jobs of 1-3 (CatalystUnlock) and 2-1 (OverdriveUnlock) call these before their last
+		// ActivateHordeSpawn, which starts those levels' boss arenas. INFERRED stubs: catalysts and overdrive
+		// are not gated yet (PLAN stage 5), so the server only notes the unlock; DropCrystals places nothing.
+		players["UnlockCrystals"] = [this, playerAt](sol::object index) {
+			const auto player = playerAt(index);
+			if (player) {
+				player->UnlockCrystals();
+			}
+			Trace(std::format("CRYSTALS unlocked player={}", player ? static_cast<int>(player->GetId()) : -1));
+		};
+		players["DropCrystals"] = [this, playerAt](sol::object index) {
+			GetGame().DropTutorialCrystals(playerAt(index));
+		};
+		// The game's own PickUpCrystal ability ends in this: the crystal goes into the player's first free
+		// slot, as the server's own pickup puts it there (Instance::PickupCatalyst).
+		// It holds only `this` (sol2 shares one destructor among lambdas of one signature, see
+		// script-bindings-keep-their-own-destructor), so the player is looked up here.
+		players["PickupCrystal"] = [this](sol::object index, sol::object crystal) {
+			const auto slot = static_cast<int64_t>(index.is<double>() ? index.as<double>() : 0.0);
+			const auto player = slot >= 0 && slot < 4 ? GetGame().GetPlayerByIndex(static_cast<uint8_t>(slot)) : nullptr;
+			const auto object = crystal.is<double>() ? GetGame().GetObjectManager().Get(static_cast<uint32_t>(crystal.as<double>())) : nullptr;
+			if (player && object && object->GetLootData()) {
+				GetGame().PickupCrystalFor(player, object);
+			}
+		};
+		players["UnlockOverdrive"] = [this, playerAt](sol::object index) {
+			const auto player = playerAt(index);
+			if (player) {
+				player->UnlockOverdrive();
+			}
+			Trace(std::format("OVERDRIVE unlocked player={}", player ? static_cast<int>(player->GetId()) : -1));
+		};
+		// 0xa04fd0: sets the player's overdrive running (the Overdrive ability calls it 0.3 s in).
+		players["StartOverdrive"] = [this, playerAt](sol::object index) {
+			GetGame().StartOverdrive(playerAt(index));
+		};
 		players["UnlockNextAbility"] = [this, playerAt](sol::object index) {
 			const auto player = playerAt(index);
 			if (!player) {
@@ -2212,6 +2318,19 @@ namespace Game {
 		// A chain is the campaign, as opposed to the arena, and immunities only count in one.
 		simulator["IsChainGame"] = [] {
 			return true;
+		};
+		// StartCinematic(seconds, x, y, z, radius) (client 0xa0c670 -> 0x6a2250): the camera's part of a
+		// boss's first aggro (ability_firstaggro_zelemboss and seven more: the animation's time, a point
+		// beside the boss, cinematicRadius). It answers nothing, and the scripts go on by themselves: they
+		// hide the boss, wait, show it for its beam-in and wait again. The cinematic is not sent yet (what
+		// 0x6a2250 tells the clients is not known), so the camera stays with the heroes. Missing, the call
+		// ended each of those scripts in a Lua error before the boss was hidden, and no intro played.
+		simulator["StartCinematic"] = [this](sol::variadic_args values) {
+			const auto number = [&values](size_t index) {
+				return index < values.size() && values[index].get_type() == sol::type::number ? values[index].as<float>() : 0.f;
+			};
+			Trace(std::format("CINEMATIC seconds={:.2f} at={:.1f},{:.1f},{:.1f} radius={:.1f} (not sent)", number(0), number(1), number(2),
+				number(3), number(4)));
 		};
 
 		// Scripts run both in the client and here, and take the server's branch on false.

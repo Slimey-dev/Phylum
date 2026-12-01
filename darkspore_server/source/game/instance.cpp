@@ -1,6 +1,9 @@
 
 // Include
 #include "instance.h"
+#include "herowalker.h"
+#include "pathcut.h"
+#include "heropositioncheck.h"
 #include "walksends.h"
 
 #include "objectmanager.h"
@@ -24,6 +27,8 @@
 #include "levelobjectives.h"
 #include "levelexit.h"
 #include "levelencounters.h"
+#include "leveldestructibles.h"
+#include "markersetroll.h"
 #include "directorstate.h"
 #include "directortuning.h"
 #include "triggerarea.h"
@@ -64,6 +69,13 @@ namespace Game {
 
 	Instance::Instance(uint32_t id) {
 		mData.id = id;
+		// The loot rules' own draws (docs/loot.md), apart from utils::random and the director's.
+		mLootRandom = std::make_unique<MtLootRandom>(static_cast<uint32_t>(utils::get_milliseconds()) ^ id);
+	}
+
+	void Instance::SetLootRandomForCheck(std::unique_ptr<LootRandom> random) {
+		mLootRandom = random ? std::move(random) :
+			std::make_unique<MtLootRandom>(static_cast<uint32_t>(utils::get_milliseconds()) ^ mData.id);
 	}
 
 	Instance::~Instance() {
@@ -75,15 +87,34 @@ namespace Game {
 
 		CreateWorld();
 
-		mServer->start(mData.hostNetwork.exip.port);
+		// False only with GAME_START_CHECK on, when RakNet could not open the port (Server::start).
+		const bool started = mServer->start(mData.hostNetwork.exip.port);
 		mGameStartTime = utils::get_milliseconds();
 		mScriptsReady = false;
+		return started;
+	}
+
+	bool Instance::RequestClose(uint64_t nowMs) {
+		if (!mServer || !(mServer->IsServing() || mServer->IsOffline())) {
+			return false;
+		}
+		mServer->RequestClose(nowMs);
 		return true;
 	}
 
+	bool Instance::IsServing() const {
+		return mServer && mServer->IsServing();
+	}
+
 	void Instance::CreateWorld() {
+		CreateLevelSystems();
+		mServer = std::make_unique<RakNet::Server>(*this);
+	}
+
+	void Instance::CreateLevelSystems() {
 		mObjectManager = std::make_unique<ObjectManager>(*this);
 		mLua = std::make_unique<Lua>(*this);
+		ApplyLuaTrace();
 		mModifiers = std::make_unique<ModifierSystem>(*this);
 		mTriggerVolumes = std::make_unique<ScriptTriggerVolumes>([this](const sol::main_function& callback, uint32_t volume, uint32_t objectId) {
 			mLua->CallCoroutine<void>(nullptr, sol::function(callback), volume, objectId);
@@ -95,7 +126,24 @@ namespace Game {
 		mLevelObjectives->SetUpdateSender([this](const ObjectiveUpdate& update) { SendObjectiveUpdate(update); });
 		mLevelExit = std::make_unique<LevelExit>(*this);
 		mEncounters = std::make_unique<LevelEncounters>(*this);
-		mServer = std::make_unique<RakNet::Server>(*this);
+		mDestructibles = std::make_unique<LevelDestructibles>(*this);
+		// Per level, so a chain move (BeginNextLevel) starts the next level with no hero walks, in-range
+		// slots or drift anchors of the last one.
+		mHeroWalker = std::make_unique<HeroWalker>(*this);
+		mHeroPositionCheck = std::make_unique<HeroPositionCheck>(*this);
+	}
+
+	void Instance::SetLuaTrace(const std::string& tracePath, const std::string& gapPath, std::function<void(const std::string&)> observer) {
+		mLuaTrace = LuaTraceSettings { tracePath, gapPath, std::move(observer) };
+		ApplyLuaTrace();
+	}
+
+	void Instance::ApplyLuaTrace() {
+		if (mLua && mLuaTrace) {
+			mLua->SetTracePath(mLuaTrace->tracePath);
+			mLua->SetGapLogPath(mLuaTrace->gapPath);
+			mLua->SetTraceObserver(mLuaTrace->observer);
+		}
 	}
 
 	void Instance::StartOffline(const SporeNet::UserPtr& user, std::function<void(std::string_view)> observer) {
@@ -104,21 +152,31 @@ namespace Game {
 	}
 
 	void Instance::Stop() {
-		if (!mEvents.empty()) {
-			auto& scheduler = GetApp().GetScheduler();
-			for (uint32_t id : mEvents) {
-				scheduler.CancelTask(id);
-			}
-		}
-
-		mEvents.clear();
+		CancelLevelTasks();
 		if (mServer && mServer->is_running()) {
 			mServer->stop();
 			// wait until it stops
 		}
 
 		mServer.reset();
+		TearDownLevelSystems();
+	}
+
+	void Instance::CancelLevelTasks() {
+		if (!mEvents.empty()) {
+			auto& scheduler = GetApp().GetScheduler();
+			for (uint32_t id : mEvents) {
+				scheduler.CancelTask(id);
+			}
+		}
+		mEvents.clear();
+	}
+
+	void Instance::TearDownLevelSystems() {
+		mHeroWalker.reset();
+		mHeroPositionCheck.reset();
 		mEncounters.reset();
+		mDestructibles.reset();
 		mDamageEvents.reset();
 		mActionEvents.reset();
 		mEventDelivery.reset();
@@ -129,72 +187,11 @@ namespace Game {
 		// Objects before Lua: a trigger volume's passive ability holds Lua tables and functions,
 		// which must let go while the Lua state still exists.
 		mObjectManager.reset();
+		if (mLua) {
+			// AddEvent's callbacks hold Lua references; a late task finds nothing (game/luaevents.h).
+			mLua->GetEvents().Clear();
+		}
 		mLua.reset();
-	}
-
-	bool Instance::LoadLevel() {
-		if (mLevelLoaded) {
-			return true;
-		}
-
-		std::string levelName = mChainData.GetName().data();
-		mLevelLoaded = mLevel.Load(mChainData.GetDifficultyName(), levelName);
-		if (mLevelLoaded) {
-			mNavMesh = mLevel.GetNavMesh();
-			// The level's enemy types, as the client's director picks them (0x9fc445): on a first visit
-			// the firstTimeConfig entries for this difficulty, falling back to levelConfig when that has
-			// no minions. The client's repeat visit also mixes in the planet and element configs
-			// (0x9fc150); that is not built, so a repeat visit uses levelConfig alone (approximate).
-			mDirectorDifficulty = std::max<uint32_t>(mChainData.GetLevelIndex(), 1);
-			const auto chooseFrom = [this](const LevelConfig& config) {
-				return ChooseLevelPool(GetDirectorEntries(config.GetMinions()), GetDirectorEntries(config.GetSpecials()),
-					mDirectorDifficulty, mDirectorRandom);
-			};
-
-			DirectorSection levelPool = chooseFrom(mChainData.IsCompleted() ? mLevel.GetConfig() : mLevel.GetFirstTimeConfig());
-			if (levelPool.minions.empty() && !mChainData.IsCompleted()) {
-				levelPool = chooseFrom(mLevel.GetConfig());
-			}
-			mDirectorPool = AllocateSections(levelPool, DefaultSectionBuckets(), mDirectorDifficulty, mDirectorRandom);
-
-			// The six enemies the client preloads (ChainVoteMsgs). A slot with no enemy stays 0: the
-			// hash of an empty name is no noun, and the client's preload does not check for one.
-			const auto& nounDatabase = NounDatabase::Instance();
-			std::cout << "Director: seed " << mDirectorRandom.GetSeed() << ", difficulty " << mDirectorDifficulty << ", enemies";
-			for (uint32_t i = 0; i < directorLevelPoolSize; ++i) {
-				const uint32_t minion = i < levelPool.minions.size() ? levelPool.minions[i].noun : 0;
-				const uint32_t special = i < levelPool.specials.size() ? levelPool.specials[i].noun : 0;
-				mChainData.SetEnemyNounId(minion, i);
-				mChainData.SetEnemyNounId(special, i + directorLevelPoolSize);
-
-				for (const uint32_t id : { minion, special }) {
-					if (const auto noun = id ? nounDatabase.Get(id) : nullptr) {
-						std::cout << " " << noun->GetName();
-					}
-				}
-			}
-			std::cout << std::endl;
-
-			Markerset markerset;
-			if (mLevel.GetMarkerset(levelName + "_design.Markerset", markerset)) {
-				const auto& markers = markerset.GetMarkersByType(utils::hash_id("CameraSpawnPoint.Noun"));
-				for (const auto& marker : markers) {
-					mPlayerSpawnpoints.push_back(marker->GetPosition());
-				}
-			}
-
-			// Check design_spawners
-			if (mPlayerSpawnpoints.empty()) {
-				if (mLevel.GetMarkerset(levelName + "_design_spawners.Markerset", markerset)) {
-					const auto& markers = markerset.GetMarkersByType(utils::hash_id("CameraSpawnPoint.Noun"));
-					for (const auto& marker : markers) {
-						mPlayerSpawnpoints.push_back(marker->GetPosition());
-					}
-				}
-			}
-		}
-
-		return mLevelLoaded;
 	}
 
 	const NavMesh* Instance::GetNavMesh() const {
@@ -238,6 +235,16 @@ namespace Game {
 	}
 
 	void Instance::RemovePlayer(int64_t id) {
+		mPlayers.erase(id);
+	}
+
+	void Instance::RemovePlayerOnItsThread(int64_t id) {
+		// The task runs on the game's thread, which Stop joins before this Instance goes; one still queued
+		// when the thread ends goes with the server, unrun (the game is being removed then).
+		if (mServer && mServer->IsServing()) {
+			mServer->add_task([this, id] { mPlayers.erase(id); });
+			return;
+		}
 		mPlayers.erase(id);
 	}
 
@@ -340,6 +347,14 @@ namespace Game {
 		return mRecentDamage.Total(victim, mGameTime > window ? mGameTime - window : 0, cap);
 	}
 
+	HeroWalker& Instance::GetHeroWalker() {
+		return *mHeroWalker;
+	}
+
+	HeroPositionCheck& Instance::GetHeroPositionCheck() {
+		return *mHeroPositionCheck;
+	}
+
 	Lua& Instance::GetLua() {
 		return *mLua;
 	}
@@ -350,6 +365,12 @@ namespace Game {
 	
 	void Instance::AddServerTask(std::function<void(void)> task) {
 		mServer->add_task(std::move(task));
+	}
+
+	void Instance::FireLuaEvent(uint64_t generation, uint32_t id) {
+		if (mLua) {
+			mLua->FireEvent(generation, id);
+		}
 	}
 
 	void Instance::AddClientTask(uint8_t id, RakNet::PacketID packet) {
@@ -383,6 +404,8 @@ namespace Game {
 		// mbHasCollision at a creature's death, so the value before it is what the client still holds.
 		if (const auto& noun = object->GetNoun(); noun && noun->IsCreature()) {
 			SendObjectGfxState(object, 0);
+			// Its body stops shots again (Behavior_Death's exit asks the same, when a brain runs it).
+			object->SetBodyCollidable(true);
 			if (const auto it = mCollisionAtDeath.find(object->GetId()); it != mCollisionAtDeath.end()) {
 				object->SetHasCollision(it->second);
 				mCollisionAtDeath.erase(it);
@@ -393,6 +416,7 @@ namespace Game {
 	void Instance::OnObjectRemoved(uint32_t id) {
 		mKillCredit.Forget(id);
 		mCollisionAtDeath.erase(id);
+		mDeathResends.Forget(id);
 	}
 
 	void Instance::OnObjectDeath(const ObjectPtr& object, bool critical, bool knockback, uint32_t killerId, std::optional<uint32_t> hit) {
@@ -408,26 +432,42 @@ namespace Game {
 		}
 		mKillCredit.Forget(object->GetId());
 		if (object->IsPlayerControlled()) {
+			// INFERRED: no client stop at a death was found; a dead hero walks no further.
+			mHeroWalker->End(object, "death");
 			OnHeroDeath(object);
 		} else if (const auto player = PlayerOf(killerId); player < mLevelResults.size() && object->GetNoun() && object->GetNoun()->IsCreature()) {
 			// An enemy a player's hero (or its pet) killed, for the end-of-level panel.
 			++mLevelResults[player].kills;
 			mKillCredit.OnKill(object->GetId(), player);
+			OnOverdriveKill(player);
 		}
 
 		// The death drop (0x9ce140 through nGameObject.DropStuffForObject's path, which nothing in the client
 		// starts on a death: EA's server did). INFERRED: every enemy with an NPC class counts as a kill for
 		// the resurrect orb rule, and drops by its class's dropType bits (an empty list drops every type).
-		// Only the orb part is built.
+		// The orbs are dropped here; DNA, items and crystals in DropDeathLoot below (docs/loot.md).
 		if (const auto& deadNoun = object->GetNoun(); !object->IsPlayerControlled() && deadNoun && deadNoun->IsCreature() &&
 			object->GetTeam() != 1) {
 			if (const auto& npcClass = deadNoun->GetNonPlayerClassData(); npcClass && !npcClass->IsPet()) {
 				mResurrectOrbs.OnKill();
 				const auto types = npcClass->GetDropTypes() & static_cast<uint32_t>(DropType::Orbs);
-				if (types != 0 && OrbDropsOn()) {
+				// The client skips the whole drop, orbs included, for an object marked by MarkCantDropLoot
+				// (0x9ce8d0). Only with LOOT_DROPS on does that reach the orbs, so the default orb drop is
+				// as before this stage.
+				const bool marked = !object->CanDropLoot() && Config::GetBool(ConfigKey::CONFIG_LOOT_DROPS);
+				if (types != 0 && OrbDropsOn() && !marked) {
 					const auto killer = killerId ? mObjectManager->Get(killerId) : nullptr;
 					DropLoot(object, killer ? killer : object, static_cast<DropType>(types));
 				}
+			}
+		}
+
+		// The kill's DNA, before the dead one's modifiers end (the Elite bonus reads them).
+		if (Config::GetBool(ConfigKey::CONFIG_LOOT_REWARDS)) {
+			if (Config::GetBool(ConfigKey::CONFIG_LOOT_DROPS)) {
+				DropDeathLoot(object, killerId);
+			} else {
+				CreditKillDna(object, killerId);
 			}
 		}
 
@@ -508,7 +548,7 @@ namespace Game {
 						break;
 					}
 				}
-				SendAnimationState(object, deathState);
+				SendDeathAnimation(object, deathState);
 			} else if (animation && !scriptedDeath) {
 				uint32_t deathState = 0;
 				if (critical) {
@@ -528,14 +568,31 @@ namespace Game {
 				}
 
 				if (deathState != 0) {
-					SendAnimationState(object, deathState);
+					SendDeathAnimation(object, deathState);
 				}
 			}
 
 			// Not a hero's body: its player still holds it, the next hero comes in where it lies
 			// (DeployNextCreature, 0xa04610) and a resurrect orb brings it back.
-			if (critical && !object->IsPlayerControlled() && !scriptedDeath) {
+			if (critical && !object->IsPlayerControlled() && !scriptedDeath && !object->IsBreakable()) {
 				object->MarkForDeletion();
+			}
+		}
+
+		// A broken machine (LEVEL_BREAKABLES) stays where it stood, in its "dead" graphics state (the
+		// broken prefab, sent above), and runs its AIDefinition's death ability as the client's tree would
+		// (0xa21aa0): InstrumentDeath2 or InstrumentDeath, an explosion event, damage to the machines
+		// around it (ValidateFriendlyTarget with its own team, 0: a chain of machines breaks together)
+		// and the "dead" state again; the script then waits for ever, holding its agent.
+		if (object->IsBreakable()) {
+			const auto& definition = noun ? noun->GetAIDefinition() : nullptr;
+			const auto ability = definition && mLua ? mLua->GetAbility(definition->GetDeathAbility()) : nullptr;
+			if (mLua) {
+				mLua->Trace(std::format("BREAK object={} noun={} killer={} ability={}", object->GetId(), noun ? noun->GetName() : "-", killerId,
+					ability ? ability->GetName() : "none"));
+			}
+			if (ability) {
+				ability->Tick(object, nullptr, object->GetPosition(), 1);
 			}
 		}
 
@@ -591,9 +648,12 @@ namespace Game {
 			std::string levelName = mChainData.GetName().data();
 
 			// create level objects and whatnot
-			// The obelisks of the variant chosen for this run (the "obelisks" group).
+			// The obelisks of the variant chosen for this run (the "obelisks" group), once per level: each
+			// arriving player runs this.
 			Markerset markerset;
-			for (const auto& name : ChooseMarkersets()) {
+			const bool makeObelisks = !mObelisksCreated;
+			mObelisksCreated = true;
+			for (const auto& name : makeObelisks ? ChooseMarkersets() : std::vector<std::string> {}) {
 				if (!mLevel.GetMarkerset(name, markerset)) {
 					continue;
 				}
@@ -672,10 +732,28 @@ namespace Game {
 				}
 			}
 
+			// The level's destructibles (LEVEL_DESTRUCTIBLES), once per level, from the markersets the client
+			// loads (not the server's own pick: with MARKERSET_CLIENT_ROLL off or a forced markerset the two
+			// differ, and a machine belongs by the plate the client draws). Made after every other level
+			// object, so those keep the object ids they always had.
+			if (mDestructibles && Config::GetBool(ConfigKey::CONFIG_LEVEL_DESTRUCTIBLES)) {
+				mDestructibles->Create(mLevel, ClientDrawnMarkersets());
+			}
+
 			// After the obelisks: TouchAllObelisks counts them in its Init.
 			StartLevelObjectives();
 
 			SpawnTestEnemies(player);
+
+			// A level reached by Continue: the client rebuilt its HUD at the last level's end, so the
+			// catalysts the player still holds go again ("Catalysts persist through an entire chain",
+			// tip 0x0b4c36f9) with the next labsPlayer update.
+			if (mReachedByContinue) {
+				player->SetUpdateBits(PlayerUpdateBits::CrystalMask);
+				if (mLua) {
+					mLua->Trace(std::format("LEVEL catalysts resent player={}", player->GetId()));
+				}
+			}
 		}
 
 		// mLua->LoadFile("data/serverdata/lua/player_start.lua");
@@ -731,7 +809,10 @@ namespace Game {
 				continue;
 			}
 
+			mHeroWalker->End(characterObject, "levelstart", spawnpoint);
 			characterObject->SetPosition(spawnpoint);
+			// The server put it there, not a walk: the next stamp is no jump from the old anchor (DRIFT).
+			mHeroPositionCheck->Excuse(characterObject->GetId());
 			// Only the deployed hero is in the world; the others wait hidden until a swap brings them
 			// in (Darkspin does the same). Shown, they stood at the spawn with name labels and could
 			// be clicked as a cast's target.
@@ -785,6 +866,10 @@ namespace Game {
 			SendPendingCreates();
 			mObjectManager->Update(delta / 1000.f); // Maybe send update time so we can compensate for lag?
 			UpdateWalkers();
+			mHeroWalker->Update(newGameTime);
+			mHeroPositionCheck->Tick(newGameTime);
+			UpdateOverdrive(delta / 1000.f);
+			UpdateDeathAnimations(newGameTime);
 
 			// The director looks at where the heroes are four times a second.
 			if (newGameTime - mDirectorTime >= 250) {
@@ -810,6 +895,7 @@ namespace Game {
 			});
 
 			UpdateOrbs();
+			UpdateDnaPickups();
 			UpdateLevelEnd();
 
 			for (const auto& [_, player] : mPlayers) {
@@ -864,10 +950,11 @@ namespace Game {
 		}
 
 		// One markerset of each variant group, picked by weight as the client's 0x9d6340 does; group
-		// "none" always loads. The server rolls its own pick, since the client's seed
-		// (GamePrepareForStart) is not followed yet, so the client may show another variant's
-		// scenery. DIRECTOR_FORCE_MARKERSETS names markersets to take instead of the roll, for
-		// testing one horde (5 runs in 9 of 1-1 have none).
+		// "none" always loads. With MARKERSET_CLIENT_ROLL on, by the client's own roll from the seed it
+		// is sent (game/markersetroll.h); off, the server rolls its own pick on the director's stream,
+		// so the client may show another variant's scenery. DIRECTOR_FORCE_MARKERSETS names markersets
+		// to take instead of the roll, for testing one horde (with the server's roll, 5 runs in 9 of 1-1
+		// have none).
 		const auto& forced = Config::Get(ConfigKey::CONFIG_DIRECTOR_FORCE_MARKERSETS);
 		const auto isForced = [&forced](const std::string& name) {
 			for (size_t start = 0; start < forced.size();) {
@@ -882,6 +969,39 @@ namespace Game {
 			}
 			return false;
 		};
+
+		// MARKERSET_CLIENT_ROLL: the client's own roll, from the seed and mask it is sent in GamePrepareForStart.
+		if (Config::GetBool(ConfigKey::CONFIG_MARKERSET_CLIENT_ROLL)) {
+			std::vector<VariantEntry> entries;
+			for (const auto& entry : mLevel.GetMarkersetEntries()) {
+				entries.push_back({ entry.name, entry.group, entry.weight, {} });
+			}
+			const uint32_t seed = mChainData.GetMarkerSet();
+			const auto roll = RollClientVariants(entries, seed, variantMarkersetMask);
+			for (const auto& entry : entries) {
+				if (IsUnrolledVariantGroup(entry.group)) {
+					mChosenMarkersets.push_back(entry.name);
+				}
+			}
+			for (const auto& group : roll.groups) {
+				// The forced one of the group, when DIRECTOR_FORCE_MARKERSETS names one (for testing: the
+				// client then still draws its own pick's scenery).
+				std::string chosen = group.chosen;
+				for (const auto& entry : entries) {
+					if (!IsUnrolledVariantGroup(entry.group) && utils::hash_id(entry.group) == group.groupHash && isForced(entry.name)) {
+						chosen = entry.name;
+					}
+				}
+				if (chosen.empty()) {
+					std::cout << "Director: no markerset for group " << group.group << " (client roll " << group.draw << ")" << std::endl;
+					continue;
+				}
+				mChosenMarkersets.push_back(chosen);
+				std::cout << "Director: markerset " << chosen << " for group " << group.group << " (client roll "
+					<< group.draw << ", seed " << seed << ")" << std::endl;
+			}
+			return mChosenMarkersets;
+		}
 
 		std::map<std::string, std::vector<const MarkersetEntry*>> groups;
 		for (const auto& entry : mLevel.GetMarkersetEntries()) {
@@ -919,6 +1039,18 @@ namespace Game {
 			std::cout << "Director: markerset " << chosen->name << " for group " << group << std::endl;
 		}
 		return mChosenMarkersets;
+	}
+
+	const std::vector<std::string>& Instance::ClientDrawnMarkersets() {
+		if (!mClientDrawnMarkersets) {
+			std::vector<VariantEntry> entries;
+			for (const auto& entry : mLevel.GetMarkersetEntries()) {
+				entries.push_back({ entry.name, entry.group, entry.weight, {} });
+			}
+			mClientDrawnMarkersets = Game::ClientDrawnMarkersets(entries, mChainData.GetMarkerSet(), variantMarkersetMask,
+				Config::GetBool(ConfigKey::CONFIG_MARKERSET_CLIENT_ROLL));
+		}
+		return *mClientDrawnMarkersets;
 	}
 
 	void Instance::BuildDirectorSpawner() {
@@ -988,6 +1120,9 @@ namespace Game {
 			director.levelBosses = GetDirectorEntries(mLevel.GetConfig().GetBosses());
 			director.planetBosses = GetDirectorEntries(mLevel.GetPlanetConfig().GetBosses());
 			director.captains = GetDirectorEntries(mLevel.GetConfig().GetCaptains());
+			// The leader the vote preloaded (CHAIN_CONTINUE or PRE_RUN_VOTE_FROM_LEVEL); with both off the
+			// encounter's own roll, as before.
+			director.preparedLeader = UsesPreparedLeader() ? mPreparedLeader : 0;
 			mEncounters->SetDirector(std::move(director));
 			mEncounters->CreateDoors();
 		}
@@ -1077,6 +1212,12 @@ namespace Game {
 	}
 
 	void Instance::UpdateEncounters() {
+		// The destructibles' graphics states, once the clients have them (none are made with
+		// LEVEL_DESTRUCTIBLES off).
+		if (mDestructibles) {
+			mDestructibles->Update();
+		}
+
 		if (!mEncounters) {
 			return;
 		}
@@ -1264,12 +1405,35 @@ namespace Game {
 			if (serverMovesHero) {
 				// Followed on the way: a charge's pass-through trigger and its closing move read where the
 				// hero is. Placed on the goal at once, it hit at the start and then snapped the client ahead.
-				object->GetLocomotionData()->StartTrackedWalk(object->GetPosition(), goal);
+				// One that goes nowhere (a script's turn given as a move to where the hero stands) is no walk on
+				// the mesh: no HNAV, and the hero's next stamp is judged as any other.
+				const bool goesSomewhere = glm::length(glm::vec2(goal - object->GetPosition())) > heroArrivedTolerance;
+				auto path = goesSomewhere
+					? mHeroWalker->PlanServerMove(object, locomotionData.GetPartialGoalPosition(), locomotionData.GetDesiredStopDistance(),
+						locomotionData.GetTargetId())
+					: std::nullopt;
+				if (path) {
+					// Along the mesh (HERO_MESH_MOVES), not straight through what stands in the way.
+					object->GetLocomotionData()->StartTrackedWalk(std::move(*path), locomotionData.GetPartialGoalPosition(),
+						locomotionData.GetDesiredStopDistance());
+				} else {
+					object->GetLocomotionData()->StartTrackedWalk(object->GetPosition(), goal);
+				}
+				mHeroWalker->TrackServerMove(object, locomotionData.GetPartialGoalPosition(), locomotionData.GetDesiredStopDistance(),
+					locomotionData.GetTargetId(), locomotionData.GetGoalFlags(), goesSomewhere);
+				if (goesSomewhere) {
+					mHeroPositionCheck->Excuse(object->GetId());
+				}
 			} else {
 				// A player's walk: its client walks the hero and reports where it is (the partial goal
 				// the ActionCommand handler set), or something else that moves itself (a drone).
-				object->GetLocomotionData()->StartWalk(object->GetPosition(), goal, object->GetWalkSpeed());
-				object->SetPosition(goal);
+				// With HERO_WALK on, HeroWalker walks the hero after this (Server::HandleActionCommand), and
+				// the position bit is not raised: the owner drops an ObjectUpdate's position for its own hero
+				// (0x538e40) anyway.
+				if (!HeroWalker::Enabled() || !object->IsPlayerControlled()) {
+					object->GetLocomotionData()->StartWalk(object->GetPosition(), goal, object->GetWalkSpeed());
+					object->SetPosition(goal);
+				}
 			}
 			// Anything a player doesn't steer also gets its goal in a locomotion update, as Darkspin
 			// sends every pet follow and mob pursuit. Without it the client walked a pet to the
@@ -1405,6 +1569,14 @@ namespace Game {
 		// In the air it walks from where it lands (the client walks only after the jump, 0x9e9a30).
 		const auto from = locomotion.GetWalkStart();
 		auto plan = PlanWalk(mesh, object->GetFootprintRadius(), from, goal, stop);
+		// A closed horde door stops it a footprint short (NPC_DOOR_CUT). INFERRED: that a closed door held NPCs
+		// on the native server; the server walks NPCs itself, and the door's collision is only on the client.
+		bool cut = false;
+		if (mEncounters && Config::GetBool(ConfigKey::CONFIG_NPC_DOOR_CUT)) {
+			// One that stands well inside a door's box (in the doorway when it closed) walks out by its path:
+			// held there, a wave's mob never entered the arena.
+			cut = CutPathAtBoxes(plan.points, mEncounters->GetClosedDoorBoxes(), object->GetFootprintRadius(), npcDoorReleaseDepth);
+		}
 		const float length = NavMesh::PathLength(plan.points);
 		const size_t points = plan.points.size();
 		const auto route = plan.route;
@@ -1412,9 +1584,9 @@ namespace Game {
 		if (mLua && mesh) {
 			// How the walk was planned; a route other than mesh is the straight line (docs/sync.md).
 			const auto& end = locomotion.GetWalkEnd();
-			mLua->Trace(std::format("NAV object={} route={} layer={} points={} length={:.2f} straight={:.2f} goalOff={:.2f}",
+			mLua->Trace(std::format("NAV object={} route={} layer={} points={} length={:.2f} straight={:.2f} goalOff={:.2f} cut={}",
 				object->GetId(), WalkRouteName(route), plan.layer, points, length,
-				glm::length(glm::vec2(end.x - from.x, end.y - from.y)), plan.goalOffMesh));
+				glm::length(glm::vec2(end.x - from.x, end.y - from.y)), plan.goalOffMesh, cut ? 1 : 0));
 		}
 		return underWay;
 	}
@@ -1521,6 +1693,7 @@ namespace Game {
 		if (!object || !mServer) {
 			return;
 		}
+		mHeroPositionCheck->Excuse(object->GetId());
 
 		if (mLua) {
 			const auto& from = arc.GetStart();
@@ -1845,6 +2018,8 @@ namespace Game {
 		if (!player->SwapCharacter(creatureIndex)) {
 			return;
 		}
+		// Caught up before the incoming hero takes its place (a no-op after the swap command's own end).
+		mHeroWalker->End(outgoing, "swap");
 
 		// A hero that leaves the field hears PlayerSwap (the Field Medic buff ends on it; no client or
 		// script code raises it, so it was the server's), then stops what it was casting, so a
@@ -1885,6 +2060,7 @@ namespace Game {
 			if (incoming) {
 				incoming->SetPosition(outgoing->GetPosition());
 				incoming->SetOrientation(outgoing->GetOrientation());
+				mHeroPositionCheck->Excuse(incoming->GetId());
 				outgoing->SetVisible(false);
 				outgoing->SetInSquadReserve(true);
 				incoming->SetVisible(true);
@@ -2074,10 +2250,10 @@ namespace Game {
 		static uint64_t lootId = 0;
 		for (uint32_t i = 0; i < 4; ++i) {
 			auto part = SporeNet::Part(i);
-			part.SetRarity(static_cast<SporeNet::PartRarity>(i));
+			part.SetRarity(SporeNet::StoredRarity(i));
 
 			//
-			auto containerType = static_cast<int32_t>(part.GetRarity());
+			auto containerType = static_cast<int32_t>(SporeNet::ClientRarity(part.GetRarity()));
 			if (containerType >= dropRarityNouns.size()) {
 				containerType = 0;
 			}
@@ -2527,8 +2703,8 @@ namespace Game {
 			mCashOutData.goldMedals.fill(3);
 			mCashOutData.silverMedals.fill(1);
 			mCashOutData.bronzeMedals.fill(4);
-			mCashOutData.uniqueChances.fill(50);
-			mCashOutData.rareChances.fill(30);
+			mCashOutData.rarifiedChance64.fill(50);
+			mCashOutData.purifiedChance74.fill(30);
 			FillCashOutRewards();
 
 			mServer->SendReconnectPlayer(client, GameState::ChainVoting);
@@ -2589,7 +2765,10 @@ namespace Game {
 	}
 
 	void Instance::StartPassive(const ObjectPtr& object) {
-		if (mLua && mScriptsReady && !object->IsInSquadReserve()) {
+		// The level's scenery stands there only (LEVEL_DESTRUCTIBLES): a Gravitic Stabilizer's slow aura
+		// (InstrumentSlowAura) waits for the machines to be breakable.
+		// A breakable one runs its passive (LEVEL_BREAKABLES): the slow aura ends with the machine.
+		if (mLua && mScriptsReady && !object->IsInSquadReserve() && (!object->IsLevelScenery() || object->IsBreakable())) {
 			PassiveModifiers(*mLua).Start(object);
 		}
 	}
@@ -2752,6 +2931,33 @@ namespace Game {
 		}
 	}
 
+	void Instance::SendDeathAnimation(const ObjectPtr& object, uint32_t state) {
+		if (!object) {
+			return;
+		}
+		SendAnimationState(object, state);
+		// One the client drops while another animation plays (its state has no shouldInterruptOthers) is
+		// sent again until that animation is over. A hero's is left alone: its client plays its own.
+		if (!object->IsPlayerControlled() && Config::GetBool(ConfigKey::CONFIG_DEATH_ANIMATION_RESEND) &&
+			AnimStates::Instance().CanBeSentAgain(state)) {
+			mDeathResends.Add(object->GetId(), state, utils::get_milliseconds());
+		}
+	}
+
+	void Instance::UpdateDeathAnimations(uint64_t) {
+		if (mDeathResends.Count() == 0) {
+			return;
+		}
+		mDeathResends.Update(utils::get_milliseconds(),
+			[this](uint32_t id, uint32_t state) {
+				const auto object = mObjectManager->Get(id);
+				return object && !object->IsMarkedForDeletion() && object->GetHealth() <= 0 && object->GetLastAnimationState() == state;
+			},
+			[this](uint32_t id, uint32_t state) {
+				SendAnimationState(mObjectManager->Get(id), state);
+			});
+	}
+
 	void Instance::SendObjectGfxState(const ObjectPtr& object, uint32_t state) {
 		if (!object) {
 			return;
@@ -2860,6 +3066,28 @@ namespace Game {
 
 		object->MarkForDeletion();
 		if (!object->HasLootData()) {
+			return;
+		}
+
+		// LOOT_DROPS: a dropped container's item goes into the picker's ledger (handed over with the Cash
+		// Out) and the client's in-level inventory under its own nonzero id. A DNA object clicked instead
+		// of walked over gives its DNA. INFERRED: the picker's player gets it (single player; the
+		// multiplayer LootRoll is not built).
+		if (const auto dna = mDnaDrops.find(object->GetId()); dna != mDnaDrops.end()) {
+			mRewardLedger.AddDna(player->GetId(), dna->second);
+			mDnaDrops.erase(dna);
+			return;
+		}
+		if (const auto drop = mItemDrops.find(object->GetId()); drop != mItemDrops.end()) {
+			const auto pickupId = mRewardLedger.AddPickup(player->GetId(), drop->second);
+			ClientEvent lootEvent;
+			lootEvent.SetLootPickup(player->GetId(), *object->GetLootData(), pickupId);
+			SendServerEvent(lootEvent);
+			if (mLua) {
+				mLua->Trace(std::format("LOOT pickup player={} object={} id={} rigblock={} rarity={}", player->GetId(), object->GetId(), pickupId,
+					drop->second.rigblock, drop->second.rarity));
+			}
+			mItemDrops.erase(drop);
 			return;
 		}
 

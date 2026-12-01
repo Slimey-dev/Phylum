@@ -249,8 +249,11 @@ namespace Game {
 			const auto* objectives = mGame.GetLevelObjectives();
 			return objectives ? objectives->GetContext(LuaId(id), L) : sol::make_object(L, sol::lua_nil);
 		};
-		engine["RegisteredDestructibles"] = [] {
-			return 0;
+		// The level's breakable machines that still stand (LEVEL_BREAKABLES), as DestroyAllDestructables
+		// counts them at its Init. INFERRED: the native count's own rule (which nouns register) was not
+		// read; these are the objects whose deaths the objective counts (NPC type Destructible, a marker id).
+		engine["RegisteredDestructibles"] = [this] {
+			return static_cast<int>(mGame.CountBreakables());
 		};
 
 		// Seconds of objective time (0xa05bc0: simulator+0x10, u64 ms, times 0.001).
@@ -322,7 +325,8 @@ namespace Game {
 		gameObject["DropStuffForObject"] = [this, objectOf](sol::object id, sol::object agentId, sol::object types) {
 			const auto object = objectOf(id);
 			const auto agent = objectOf(agentId);
-			if (object && agent) {
+			// 0x9ce8d0: nothing for an object marked by MarkCantDropLoot.
+			if (object && agent && object->CanDropLoot()) {
 				mGame.DropLoot(object, agent, static_cast<DropType>(LuaId(types)));
 			}
 		};

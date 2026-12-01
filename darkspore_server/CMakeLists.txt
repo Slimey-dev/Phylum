@@ -166,6 +166,9 @@ add_executable(recap_tests
     tests/deathrules_test.cpp
     tests/projectilepasslist_test.cpp
     tests/projectilerange_test.cpp
+    tests/homingflight_test.cpp
+    tests/overdrive_test.cpp
+    tests/animstates_test.cpp
     tests/walktimer_test.cpp
     tests/pursuit_test.cpp
     tests/walksends_test.cpp
@@ -195,6 +198,33 @@ add_executable(recap_tests
     tests/xptable_test.cpp
     tests/cashout_test.cpp
     tests/notifyevent_test.cpp
+    tests/herowalk_test.cpp
+    tests/herodrift_test.cpp
+    tests/pathcut_test.cpp
+    tests/chainlevels_test.cpp
+    tests/chainvote_test.cpp
+    tests/campaignrun_test.cpp
+    tests/luaevents_test.cpp
+    tests/votetimer_test.cpp
+    tests/markersetload_test.cpp
+    tests/dbpf_test.cpp
+    tests/lootcatalog_test.cpp
+    tests/lootpreferences_test.cpp
+    tests/lootroll_test.cpp
+    tests/lootrules_test.cpp
+    tests/rewardledger_test.cpp
+    tests/lootdrops_test.cpp
+    tests/xpaward_test.cpp
+    tests/account_test.cpp
+    tests/accountcopy_test.cpp
+    tests/part_test.cpp
+    tests/partstatus_test.cpp
+    tests/storagefile_test.cpp
+    tests/rewards_test.cpp
+    tests/crystaldrops_test.cpp
+    tests/gameroster_test.cpp
+    tests/markersetroll_test.cpp
+    tests/destructibles_test.cpp
     source/game/scriptsource.cpp
     source/game/scriptgaps.cpp
     source/game/projectilesweep.cpp
@@ -234,6 +264,9 @@ add_executable(recap_tests
     source/game/navigation.cpp
     source/game/projectilepasslist.cpp
     source/game/projectilerange.cpp
+    source/game/homingflight.cpp
+    source/game/overdrive.cpp
+    source/game/animstates.cpp
     source/game/walktimer.cpp
     source/game/pursuit.cpp
     source/game/walksends.cpp
@@ -259,11 +292,36 @@ add_executable(recap_tests
     source/sporenet/accountid.cpp
     source/game/cashout.cpp
     source/game/xptable.cpp
+    source/game/chainlevels.cpp
+    source/game/chainvote.cpp
+    source/game/campaignrun.cpp
+    source/game/luaevents.cpp
+    source/game/votetimer.cpp
     source/utils/casepath.cpp
     source/game/level.cpp
     source/game/collision.cpp
-    source/utils/functions.cpp)
-target_include_directories(recap_tests PRIVATE source ${doctest_SOURCE_DIR})
+    source/utils/functions.cpp
+    source/game/herowalk.cpp
+    source/game/herodrift.cpp
+    source/game/pathcut.cpp
+    source/utils/dbpf.cpp
+    source/game/lootcatalog.cpp
+    source/game/lootpreferences.cpp
+    source/game/lootroll.cpp
+    source/game/lootrules.cpp
+    source/game/rewardledger.cpp
+    source/game/lootdrops.cpp
+    source/game/xpaward.cpp
+    source/sporenet/account.cpp
+    source/sporenet/part.cpp
+    source/sporenet/storagefile.cpp
+    source/sporenet/rewards.cpp
+    source/game/crystaldrops.cpp
+    source/game/gameroster.cpp
+    source/game/markersetroll.cpp
+    source/game/destructibles.cpp
+    source/utils/json.cpp)
+target_include_directories(recap_tests PRIVATE source ${doctest_SOURCE_DIR} "${rapidjson_SOURCE_DIR}/include")
 target_link_libraries(recap_tests PRIVATE lua pugixml)
 
 # Sol

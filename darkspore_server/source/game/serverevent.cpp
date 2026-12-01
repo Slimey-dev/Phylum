@@ -131,6 +131,11 @@ namespace Game {
 	}
 
 	std::string ClientEvent::Describe() const {
+		if (mEventId == ClientEventID::LootPickup) {
+			// The fields the client's in-level inventory keys on (0x4e1d98).
+			return std::format("event={} object={} text={} loot={}:{}:{:#x}:{}:{}", static_cast<uint32_t>(mEventId), mObjectId, mTextValue,
+				mLootReferenceId, mLootInstanceId, mLootRigblockId, mLootItemLevel, mLootRarity);
+		}
 		return std::format("event={} object={} text={}", static_cast<uint32_t>(mEventId), mObjectId, mTextValue);
 	}
 
@@ -147,7 +152,7 @@ namespace Game {
 		mLootPrefixAssetId1 = part.GetPrefixAssetHash();
 		mLootPrefixAssetId2 = part.GetPrefixSecondaryAssetHash();
 		mLootItemLevel = part.GetLevel();
-		mLootRarity = static_cast<int32_t>(part.GetRarity());
+		mLootRarity = static_cast<int32_t>(SporeNet::ClientRarity(part.GetRarity()));
 		mLootCreationTime = part.GetTimestamp();
 	}
 
@@ -162,6 +167,12 @@ namespace Game {
 		mLootItemLevel = lootData.GetLevel();
 		mLootRarity = lootData.GetRarity();
 		mLootCreationTime = utils::get_milliseconds();
+	}
+
+	void ClientEvent::SetLootPickup(uint8_t playerId, const LootData& lootData, uint64_t pickupId) {
+		SetLootPickup(playerId, lootData);
+		mLootReferenceId = pickupId;
+		mLootInstanceId = pickupId;
 	}
 
 	void ClientEvent::SetCatalystPickup(uint8_t playerId) {

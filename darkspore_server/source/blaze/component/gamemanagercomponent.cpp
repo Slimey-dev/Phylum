@@ -6,6 +6,7 @@
 
 #include "blaze/client.h"
 #include "blaze/functions.h"
+#include "game/chainlevels.h"
 #include "game/gamemanager.h"
 #include "sporenet/instance.h"
 #include "sporenet/user.h"
@@ -1012,7 +1013,11 @@ namespace Blaze {
 
 		uint32_t gameId = request["GID"].GetUint();
 
-		const auto& game = Game::GameManager::GetGame(gameId);
+		// No game (or, GAME_REMOVE_WHEN_EMPTY on, one every player has left, which goes now): no answer, as
+		// for the joinGame GID 1 the client sends at every login. The client waits about 11 s for an answer
+		// and then goes on to the ship (11.05-11.07 s to its next Blaze call in every saved log); whether an
+		// error reply would end that wait sooner is untested.
+		const auto game = Game::GameManager::JoinGame(gameId, user->get_id());
 		if (!game) {
 			return;
 		}
@@ -1051,10 +1056,9 @@ namespace Blaze {
 		int64_t personaId = request["PID"].GetInt64();
 		PlayerRemovedReason reason = static_cast<PlayerRemovedReason>(request["REAS"].GetUint());
 
-		const auto& game = Game::GameManager::GetGame(gameId);
-		if (game) {
-			game->RemovePlayer(personaId);
-		}
+		// The Instance forgets the player; with GAME_REMOVE_WHEN_EMPTY on, a game its last player left goes
+		// once its client is done (docs/campaign.md, "When a game goes").
+		Game::GameManager::RemovePlayer(gameId, personaId);
 
 		const auto& user = SporeNet::Get().GetUserManager().GetUserById(personaId);
 		if (user) {
@@ -1104,7 +1108,14 @@ namespace Blaze {
 		}
 
 		uint32_t gameId = game->GetId();
-		Game::GameManager::StartGame(gameId);
+		if (!Game::GameManager::StartGame(gameId)) {
+			// GAME_START_CHECK on: the game's port could not be opened, the log says why, and the game is
+			// gone. Refused rather than let the client connect to whatever holds the port. INFERRED that the
+			// client shows "Unable to start planet. Returning to ship." for this code (the list above).
+			user->set_game(nullptr);
+			request.reply(ErrorCode::GAMEMANAGER_ERR_INVALID_GAME_ID);
+			return;
+		}
 
 		TDF::Packet packet;
 		WriteJoinGame(packet, gameId);
@@ -1154,7 +1165,9 @@ namespace Blaze {
 			user->set_game(nullptr);
 		}
 
-		const auto& game = Game::GameManager::CreateGame();
+		// With GAME_REMOVE_WHEN_EMPTY on, every game all players have left goes first (one whose client never
+		// disconnected would still hold the port), and the user is the new game's player.
+		const auto game = Game::GameManager::CreateGameFor(user->get_id());
 		if (!game) {
 			// Should never happen?
 			return;
@@ -1228,6 +1241,12 @@ namespace Blaze {
 
 		// Game settings etc
 		auto levelId = utils::to_number<uint32_t>(gameInfo.attributes["SelectedDifficulty"]);
+		// The client sends 0..72 (its MapRoom clamps to 72, 0x5177ac); anything else is the chain's end.
+		if (levelId > Game::ChainLevels::maxIndex) {
+			std::cout << "CreateGame: SelectedDifficulty " << levelId << " is past 72, using 72" << std::endl;
+			levelId = Game::ChainLevels::maxIndex;
+		}
+		std::cout << "CreateGame: SelectedDifficulty " << levelId << std::endl;
 
 		auto& chainData = game->GetChainData();
 		chainData.SetLevelByIndex(levelId);

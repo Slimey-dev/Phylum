@@ -25,6 +25,7 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <format>
 #include <optional>
 #include <utility>
@@ -33,6 +34,10 @@
 
 // Game
 namespace Game {
+	namespace {
+		std::atomic<uint64_t> sBrainTicks { 0 };
+	}
+
 	// CombatantData
 	void CombatantData::WriteTo(RakNet::BitStream& stream) const {
 		using RakNet::bytes_to_bits;
@@ -169,7 +174,17 @@ namespace Game {
 		mPrefixAssetId = part.GetPrefixAssetHash();
 		mSecondaryPrefixAssetId = part.GetPrefixSecondaryAssetHash();
 		mItemLevel = part.GetLevel();
-		mRarity = static_cast<int32_t>(part.GetRarity());
+		mRarity = static_cast<int32_t>(SporeNet::ClientRarity(part.GetRarity()));
+		mObject->SetFlags(mObject->GetFlags() | Object::Flags::UpdateLootData);
+	}
+
+	void LootData::SetItem(uint32_t rigblock, uint32_t suffix, uint32_t prefix, uint32_t prefixSecondary, int32_t level, int32_t clientRarity) {
+		mRigblockAsset = rigblock;
+		mSuffixAssetId = suffix;
+		mPrefixAssetId = prefix;
+		mSecondaryPrefixAssetId = prefixSecondary;
+		mItemLevel = level;
+		mRarity = clientRarity;
 		mObject->SetFlags(mObject->GetFlags() | Object::Flags::UpdateLootData);
 	}
 
@@ -400,10 +415,15 @@ namespace Game {
 			mBehavior.Exit();
 			TickWithoutGambits();
 		} else if (UsesBrain()) {
+			sBrainTicks.fetch_add(1, std::memory_order_relaxed);
 			Brain();
 		} else {
 			Think();
 		}
+	}
+
+	uint64_t AI::BrainTicksForCheck() {
+		return sBrainTicks.load(std::memory_order_relaxed);
 	}
 
 	bool AI::UsesBrain() const {
@@ -1401,6 +1421,22 @@ namespace Game {
 		return mNoun ? mNoun->IsCreature() : false;
 	}
 
+	void Object::MarkLevelScenery() {
+		mLevelScenery = true;
+		mAI.reset();
+	}
+
+	bool Object::MakeBreakable() {
+		if (!mLevelScenery || GetMaxHealth() <= 0) {
+			return false;
+		}
+		CreateCombatantData();
+		SetHealth(GetMaxHealth());
+		SetTargetable(true);
+		mBreakable = true;
+		return true;
+	}
+
 	void Object::OnActivate() {
 		if (mPassiveAbility) {
 			mPassiveAbility->Activate(shared_from_this());
@@ -2161,6 +2197,10 @@ namespace Game {
 	void Object::SetHasCollision(bool collision) {
 		mbHasCollision = collision;
 		mDataBits.set(ObjectDataBits::HasCollision);
+	}
+
+	bool Object::IsBodyCollidable() const {
+		return mBodyCollidable && !(HasCombatantData() && GetHealth() <= 0);
 	}
 
 	bool Object::IsVisible() const {

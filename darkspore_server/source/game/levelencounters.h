@@ -3,6 +3,7 @@
 
 // Include
 #include "director.h"
+#include "pathcut.h"
 #include "directorstate.h"
 #include "hordeencounter.h"
 #include "level.h"
@@ -35,6 +36,9 @@ namespace Game {
 		std::vector<DirectorClassEntry> levelBosses;
 		std::vector<DirectorClassEntry> planetBosses;
 		std::vector<DirectorClassEntry> captains;
+		// The leader the level was prepared with (Instance::PrepareLevel), which the vote preloaded; the
+		// final fight spawns it after its own roll (whose draws stay as they were). 0: the roll's.
+		uint32_t preparedLeader = 0;
 	};
 
 	// LevelEncounters
@@ -73,6 +77,7 @@ namespace Game {
 			const DirectorStateTracker& GetDirectorState() const;
 
 			const LevelTriggers& GetTriggers() const;
+			void RearmTrigger(uint32_t handle);
 			// The trigger made from a marker's spawnTrigger, 0 for none.
 			uint32_t GetTriggerOf(uint32_t markerId) const;
 			// The trigger made from a marker's triggerComponent, 0 for none.
@@ -81,6 +86,50 @@ namespace Game {
 			const HordeEncounter* GetEncounter(uint32_t markerId) const;
 			// The objects made for the doors, by marker.
 			const std::map<uint32_t, uint32_t>& GetDoors() const;
+			// The doors that stand closed now (collision on), as boxes on the ground for HeroWalker: the door
+			// noun's cSPBoundingBox times the object's scale, turned as the object. Only the client's physics
+			// holds heroes behind a closed horde door (they are not in the navmesh, affectsNavMesh false).
+			// INFERRED: that its collision shape is that box (the noun's model is builtins!sphere, its physics
+			// DefaultPhysics.prop).
+			std::vector<GroundBox> GetClosedDoorBoxes() const;
+
+			// What the level's encounters are, for the checks (docs/campaign.md's per-level table).
+			struct Summary {
+				size_t hordes = 0;
+				size_t bosses = 0;
+				uint32_t bossMarker = 0;
+				uint32_t bossLeader = 0;
+				bool bossStarted = false;
+				size_t gates = 0;
+				size_t zones = 0;
+				size_t doors = 0;
+				// The ordinary hordes' trigger markers, in marker order.
+				std::vector<uint32_t> hordeMarkers;
+				// The tunnels (LEVEL_TUNNELS), by marker.
+				std::vector<uint32_t> tunnelMarkers;
+			};
+			Summary Summarize() const;
+
+			// The doors, gates and spawners of the markerset an encounter's marker is in, and the state they
+			// are in now, for the checks: a door is closed with collision on and "door closed" shown, opened
+			// with collision off and "door opened" (its default "default opened" is neither).
+			struct Parts {
+				size_t doors = 0;
+				size_t doorsClosed = 0;
+				size_t doorsOpened = 0;
+				size_t gates = 0;
+				size_t gatesOn = 0;
+				size_t spawners = 0;
+			};
+			Parts CountParts(uint32_t encounterMarker) const;
+
+			// A tunnel's trigger and its two ends' positions (the tunnel's marker, the far end's), for the checks.
+			struct TunnelEnds {
+				uint32_t trigger = 0;
+				glm::vec3 at {};
+				glm::vec3 out {};
+			};
+			std::optional<TunnelEnds> GetTunnel(uint32_t markerId) const;
 
 		private:
 			struct Encounter {
@@ -120,6 +169,8 @@ namespace Game {
 			void ActivateGate(uint32_t markerId);
 			void DeactivateGate(uint32_t markerId);
 			bool TeleportThroughGate(uint32_t handle, uint32_t objectId);
+			// TunnelTeleporter_OnEnter (0xa1c820) for a hero in a tunnel's box: TunnelTeleporterModifier on it.
+			bool EnterTunnel(uint32_t handle, uint32_t objectId);
 
 			bool StartEncounter(Encounter& encounter);
 			void UpdateEncounter(Encounter& encounter, uint64_t now);
@@ -147,6 +198,13 @@ namespace Game {
 			std::map<uint32_t, std::string> mScopes;
 			std::map<uint32_t, Encounter> mEncounters;
 			std::map<uint32_t, Gate> mGates;
+			// A tunnel's marker, its other end's marker and its trigger, by marker (LEVEL_TUNNELS).
+			struct Tunnel {
+				uint32_t markerId = 0;
+				uint32_t destinationId = 0;
+				uint32_t trigger = 0;
+			};
+			std::map<uint32_t, Tunnel> mTunnels;
 			// The plain trigger zones (triggerComponent), by marker: their trigger handles.
 			std::map<uint32_t, uint32_t> mZones;
 			std::vector<uint32_t> mDoorMarkers;

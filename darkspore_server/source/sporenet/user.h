@@ -5,6 +5,8 @@
 // Include
 #include "predefined.h"
 
+#include "account.h"
+#include "rewards.h"
 #include "part.h"
 #include "squad.h"
 #include "room.h"
@@ -25,53 +27,6 @@ namespace SporeNet {
 		Friend = 1,
 		Creature = 2,
 		Upgrade = 3
-	};
-
-	// Account
-	struct Account {
-		bool tutorialCompleted = false;
-		bool grantAllAccess = false;
-		bool grantOnlineAccess = false;
-
-		int64_t id = 1;
-
-		uint32_t chainProgression = 0;
-		uint32_t creatureRewards = 0;
-
-		uint32_t currentGameId = 1;
-		uint32_t currentPlaygroupId = 1;
-
-		uint32_t defaultDeckPveId = 1;
-		uint32_t defaultDeckPvpId = 1;
-
-		uint32_t level = 1;
-		uint32_t xp = 0;
-		uint32_t dna = 0;
-		uint32_t avatarId = 0;
-
-		uint32_t newPlayerInventory = 0;
-		uint32_t newPlayerProgress = 0;
-
-		uint32_t cashoutBonusTime = 0;
-		uint32_t starLevel = 0;
-
-		uint32_t unlockCatalysts = 0;
-		uint32_t unlockDiagonalCatalysts = 0;
-		uint32_t unlockInventory = 0;
-		uint32_t unlockFuelTanks = 0;
-		uint32_t unlockPveDecks = 0;
-		uint32_t unlockPvpDecks = 0;
-		uint32_t unlockStats = 0;
-		uint32_t unlockInventoryIdentify = 0;
-		uint32_t unlockEditorFlairSlots = 0;
-
-		uint32_t upsell = 0;
-
-		uint32_t capLevel = 0;
-		uint32_t capProgression = 0;
-
-		void Read(const pugi::xml_node& node);
-		void Write(pugi::xml_node& node) const;
 	};
 
 	// FeedItem
@@ -130,6 +85,10 @@ namespace SporeNet {
 			auto& get_parts() { return mParts; }
 			const auto& get_parts() const { return mParts; }
 
+			// What Cash Outs handed over and the web API has not committed to the account yet (rewards.h).
+			RewardMailbox& get_rewards() { return mRewards; }
+			const RewardMailbox& get_rewards() const { return mRewards; }
+
 			const std::string& get_auth_token() const { return mAuthToken; }
 			void set_auth_token(const std::string& authToken) { mAuthToken = authToken; }
 
@@ -178,6 +137,16 @@ namespace SporeNet {
 			// Storage
 			bool Load();
 			bool Save();
+			// The account file: storage/user/<name>.xml, or in --check-scripts storage/check/<name>.xml.
+			std::string FilePath() const;
+			// Commits what Cash Outs handed over (get_rewards) to the account and, with save, saves it: first,
+			// once per account file ever, a copy to <file>.pre-loot, then atomically with one .bak per run
+			// (storagefile.h). Logs one "LOOT commit" line. Gives how many grants changed the account.
+			size_t CommitRewards(bool save, const char* where);
+			// When the user leaves without the web API's calls that commit (a Blaze logout, the server's
+			// exit): what Cash Outs handed over is committed and saved, with SAVE_REWARDS on only, as exitGame
+			// does it; else it would be lost with the user. Nothing with SAVE_REWARDS off (shown only).
+			size_t CommitRewardsOnLeave(const char* where);
 
 			// AssociationLists
 			bool IsFriend(const User& user) const;
@@ -202,6 +171,7 @@ namespace SporeNet {
 			Creatures mCreatures;
 			Feed mFeed;
 			Parts mParts;
+			RewardMailbox mRewards;
 
 			std::string mUsername;
 			std::string mPassword;

@@ -39,6 +39,9 @@ class Application {
 		Scheduler& GetScheduler() const;
 
 		SporeNet::Instance& GetSporeNet() const;
+		// --check-scripts has no SporeNet (it starts after the checks): a check that loads a user (its
+		// creatures need the template database) makes it here first. Opens nothing but the templates file.
+		SporeNet::Instance& GetSporeNetForCheck();
 
 		Game::API* get_game_api() const;
 		Blaze::Server* get_redirector_server() const;

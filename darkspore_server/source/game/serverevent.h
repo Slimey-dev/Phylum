@@ -131,6 +131,10 @@ namespace Game {
 			void SetEventId(ClientEventID eventId);
 			void SetLootPickup(uint8_t playerId, const SporeNet::Part& part);
 			void SetLootPickup(uint8_t playerId, const LootData& lootData);
+			// A picked-up in-level item (LOOT_DROPS): the client's LootPickup handler (0x4e1d98) keys its
+			// own in-level inventory by lootReferenceId and names the part by lootInstanceId, so both are
+			// the pickup's own nonzero id.
+			void SetLootPickup(uint8_t playerId, const LootData& lootData, uint64_t pickupId);
 			void SetCatalystPickup(uint8_t playerId);
 			void SetPlayerDropLoot(uint8_t playerId, uint64_t lootInstanceId);
 

@@ -1,10 +1,13 @@
 // Include
 #include "game/cashout.h"
+#include "game/lootcatalog.h"
+#include "game/lootroll.h"
 #include "game/xptable.h"
 
 #include <doctest/doctest.h>
 
 #include <cstring>
+#include <format>
 #include <string>
 #include <random>
 
@@ -45,8 +48,8 @@ namespace {
 		CashOutBlock block;
 		block.planetsCompleted = 1;
 		block.goldMedals = { 2, 0, 0, 0 };
-		block.uniqueChances.fill(50);
-		block.rareChances.fill(30);
+		block.rarifiedChance64.fill(50);
+		block.purifiedChance74.fill(30);
 
 		const auto xp = XpTable::ClientXp(XpTable::NormaliseXp(100, 10000));
 		block.dna[0] = 50;
@@ -68,15 +71,78 @@ TEST_CASE("loot rigblock hashes are the asset catalog's") {
 	CHECK(LootRigblockHash(2) == 0x477ac0c2);
 }
 
-TEST_CASE("cash-out rolls fall in the client's bands") {
-	CHECK(RarityForRoll(1, 50, 30) == 1);
-	CHECK(RarityForRoll(50, 50, 30) == 1);
-	CHECK(RarityForRoll(51, 50, 30) == 2);
-	CHECK(RarityForRoll(70, 50, 30) == 2);
-	CHECK(RarityForRoll(71, 50, 30) == 3);
-	CHECK(RarityForRoll(100, 50, 30) == 3);
-	CHECK(RarityForRoll(100, 0, 0) == 1);
-	CHECK(RarityForRoll(1, 100, 100) == 3);
+// 0x407540: "Roll 1-(100-a) for a Special item", "(101-a)-(100-b) Rarified", "(101-b)-100 Purified",
+// with a = 0x64 and b = 0x74; the client's unique roll (0x9cd990) gives rarities 4, 5 and 6.
+TEST_CASE("cash-out rolls fall in the client's unique bands") {
+	CHECK(CashOutRarityForRoll(1, 17, 0) == 4);
+	CHECK(CashOutRarityForRoll(83, 17, 0) == 4);
+	CHECK(CashOutRarityForRoll(84, 17, 0) == 5);
+	CHECK(CashOutRarityForRoll(100, 17, 0) == 5);
+	CHECK(CashOutRarityForRoll(50, 50, 30) == 4);
+	CHECK(CashOutRarityForRoll(51, 50, 30) == 5);
+	CHECK(CashOutRarityForRoll(70, 50, 30) == 5);
+	CHECK(CashOutRarityForRoll(71, 50, 30) == 6);
+	CHECK(CashOutRarityForRoll(100, 0, 0) == 4);
+	CHECK(CashOutRarityForRoll(1, 100, 100) == 6);
+	// The bands are the roll's own tails.
+	for (uint32_t roll = 1; roll <= 100; ++roll) {
+		CHECK(CashOutRarityForRoll(roll, 21, 3) == RarityForLootRoll(roll, true, 0, 21, 3));
+	}
+}
+
+TEST_CASE("the placeholder cash-out keeps its old bands") {
+	CHECK(PlaceholderRarityForRoll(1, 50, 30) == 1);
+	CHECK(PlaceholderRarityForRoll(51, 50, 30) == 2);
+	CHECK(PlaceholderRarityForRoll(71, 50, 30) == 3);
+}
+
+TEST_CASE("a rolled item's record names its records by asset hash, 0 for no affix") {
+	LootItem item;
+	item.rigblock = 2;
+	item.suffix = 10218;
+	item.prefix = 140;
+	item.itemLevel = 16;
+	item.rarity = LootRarity::rarified;
+	item.roll = 90;
+	const auto roll = CashOutRoll::FromLootItem(item);
+	CHECK(roll.rigblock == 0x477AC0C2);
+	CHECK(roll.suffix == 0x41DBC990);
+	CHECK(roll.prefix == 0x2ACFDDBB);
+	CHECK(roll.prefixSecondary == 0);
+	CHECK(roll.level == 16);
+	CHECK(roll.rarity == 5);
+	CHECK(roll.roll == 90);
+
+	CashOutBlock block;
+	block.planetsCompleted = 1;
+	block.goldMedals[0] = 2;
+	block.silverMedals[0] = 1;
+	block.bronzeMedals[0] = 2;
+	block.rarifiedChance64[0] = 17;
+	block.purifiedChance74[0] = 0;
+	block.rolls[0][0] = roll;
+	const auto bytes = block.Bytes();
+	// The record's fields: rigblock, suffix, prefix, second prefix, level, rarity, roll.
+	CHECK(Dword(bytes, 0x90) == 0x477AC0C2);
+	CHECK(Dword(bytes, 0x94) == 0x41DBC990);
+	CHECK(Dword(bytes, 0x98) == 0x2ACFDDBB);
+	CHECK(Dword(bytes, 0x9c) == 0);
+	CHECK(Dword(bytes, 0xa0) == 16);
+	CHECK(Dword(bytes, 0xa4) == 5);
+	CHECK(Dword(bytes, 0xa8) == 90);
+	// The medal fields hold what they are given, the chances at 0x64 and 0x74.
+	CHECK(Dword(bytes, 0x34) == 2);
+	CHECK(Dword(bytes, 0x44) == 1);
+	CHECK(Dword(bytes, 0x54) == 2);
+	CHECK(Dword(bytes, 0x64) == 17);
+	CHECK(Dword(bytes, 0x74) == 0);
+	// One planet: one item, the other three records of player 0 are all 0.
+	for (size_t i = 0x90 + 0x24; i < 0x90 + 0x90; ++i) {
+		CHECK(bytes[i] == 0);
+	}
+	const auto line = CashOutTrace(bytes, 0);
+	CHECK(line.find("chances=17/0") != std::string::npos);
+	CHECK(line.find(std::format("items={}:16:5:90,0:0:0:0", 0x477AC0C2u)) != std::string::npos);
 }
 
 TEST_CASE("the cash-out block has the client's layout and no unset bytes") {
@@ -115,7 +181,7 @@ TEST_CASE("the cash-out block has the client's layout and no unset bytes") {
 		const auto roll = Dword(bytes, record + 0x18);
 		CHECK(roll >= 1);
 		CHECK(roll <= 100);
-		CHECK(Dword(bytes, record + 0x14) == RarityForRoll(roll, 50, 30));
+		CHECK(Dword(bytes, record + 0x14) == PlaceholderRarityForRoll(roll, 50, 30));
 		if (slot < 3) {
 			for (size_t i = record + 0x1c; i < record + 0x24; ++i) {
 				CHECK(bytes[i] == 0);
@@ -157,8 +223,8 @@ TEST_CASE("the cash-out trace reads each player's DNA, XP and items back from th
 	block.xpBefore[1] = 2410500;
 	block.xpAfter[1] = 2410500;
 	block.goldMedals[1] = 3;
-	block.uniqueChances.fill(50);
-	block.rareChances.fill(30);
+	block.rarifiedChance64.fill(50);
+	block.purifiedChance74.fill(30);
 	block.rolls[1][0] = { LootRigblockHash(2), 0, 0, 0, 100, 1, 7 };
 	block.rolls[1][3] = { LootRigblockHash(1573), 0, 0, 0, 100, 3, 99 };
 	const auto bytes = block.Bytes();

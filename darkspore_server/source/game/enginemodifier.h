@@ -17,6 +17,8 @@ namespace Game {
 	// is not a registered modifier or refused.
 	uint32_t RequestEngineModifier(Lua& lua, uint32_t agentId, uint32_t guid, int32_t rank = 1, const std::vector<float>& properties = {});
 	uint32_t RequestEngineModifier(Lua& lua, uint32_t agentId, std::string_view modifierName, int32_t rank = 1, const std::vector<float>& properties = {});
+	// Ends a modifier by its id, as a script's nModifier.MarkForDelete(id); one that is gone is left alone.
+	void EndEngineModifier(Lua& lua, uint32_t modifierId);
 }
 
 #endif

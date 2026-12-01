@@ -1,23 +1,43 @@
 // Include
 #include "instance.h"
 
+#include "campaignrun.h"
+
 #include "config.h"
 #include "enginemodifier.h"
+#include "herowalker.h"
 #include "levelencounters.h"
+#include "leveldestructibles.h"
 #include "levelexit.h"
 #include "levelobjectives.h"
+#include "catalyst.h"
+#include "lootdata.h"
+#include "lootdrops.h"
+#include "lootroll.h"
+#include "lootrules.h"
 #include "lua.h"
 #include "object.h"
 #include "objectmanager.h"
 #include "serverevent.h"
+#include "votetimer.h"
+#include "navmesh.h"
 
+#include "xpaward.h"
 #include "xptable.h"
+#include "difficultytuning.h"
+#include "modifiersystem.h"
+#include "modifiermanager.h"
+#include "noun.h"
 
 #include "raknet/server.h"
 #include "sporenet/user.h"
+#include "sporenet/part.h"
+#include "sporenet/rewards.h"
 #include "utils/functions.h"
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <cmath>
 #include <format>
 #include <iostream>
@@ -61,9 +81,20 @@ namespace Game {
 				return "no script registers it";
 			}
 			if (utils::string_iequals(name, "DestroyAllDestructables")) {
-				// Its ObjectiveStatus divides by GetRegisteredDestructibles, which is 0 until the server
-				// places destructibles.
-				return "the server places no destructibles";
+				// Its ObjectiveStatus divides by GetRegisteredDestructibles, which stays 0 until the
+				// destructibles can be destroyed: LEVEL_DESTRUCTIBLES only places them (docs/level-objects.md).
+				// destructibles can be destroyed (LEVEL_BREAKABLES), and a level may have none.
+				if (!Config::GetBool(ConfigKey::CONFIG_LEVEL_DESTRUCTIBLES)) {
+					return "the server places no destructibles";
+				}
+				if (!Config::GetBool(ConfigKey::CONFIG_LEVEL_BREAKABLES)) {
+					return "the destructibles cannot be destroyed (LEVEL_BREAKABLES is off; RegisteredDestructibles is 0)";
+				}
+				const size_t breakables = CountBreakables();
+				if (breakables == 0) {
+					return "the level has no breakable machines";
+				}
+				return std::nullopt;
 			}
 			if (utils::string_iequals(name, "LootCrystals")) {
 				return "quest crystals do not drop yet (nGameObject.DropObject)";
@@ -209,6 +240,7 @@ namespace Game {
 
 		// What the exit's BeamOut does to each hero in its circle (ability_beamout.lua): BeamOutModifier
 		// stops it, plays the beam-out and undeploys it after 0.5 s (UndeployPlayerObject).
+		mHeroWalker->End(hero, "beamout");
 		const uint32_t modifier = mLua ? RequestEngineModifier(*mLua, hero->GetId(), "BeamOutModifier") : 0;
 		if (mLua) {
 			mLua->Trace(std::format("BEAMOUT player={} object={} modifier={}{}", player->GetId(), hero->GetId(), modifier,
@@ -245,6 +277,57 @@ namespace Game {
 			}
 		}
 		mReturnToShip.Update(livingHeroes, nowMs);
+	}
+
+	bool Instance::ChainContinueOn() const {
+		return mCampaignKeysForCheck.chainContinue.value_or(Config::GetBool(ConfigKey::CONFIG_CHAIN_CONTINUE));
+	}
+
+	bool Instance::ChainUnlimitedOn() const {
+		return mCampaignKeysForCheck.unlimited.value_or(Config::GetBool(ConfigKey::CONFIG_CHAIN_UNLIMITED));
+	}
+
+	bool Instance::ChainAcrossTiersOn() const {
+		return mCampaignKeysForCheck.acrossTiers.value_or(Config::GetBool(ConfigKey::CONFIG_CHAIN_ACROSS_TIERS));
+	}
+
+	bool Instance::ChainVoteTimeoutOn() const {
+		return mCampaignKeysForCheck.voteTimeout.value_or(Config::GetBool(ConfigKey::CONFIG_CHAIN_VOTE_TIMEOUT));
+	}
+
+	float Instance::ChainVoteSeconds() const {
+		if (mCampaignKeysForCheck.voteSeconds) {
+			return static_cast<float>(*mCampaignKeysForCheck.voteSeconds);
+		}
+		// At least 10 s (a Phylum floor): a 0 or 1 in config.xml would cash the vote out before anyone
+		// could choose. A value that is not a number gives the default.
+		try {
+			return static_cast<float>(ClampVoteSeconds(Config::GetU32(ConfigKey::CONFIG_CHAIN_VOTE_SECONDS)));
+		} catch (const std::exception&) {
+			return 150.f;
+		}
+	}
+
+	bool Instance::ChainDeployTimeoutOn() const {
+		return mCampaignKeysForCheck.deployTimeout.value_or(Config::GetBool(ConfigKey::CONFIG_CHAIN_DEPLOY_TIMEOUT));
+	}
+
+	float Instance::PreRunVoteSeconds() const {
+		return static_cast<float>(mCampaignKeysForCheck.preRunSeconds.value_or(30));
+	}
+
+	bool Instance::SaveProgressionOn() const {
+		return mCampaignKeysForCheck.saveProgression.value_or(Config::GetBool(ConfigKey::CONFIG_SAVE_PROGRESSION)) &&
+			Config::GetBool(ConfigKey::CONFIG_SAVE_REWARDS) && Config::GetBool(ConfigKey::CONFIG_LOOT_REWARDS);
+	}
+
+	bool Instance::ProgressionAtLeaveOn() const {
+		return SaveProgressionOn() &&
+			mCampaignKeysForCheck.progressionAtLeave.value_or(Config::GetBool(ConfigKey::CONFIG_SAVE_PROGRESSION_AT_LEAVE));
+	}
+
+	bool Instance::PreRunVoteFromLevelOn() const {
+		return mCampaignKeysForCheck.preRunVoteFromLevel.value_or(Config::GetBool(ConfigKey::CONFIG_PRE_RUN_VOTE_FROM_LEVEL));
 	}
 
 	void Instance::ResetLevelEnd() {
@@ -292,12 +375,551 @@ namespace Game {
 			// player as there (0x407ec9) and fill its XP bar. INFERRED: shown only; the parts are not
 			// added to the inventory yet.
 			for (auto& roll : mCashOutData.rolls[index]) {
-				roll = MakeCashOutRoll(draw, level, mCashOutData.uniqueChances[index], mCashOutData.rareChances[index]);
+				roll = MakeCashOutRoll(draw, level, mCashOutData.rarifiedChance64[index], mCashOutData.purifiedChance74[index]);
 			}
 		}
 
 		// What each player's part of the block says, read back from the bytes that go out, so a play
 		// test can check DNA, XP and the items from the trace (the rolls are time-seeded).
+		if (mLua) {
+			const auto bytes = mCashOutData.Bytes();
+			for (const auto& [_, player] : mPlayers) {
+				mLua->Trace(CashOutTrace(bytes, player ? player->GetId() : CashOutBlock::players));
+			}
+		}
+	}
+
+	int32_t Instance::CreditKillDna(const ObjectPtr& victim, uint32_t killerId) {
+		const auto& noun = victim ? victim->GetNoun() : nullptr;
+		const auto& npcClass = noun && (noun->IsCreature() || victim->IsBreakable()) ? noun->GetNonPlayerClassData() : nullptr;
+		if (!npcClass) {
+			return 0;
+		}
+		DnaVictim facts;
+		facts.hero = victim->IsPlayerControlled();
+		facts.pet = npcClass->IsPet();
+		facts.playersTeam = victim->GetTeam() == 1;
+		facts.dropTypes = npcClass->GetDropTypes();
+		facts.cantDropLoot = !victim->CanDropLoot();
+		if (!DnaDropEligible(facts)) {
+			return 0;
+		}
+
+		// The player the kill counts for: the killer's (a pet's or a shot's owner, PlayerOf). INFERRED: with
+		// nobody credited (an enemy's kill, a modifier with no owner), the only player of a single-player
+		// game, since the DNA object would have dropped at the victim for whoever walked over it.
+		uint8_t index = PlayerOf(killerId);
+		if (index >= RewardLedger::players && mPlayers.size() == 1 && mPlayers.begin()->second) {
+			index = mPlayers.begin()->second->GetId();
+		}
+		if (index >= RewardLedger::players) {
+			return 0;
+		}
+
+		// What the drop is worth: the class's challengeValue, + 30 for an Elite (0x9ce140; INFERRED that
+		// Elite.NPCAffix's EliteModifier running on the object is the client's affix test).
+		int32_t value = npcClass->GetChallengeValue();
+		const auto eliteAffix = NounDatabase::Instance().GetNpcAffix(utils::hash_id("Elite.NPCAffix"));
+		if (eliteAffix && mModifiers && mModifiers->GetManager().FindFirst(victim->GetId(), utils::hash_id(eliteAffix->GetModifier()))) {
+			value += eliteDropBonus;
+		}
+
+		// INFERRED: the DNADropped of the credited player's deployed hero (the killer's own for a hero kill,
+		// the owner's for a pet's).
+		float dnaDropped = 0.f;
+		PlayerPtr credited;
+		for (const auto& [_, player] : mPlayers) {
+			if (player && player->GetId() == index) {
+				credited = player;
+			}
+		}
+		if (credited) {
+			if (const auto hero = credited->GetDeployedCharacterObject()) {
+				dnaDropped = hero->GetAttributeValue(AttributeType::DNADropped);
+			}
+		}
+
+		const auto amount = DnaDropRule::Roll(std::max<uint32_t>(mDirectorDifficulty, 1), value, dnaDropped, *mLootRandom);
+		if (!amount) {
+			return 0;
+		}
+		// With no DNA objects in the level (LOOT_DROPS, a later stage), the DNA is collected at the kill.
+		mRewardLedger.AddDna(index, *amount);
+		if (mLua) {
+			mLua->Trace(std::format("LOOT dna player={} victim={} value={} amount={} total={}", index, victim->GetId(), value, *amount,
+				mRewardLedger.Dna(index)));
+		}
+		return *amount;
+	}
+
+	bool Instance::HandOverRewards(const PlayerPtr& player) {
+		if (!player || !Config::GetBool(ConfigKey::CONFIG_LOOT_REWARDS)) {
+			return false;
+		}
+		const auto index = player->GetId();
+		if (mRewardLedger.HandedOver(index)) {
+			if (mLua) {
+				mLua->Trace(std::format("LOOT hand-over player={} skipped=already handed over", index));
+			}
+			return false;
+		}
+		const auto handOver = mRewardLedger.TakeHandOver(index);
+		const auto& user = player->GetUser();
+		// SAVE_PROGRESSION: the highest level the run won goes with the rewards, even when the chain earned
+		// no DNA, XP or part; off, a grant never carries one and an empty hand-over still posts nothing.
+		// INFERRED: raising it with the Cash Out (the client does not show whether the original raised it
+		// at LevelComplete instead).
+		const bool progressionOn = SaveProgressionOn();
+		const uint32_t progression = progressionOn ? handOver.highestWon : 0;
+		if (!user || (handOver.Empty() && progression == 0)) {
+			return false;
+		}
+
+		// The parts the account gets: the records, level and rarity of each item; the rest INFERRED
+		// (Part::FromLoot), the price from LootPreferences' itemCost.
+		const auto data = LootTables::Get();
+		SporeNet::RewardGrant grant;
+		grant.dna = handOver.dna;
+		grant.xpGain = handOver.xpGain;
+		std::string items;
+		for (const auto& item : handOver.items) {
+			grant.parts.push_back(SporeNet::Part::FromLoot(item, utils::get_unix_time(),
+				data->preferences.ItemCost(static_cast<uint32_t>(std::max(item.itemLevel, 1)))));
+			items += std::format("{}{}:{}:{}:{}:{}:{}", items.empty() ? "" : ",", item.rigblock, item.suffix, item.prefix,
+				item.prefixSecondary, item.itemLevel, item.rarity);
+		}
+		grant.chainProgression = progression;
+		auto line = std::format("LOOT hand-over player={} dna={} xp={} parts={} items={}", index, grant.dna, grant.xpGain,
+			grant.parts.size(), items);
+		if (progressionOn) {
+			line += std::format(" chain_progression={}", progression);
+		}
+		std::cout << line << std::endl;
+		if (mLua) {
+			mLua->Trace(line);
+		}
+		user->get_rewards().Post(std::move(grant));
+		return true;
+	}
+
+	size_t Instance::KeepProgressionOfLostRun() {
+		if (!SaveProgressionOn()) {
+			return 0;
+		}
+		size_t posted = 0;
+		for (const auto& [_, player] : mPlayers) {
+			const auto& user = player ? player->GetUser() : nullptr;
+			if (!user) {
+				continue;
+			}
+			const auto index = player->GetId();
+			const uint32_t won = mRewardLedger.HandedOver(index) ? 0 : mRewardLedger.HighestWon(index);
+			if (won == 0) {
+				continue;
+			}
+			// Only the progression: the run's DNA, XP and items are lost with it (tip 0x0b21ef7b).
+			SporeNet::RewardGrant grant;
+			grant.chainProgression = won;
+			const auto line = std::format("LOOT progression kept after a loss player={} chain_progression={}", index, won);
+			std::cout << line << std::endl;
+			if (mLua) {
+				mLua->Trace(line);
+			}
+			user->get_rewards().Post(std::move(grant));
+			++posted;
+		}
+		return posted;
+	}
+
+	Instance::LeaveKeep Instance::ProgressionAtLeaveOf(const PlayerPtr& player) const {
+		LeaveKeep keep;
+		if (!player || !player->GetUser()) {
+			return keep;
+		}
+		keep.user = player->GetUser();
+		keep.index = player->GetId();
+		// At the vote after a win (the level completed, no Continue yet) a Cash Out may still come, the
+		// client's or the countdown's, and that hand-over carries the progression: nothing here then.
+		if (!mRewardLedger.HandedOver(keep.index) && !mChainData.IsCompleted()) {
+			keep.progression = mRewardLedger.HighestWon(keep.index);
+		}
+		return keep;
+	}
+
+	void Instance::RefreshProgressionAtLeave() {
+		if (!ProgressionAtLeaveOn()) {
+			return;
+		}
+		std::map<int64_t, LeaveKeep> now;
+		for (const auto& [id, player] : mPlayers) {
+			if (auto keep = ProgressionAtLeaveOf(player); keep.user) {
+				now.emplace(id, std::move(keep));
+			}
+		}
+		std::lock_guard<std::mutex> lock(mLeaveKeepMutex);
+		mLeaveKeep.swap(now);
+	}
+
+	size_t Instance::KeepProgressionAtLeave(int64_t id) {
+		if (!ProgressionAtLeaveOn()) {
+			return 0;
+		}
+		const bool threaded = mServer && mServer->IsServing();
+		LeaveKeep keep;
+		if (threaded) {
+			std::lock_guard<std::mutex> lock(mLeaveKeepMutex);
+			if (const auto it = mLeaveKeep.find(id); it != mLeaveKeep.end()) {
+				keep = it->second;
+			}
+		} else if (const auto it = mPlayers.find(id); it != mPlayers.end()) {
+			// No game thread (an offline check, a server that never started): this thread is the game's.
+			keep = ProgressionAtLeaveOf(it->second);
+		}
+		if (!keep.user || keep.progression == 0) {
+			return 0;
+		}
+		{
+			std::lock_guard<std::mutex> lock(mLeaveKeepMutex);
+			auto& kept = mLeaveKept[id];
+			if (kept >= keep.progression) {
+				return 0;
+			}
+			kept = keep.progression;
+		}
+		// Only the progression: the run's DNA, XP and items are lost with it, as at a Game Over.
+		SporeNet::RewardGrant grant;
+		grant.chainProgression = keep.progression;
+		const auto line = std::format("LOOT progression kept after a leave player={} chain_progression={}", keep.index, keep.progression);
+		std::cout << line << std::endl;
+		if (threaded) {
+			// The Lua trace belongs to the game's thread.
+			mServer->add_task([this, line] {
+				if (mLua) {
+					mLua->Trace(line);
+				}
+			});
+		} else if (mLua) {
+			mLua->Trace(line);
+		}
+		keep.user->get_rewards().Post(std::move(grant));
+		return 1;
+	}
+
+	namespace {
+		// The Catalyst a crystal noun of crystaltuning is (its type, rarity and prismatic flag name it).
+		std::optional<Catalyst> CatalystForNoun(const std::string& noun) {
+			const auto id = utils::hash_id(noun);
+			for (uint32_t type = 0; type <= static_cast<uint32_t>(CatalystType::Thorns); ++type) {
+				for (const auto rarity : { CatalystRarity::Common, CatalystRarity::Rare, CatalystRarity::Epic }) {
+					for (const bool prismatic : { false, true }) {
+						Catalyst catalyst(static_cast<CatalystType>(type), rarity, prismatic);
+						if (catalyst.GetNounId() == id) {
+							return catalyst;
+						}
+					}
+				}
+			}
+			return std::nullopt;
+		}
+	}
+
+	std::vector<ObjectPtr> Instance::DropDeathLoot(const ObjectPtr& victim, uint32_t killerId, uint32_t difficultyForCheck) {
+		std::vector<ObjectPtr> made;
+		const auto& noun = victim ? victim->GetNoun() : nullptr;
+		// A creature's, or a broken machine's (dropType 16, DNA only; challengeValue 3).
+		const auto& npcClass = noun && (noun->IsCreature() || victim->IsBreakable()) ? noun->GetNonPlayerClassData() : nullptr;
+		if (!npcClass || victim->IsPlayerControlled() || npcClass->IsPet() || victim->GetTeam() == 1 || !mServer) {
+			return made;
+		}
+		// Marked by nGameObject.MarkCantDropLoot: no drop at all (0x9ce8d0).
+		if (!victim->CanDropLoot()) {
+			if (mLua) {
+				mLua->Trace(std::format("LOOT drop victim={} skipped=marked cant drop loot", victim->GetId()));
+			}
+			return made;
+		}
+		const auto data = LootTables::Get();
+		const uint32_t difficulty = difficultyForCheck ? difficultyForCheck : std::max<uint32_t>(mDirectorDifficulty, 1);
+		const uint32_t dropTypes = npcClass->GetDropTypes();
+
+		// What the drop is worth: the class's challengeValue, + 30 for an Elite (properties 0x52356bef of
+		// resource 0x3b01d7f6; INFERRED that the EliteModifier running is the client's affix test).
+		int32_t value = npcClass->GetChallengeValue();
+		const auto eliteAffix = NounDatabase::Instance().GetNpcAffix(utils::hash_id("Elite.NPCAffix"));
+		if (eliteAffix && mModifiers && mModifiers->GetManager().FindFirst(victim->GetId(), utils::hash_id(eliteAffix->GetModifier()))) {
+			value += eliteDropBonus;
+		}
+		// The killer's DNADropped and LootFind: its own for a hero, its owner's hero's for a pet or a shot.
+		float dnaDropped = 0.f;
+		float lootFind = 0.f;
+		float crystalFind = 0.f;
+		const auto killerPlayer = PlayerOf(killerId);
+		for (const auto& [_, player] : mPlayers) {
+			if (player && player->GetId() == killerPlayer) {
+				if (const auto hero = player->GetDeployedCharacterObject()) {
+					dnaDropped = hero->GetAttributeValue(AttributeType::DNADropped);
+					lootFind = hero->GetAttributeValue(AttributeType::LootFind);
+					crystalFind = hero->GetAttributeValue(AttributeType::CrystalFind);
+				}
+			}
+		}
+
+		// Where: the navmesh point nearest the victim (0x9e8d50). APPROXIMATE: put where it lands, without
+		// the client's lob (2.5 m over 0.5 s, 0xa2ef00).
+		glm::vec3 dropPoint = victim->GetPosition();
+		if (mNavMesh && mNavMesh->IsLoaded()) {
+			if (const auto point = mNavMesh->Project(dropPoint, mNavMesh->LayerForPoint(), NavMesh::defaultProjectDistance)) {
+				dropPoint = *point;
+			}
+		}
+		const auto place = [&](const ObjectPtr& object, float offset) {
+			object->SetPosition(dropPoint + glm::vec3(offset, 0.f, 0.f));
+			SendObjectCreate(object);
+			for (const auto& [_, client] : mServer->GetClients()) {
+				if (const auto& lootData = object->GetLootData()) {
+					mServer->SendLootDataUpdate(client, object, *lootData);
+				}
+				if (const auto& interactable = object->GetInteractableData()) {
+					mServer->SendInteractableDataUpdate(client, object, *interactable);
+				}
+			}
+			made.push_back(object);
+		};
+
+		// Crystals (bit 4), 0xa18600 per round: from difficulty 4, a crystaltuning noun by level, dropped with
+		// its catalyst's LootData and picked up by the server's own crystal pickup (PickupCatalyst).
+		// INFERRED: the crystal level itself is not sent (LootData's catalyst level is the rarity, as the
+		// pickup reads it back); who gets a crystal in multiplayer is not settled.
+		constexpr uint32_t crystalBit = 1u << 2;
+		if (dropTypes & crystalBit) {
+			const auto players = static_cast<uint32_t>(std::max<size_t>(mPlayers.size(), 1));
+			const auto rounds = CrystalDropRule::Rounds(static_cast<uint32_t>(npcClass->GetType()), players, *mLootRandom);
+			for (uint32_t round = 0; round < rounds; ++round) {
+				if (!CrystalDropRule::Passes(difficulty, value, crystalFind, *mLootRandom)) {
+					continue;
+				}
+				const auto level = data->crystals.RollLevel(difficulty, *mLootRandom);
+				const auto* crystal = data->crystals.RollCrystal(level, *mLootRandom);
+				const auto catalyst = crystal ? CatalystForNoun(crystal->noun) : std::nullopt;
+				if (!catalyst) {
+					continue;
+				}
+				auto object = mObjectManager->Create(catalyst->GetNounId());
+				if (!object) {
+					continue;
+				}
+				const auto& lootData = object->CreateLootData();
+				lootData->SetId(mNextLootDropId++);
+				lootData->SetCatalyst(*catalyst);
+				const auto& interactable = object->CreateInteractableData();
+				interactable->SetUsesAllowed(1);
+				interactable->SetTimesUsed(0);
+				interactable->SetAbility(utils::hash_id("PickUpLoot"));
+				place(object, -1.f - static_cast<float>(round));
+				if (mLua) {
+					mLua->Trace(std::format("LOOT drop crystal object={} victim={} noun={} level={}", object->GetId(), victim->GetId(), crystal->noun, level));
+				}
+			}
+		}
+
+		// DNA (bit 16): one object with the rule's amount, for whoever walks over it.
+		constexpr uint32_t dnaBit = 1u << 4;
+		if (dropTypes & dnaBit) {
+			if (const auto amount = DnaDropRule::Roll(difficulty, value, dnaDropped, *mLootRandom)) {
+				if (auto object = mObjectManager->Create(utils::hash_id("DNA.Noun"))) {
+					const auto& lootData = object->CreateLootData();
+					lootData->SetId(mNextLootDropId++);
+					lootData->SetDNAAmount(static_cast<float>(*amount));
+					mDnaDrops[object->GetId()] = *amount;
+					place(object, 0.f);
+					if (mLua) {
+						mLua->Trace(std::format("LOOT drop dna object={} victim={} value={} amount={}", object->GetId(), victim->GetId(), value, *amount));
+					}
+				}
+			}
+		}
+
+		// Loot (bit 8): the death drop rule's draws, each an in-level item in a container by its rarity.
+		// INFERRED: the client's gate (config flag 0x33184138) is on; an empty roll drops nothing.
+		constexpr uint32_t lootBit = 1u << 3;
+		if ((dropTypes & lootBit) && data->Usable()) {
+			const auto players = static_cast<uint32_t>(std::max<size_t>(mPlayers.size(), 1));
+			const auto drops = DeathDropRule::LootDrops(static_cast<uint32_t>(npcClass->GetType()), players, value, lootFind, *mLootRandom);
+			for (uint32_t i = 0; i < drops; ++i) {
+				const auto item = RollInLevelItem(difficulty, data->preferences, data->catalog, *mLootRandom);
+				const char* nounName = item ? LootNounForRarity(item->rarity) : nullptr;
+				if (!nounName) {
+					continue;
+				}
+				auto object = mObjectManager->Create(utils::hash_id(nounName));
+				if (!object) {
+					continue;
+				}
+				const auto roll = CashOutRoll::FromLootItem(*item);
+				const auto& lootData = object->CreateLootData();
+				const auto id = mNextLootDropId++;
+				lootData->SetId(id);
+				lootData->SetInstanceId(0); // shared by every player (0x9cdf40)
+				lootData->SetItem(roll.rigblock, roll.suffix, roll.prefix, roll.prefixSecondary, item->itemLevel, static_cast<int32_t>(item->rarity));
+				const auto& interactable = object->CreateInteractableData();
+				interactable->SetUsesAllowed(1);
+				interactable->SetTimesUsed(0);
+				interactable->SetAbility(utils::hash_id("PickUpLoot"));
+				mItemDrops[object->GetId()] = *item;
+				place(object, 1.f + static_cast<float>(i));
+				if (mLua) {
+					mLua->Trace(std::format("LOOT drop item object={} victim={} noun={} rigblock={} suffix={} prefix={} level={} rarity={}",
+						object->GetId(), victim->GetId(), nounName, item->rigblock, item->suffix, item->prefix, item->itemLevel, item->rarity));
+				}
+			}
+		}
+		return made;
+	}
+
+	void Instance::UpdateDnaPickups() {
+		if (mDnaDrops.empty()) {
+			return;
+		}
+		// DNA.Noun's trigger: sphereRadius 2 (INFERRED that it, not the noun's box, is the reach).
+		constexpr float reach = 2.f;
+		for (auto it = mDnaDrops.begin(); it != mDnaDrops.end();) {
+			const auto dna = mObjectManager->Get(it->first);
+			if (!dna || dna->IsMarkedForDeletion()) {
+				it = mDnaDrops.erase(it);
+				continue;
+			}
+			PlayerPtr picker;
+			ObjectPtr pickerHero;
+			for (const auto& [_, player] : mPlayers) {
+				const auto hero = player ? player->GetDeployedCharacterObject() : nullptr;
+				if (!hero || hero->GetHealth() <= 0 || hero->IsMarkedForDeletion()) {
+					continue;
+				}
+				if (glm::distance(hero->GetPosition(), dna->GetPosition()) <= reach + hero->GetFootprintRadius()) {
+					picker = player;
+					pickerHero = hero;
+					break;
+				}
+			}
+			if (!picker) {
+				++it;
+				continue;
+			}
+			// INFERRED: the picker's player gets it.
+			mRewardLedger.AddDna(picker->GetId(), it->second);
+			ServerEvent event;
+			event.mServerEventDef = utils::hash_id("dna_pickup.ServerEventDef");
+			event.mObjectId = pickerHero->GetId();
+			event.mTargetPoint = dna->GetPosition();
+			event.mTextValue = it->second;
+			SendServerEvent(event);
+			if (mLua) {
+				mLua->Trace(std::format("LOOT dna pickup player={} object={} amount={} total={}", picker->GetId(), dna->GetId(), it->second,
+					mRewardLedger.Dna(picker->GetId())));
+			}
+			dna->MarkForDeletion();
+			it = mDnaDrops.erase(it);
+		}
+	}
+
+	const LootItem* Instance::GetDroppedItem(uint32_t objectId) const {
+		const auto it = mItemDrops.find(objectId);
+		return it == mItemDrops.end() ? nullptr : &it->second;
+	}
+
+	void Instance::FillLootRewards() {
+		mCashOutFallback.clear();
+		const auto data = LootTables::Get();
+		std::string reason;
+		if (!data->Usable()) {
+			reason = "loot data not usable (" + data->status + ")";
+		} else if (!data->rules) {
+			reason = "LootRules.lua not loaded (" + data->status + ")";
+		}
+
+		// INFERRED: tier = ceil(d/4) (EpicChance has 18 entries, 72 levels / 4), no cash-out bonus (block
+		// 0x84 stays 0), LootFind 0 (no gear stats yet).
+		const uint32_t difficulty = std::max<uint32_t>(mDirectorDifficulty, 1);
+		const uint32_t tier = DifficultySplit::Of(difficulty).tier;
+		std::array<std::optional<LootChances>, CashOutBlock::players> chances {};
+		for (const auto& [_, player] : mPlayers) {
+			const auto index = player ? player->GetId() : CashOutBlock::players;
+			if (index >= CashOutBlock::players || !reason.empty()) {
+				continue;
+			}
+			// The planets nLootRules[1] divides the medal totals by: the levels those totals were summed
+			// over (the ledger's count), not the panel's planetsCompleted, which CampaignRun::ClampWon holds
+			// at 5 while CHAIN_UNLIMITED lets a chain go on. INFERRED: the original's count past 5 is not
+			// known; this keeps the medal average a true average (one item per planet is still capped at 4).
+			const uint32_t planets = std::max<uint32_t>(mRewardLedger.LevelsCompleted(index), 1);
+			const auto result = data->rules->Chances(planets, tier, mRewardLedger.Medals(index), false, 0.0);
+			if (!result) {
+				reason = "LootRules: " + result.error();
+				break;
+			}
+			chances[index] = *result;
+		}
+
+		if (!reason.empty()) {
+			// Loud: the trace, the console and the check verdict cash-out-used-the-game-rules all say so.
+			mCashOutFallback = reason;
+			std::cout << "LOOT cash-out fell back: " << reason << std::endl;
+			if (mLua) {
+				mLua->Trace("LOOT cash-out fell back: " + reason);
+			}
+			mCashOutData.rarifiedChance64.fill(50);
+			mCashOutData.purifiedChance74.fill(30);
+			FillCashOutRewards();
+			return;
+		}
+
+		for (const auto& [_, player] : mPlayers) {
+			const auto index = player ? player->GetId() : CashOutBlock::players;
+			if (index >= CashOutBlock::players || !chances[index]) {
+				continue;
+			}
+			const auto& chance = *chances[index];
+			mCashOutData.rarifiedChance64[index] = chance.rareChance;
+			mCashOutData.purifiedChance74[index] = chance.epicChance;
+
+			// "~n~ DNA Collected": the DNA collected over the chain (kills, docs/loot.md), not a level reward.
+			mCashOutData.dna[index] = static_cast<int32_t>(std::min<int64_t>(mRewardLedger.Dna(index), INT32_MAX));
+			// XP before and after (XP EARNED = after - before): the account's, and the chain's award on top
+			// (XpAward, INFERRED). The account gets it only at the hand-over, so before stays the account's.
+			uint32_t level = 1;
+			uint32_t xp = 0;
+			if (const auto& user = player->GetUser()) {
+				// Read on the game thread without the HTTP thread's lock: aligned u32 fields, at worst a stale
+				// figure on the panel (docs/loot.md). A Cash Out not committed yet counts too.
+				const auto [viewLevel, viewXp] = user->get_rewards().ViewLevelAndXp(user->get_account());
+				level = XpTable::NormaliseLevel(viewLevel);
+				xp = XpTable::ClientXp(XpTable::NormaliseXp(viewLevel, viewXp));
+			}
+			mCashOutData.xpBefore[index] = xp;
+			mCashOutData.xpAfter[index] = XpTable::ClientXp(XpAward::Apply(level, xp, mRewardLedger.XpGain(index)).xp);
+
+			// One item per planet completed, at most 4 (nLootRules[1]'s slots; Chain4.swf shows as many),
+			// rolled for the chain so far; the rest of the records stay 0. Slot 0 is never empty.
+			std::vector<LootItem> items;
+			const uint32_t planets = std::max<uint32_t>(mRewardLedger.LevelsCompleted(index), 1);
+			const auto slots = std::min<uint32_t>(std::max<uint32_t>(chance.slots, 1), CashOutBlock::slots);
+			for (uint32_t slot = 0; slot < slots; ++slot) {
+				const auto rolled = RollCashOutItem(difficulty, chance.rareChance, chance.epicChance, planets, data->preferences,
+					data->catalog, *mLootRandom);
+				if (rolled.source != CashOutSource::Rolled) {
+					const auto line = std::format("LOOT cash-out item player={} slot={} source={}", index, slot, CashOutSourceName(rolled.source));
+					std::cout << line << std::endl;
+					if (mLua) {
+						mLua->Trace(line);
+					}
+					mCashOutFallback += std::format("{}slot {} {}", mCashOutFallback.empty() ? "" : "; ", slot, CashOutSourceName(rolled.source));
+				}
+				mCashOutData.rolls[index][slot] = CashOutRoll::FromLootItem(rolled.item);
+				items.push_back(rolled.item);
+			}
+			mRewardLedger.StageCashOut(index, std::move(items));
+		}
+
 		if (mLua) {
 			const auto bytes = mCashOutData.Bytes();
 			for (const auto& [_, player] : mPlayers) {
@@ -330,8 +952,10 @@ namespace Game {
 		// The chain goes on, with the level's kills and damage per player. The medal counts come from
 		// the objectives; DNA, XP and loot chances are still the old fixed values (PLAN stage 5).
 		mChainData.SetCompleted(true);
-		mChainData.SetProgression(static_cast<uint8_t>(mChainData.GetProgression() + 1));
+		mChainData.SetProgression(CampaignRun::ClampWon(mChainData.GetProgression() + 1u));
 		mChainData.SetLevelResults(mLevelResults);
+		// The next chain level, for the vote that follows (CHAIN_CONTINUE; nothing with it off).
+		PrepareNextLevel();
 
 		// Each player's medals go to the cash-out and to the vote panel's medal columns (ObjectivesComplete).
 		const auto medals = MedalCounts::Count(records, [this](uint32_t id) {
@@ -339,13 +963,64 @@ namespace Game {
 			return definition && definition->groupObjective;
 		});
 		mCashOutData = {};
-		mCashOutData.goldMedals = medals.gold;
-		mCashOutData.silverMedals = medals.silver;
-		mCashOutData.bronzeMedals = medals.bronze;
 		mCashOutData.planetsCompleted = mChainData.GetProgression();
-		mCashOutData.uniqueChances.fill(50);
-		mCashOutData.rareChances.fill(30);
-		FillCashOutRewards();
+		if (Config::GetBool(ConfigKey::CONFIG_LOOT_REWARDS)) {
+			// The block's medals are the chain's totals: the client's medal tooltips and nLootRules[1]
+			// both divide them by the planets completed (docs/loot.md).
+			for (const auto& [_, player] : mPlayers) {
+				const auto index = player ? player->GetId() : CashOutBlock::players;
+				if (index >= CashOutBlock::players) {
+					continue;
+				}
+				LootMedals level;
+				level.gold = medals.gold[index];
+				level.silver = medals.silver[index];
+				level.bronze = medals.bronze[index];
+				const auto won = level.gold + level.silver + level.bronze;
+				level.none = records.size() > won ? static_cast<uint32_t>(records.size()) - won : 0;
+				mRewardLedger.AddMedals(index, level);
+				// The level just won, for the account's chain_progression (SAVE_PROGRESSION, at the hand-over).
+				mRewardLedger.RecordWon(index, mChainData.GetLevelIndex());
+				// One XpAward per completed level of the chain (INFERRED).
+				mRewardLedger.SetXpGain(index, mRewardLedger.XpGain(index) +
+					XpAward::ForLevel(std::max<uint32_t>(mDirectorDifficulty, 1), DifficultyTuning::Game()));
+				const auto& chain = mRewardLedger.Medals(index);
+				mCashOutData.goldMedals[index] = chain.gold;
+				mCashOutData.silverMedals[index] = chain.silver;
+				mCashOutData.bronzeMedals[index] = chain.bronze;
+			}
+			FillLootRewards();
+
+			// The vote's end-of-level panel: this level's DNA collected and XP added per player.
+			std::array<uint32_t, 4> voteDna {};
+			std::array<uint32_t, 4> voteXp {};
+			for (const auto& [_, player] : mPlayers) {
+				const auto index = player ? player->GetId() : CashOutBlock::players;
+				if (index >= CashOutBlock::players) {
+					continue;
+				}
+				voteDna[index] = static_cast<uint32_t>(std::min<int64_t>(mRewardLedger.TakeLevelDna(index), UINT32_MAX));
+				const auto award = XpAward::ForLevel(std::max<uint32_t>(mDirectorDifficulty, 1), DifficultyTuning::Game());
+				const auto gain = mRewardLedger.XpGain(index);
+				const auto before = mCashOutData.xpBefore[index];
+				// The level FillLootRewards took xpBefore at: the account's with any Cash Out not committed yet
+				// (RewardMailbox::ViewLevelAndXp), so "XP added" and XP EARNED start from the same figures.
+				const auto level = player->GetUser() ?
+					XpTable::NormaliseLevel(player->GetUser()->get_rewards().ViewLevelAndXp(player->GetUser()->get_account()).first) : 1;
+				const auto withLevel = XpAward::Apply(level, before, gain).xp;
+				const auto withoutLevel = XpAward::Apply(level, before, gain >= award ? gain - award : 0).xp;
+				voteXp[index] = withLevel - withoutLevel;
+			}
+			mChainData.SetRewards(voteDna, voteXp);
+		} else {
+			mChainData.ClearRewards();
+			mCashOutData.goldMedals = medals.gold;
+			mCashOutData.silverMedals = medals.silver;
+			mCashOutData.bronzeMedals = medals.bronze;
+			mCashOutData.rarifiedChance64.fill(50);
+			mCashOutData.purifiedChance74.fill(30);
+			FillCashOutRewards();
+		}
 
 		if (!mServer) {
 			return;
@@ -372,8 +1047,13 @@ namespace Game {
 		}
 
 		// INFERRED: a lost level ends the chain without its rewards. What else the original did then
-		// (timing, a GameOver server event, loot) is not known.
+		// (timing, a GameOver server event, loot) is not known. The chain's ledger goes, nothing handed
+		// over (docs/loot.md).
 		mChainData.SetCompleted(false);
+		// SAVE_PROGRESSION: the levels won before this one stay won (INFERRED; the client does not say). The
+		// choice that cannot lose the player's progress: a grant with only the progression goes to the mailbox.
+		KeepProgressionOfLostRun();
+		mRewardLedger.Clear();
 		if (!mServer) {
 			return;
 		}
@@ -392,6 +1072,201 @@ namespace Game {
 			}
 		}
 		return false;
+	}
+
+	std::vector<ObjectPtr> Instance::DropTutorialCrystals(const PlayerPtr& player, ObjectPtr hero) {
+		std::vector<ObjectPtr> made;
+		if (!hero) {
+			hero = OverdriveHero(player);
+		}
+		const auto data = LootTables::Get();
+		if (!Config::GetBool(ConfigKey::CONFIG_CATALYST_GATE) || !hero || !data || !mServer || !mLootRandom) {
+			if (mLua) {
+				mLua->Trace(std::format("CRYSTALS drop: nothing placed (hero={} tables={})", hero != nullptr, data != nullptr));
+			}
+			return made;
+		}
+
+		// 0xa0bb10: the level's difficulty, 2 at least; as many as there are players; each at a random
+		// point between 1 and 3 m beyond half the hero's footprint (0x9ead40), dropped for sure (1000).
+		const uint32_t difficulty = std::max<uint32_t>(mDirectorDifficulty, 2);
+		const size_t count = std::max<size_t>(mPlayers.size(), 1);
+		const float inner = hero->GetFootprintRadius() * 0.5f + 1.f;
+		for (size_t index = 0; index < count; ++index) {
+			const auto level = data->crystals.RollLevel(difficulty, *mLootRandom);
+			const auto* crystal = data->crystals.RollCrystal(level, *mLootRandom);
+			const auto catalyst = crystal ? CatalystForNoun(crystal->noun) : std::nullopt;
+			auto object = catalyst ? mObjectManager->Create(catalyst->GetNounId()) : nullptr;
+			if (!object) {
+				if (mLua) {
+					mLua->Trace(std::format("CRYSTALS drop: no crystal for level={}", level));
+				}
+				continue;
+			}
+			const auto& lootData = object->CreateLootData();
+			lootData->SetId(mNextLootDropId++);
+			lootData->SetCatalyst(*catalyst);
+			const auto& interactable = object->CreateInteractableData();
+			interactable->SetUsesAllowed(1);
+			interactable->SetTimesUsed(0);
+			interactable->SetAbility(utils::hash_id("PickUpLoot"));
+
+			const float angle = mLootRandom->Unit() * 6.2831853f;
+			const float distance = inner + mLootRandom->Unit() * 2.f;
+			glm::vec3 point = hero->GetPosition() + glm::vec3(std::cos(angle), std::sin(angle), 0.f) * distance;
+			if (mNavMesh && mNavMesh->IsLoaded()) {
+				if (const auto onMesh = mNavMesh->Project(point, mNavMesh->LayerForPoint(), NavMesh::defaultProjectDistance)) {
+					point = *onMesh;
+				}
+			}
+			object->SetPosition(point);
+			SendObjectCreate(object);
+			for (const auto& [_, client] : mServer->GetClients()) {
+				mServer->SendLootDataUpdate(client, object, *lootData);
+				mServer->SendInteractableDataUpdate(client, object, *interactable);
+			}
+			if (mLua) {
+				mLua->Trace(std::format("CRYSTALS drop object={} player={} noun={} level={} at={:.1f},{:.1f},{:.1f}", object->GetId(),
+					player->GetId(), crystal->noun, level, point.x, point.y, point.z));
+			}
+			made.push_back(object);
+		}
+		return made;
+	}
+
+	size_t Instance::CountBreakables() const {
+		size_t count = 0;
+		for (const auto& object : mObjectManager->GetActiveObjects()) {
+			count += object && !object->IsMarkedForDeletion() && object->IsBreakable() && object->GetHealth() > 0 ? 1 : 0;
+		}
+		return count;
+	}
+
+	// ----- Overdrive (game/overdrive.h) -----
+
+	namespace {
+		PlayerPtr PlayerWithId(const std::map<int64_t, PlayerPtr>& players, uint32_t id) {
+			for (const auto& [_, player] : players) {
+				if (player && player->GetId() == id) {
+					return player;
+				}
+			}
+			return nullptr;
+		}
+	}
+
+	// The hero a player's overdrive is about: the deployed one, or (a check's hero is no deck's) the one
+	// that asked for it.
+	ObjectPtr Instance::OverdriveHero(const PlayerPtr& player) const {
+		if (!player) {
+			return nullptr;
+		}
+		if (const auto deployed = player->GetDeployedCharacterObject()) {
+			return deployed;
+		}
+		const auto it = mOverdriveHeroes.find(player->GetId());
+		return it != mOverdriveHeroes.end() ? mObjectManager->Get(it->second) : nullptr;
+	}
+
+	void Instance::OnOverdriveKill(uint32_t playerId) {
+		const auto player = PlayerWithId(mPlayers, playerId);
+		if (!player) {
+			return;
+		}
+		const auto hero = OverdriveHero(player);
+		const bool couldUse = player->CanUseOverdrive();
+		if (player->AddOverdriveKill(hero ? hero->GetAttributeValue(AttributeType::OverdriveBuildup) : 0.f) && !couldUse && player->CanUseOverdrive() && mLua) {
+			// The client raises its own OverdriveReady when its copy of the meter fills (0x4e29f0).
+			mLua->Trace(std::format("OVERDRIVE ready player={}", player->GetId()));
+		}
+	}
+
+	bool Instance::RequestOverdrive(const PlayerPtr& player, const ObjectPtr& hero) {
+		if (!player || !hero || hero->GetHealth() <= 0 || hero->IsInSquadReserve() || !player->CanUseOverdrive() || !mLua) {
+			if (mLua && player) {
+				const auto& meter = player->GetOverdrive();
+				mLua->Trace(std::format("OVERDRIVE refused player={} energy={:.1f} active={} locked={}", player->GetId(), meter.energy, meter.active,
+					meter.locked));
+			}
+			return false;
+		}
+
+		// The Overdrive ability (ability_overdrive.lua): the hero stops and stands for 0.4 s with its
+		// overdrive_initiate animation, and nPlayer.StartOverdrive comes 0.3 s in. INFERRED: that the native
+		// server answered command 6 with this ability; the client sends the command bare (0x4e84f0) and
+		// predicts nothing for it.
+		const auto abilityId = utils::hash_id("Overdrive");
+		mLua->Trace(std::format("OVERDRIVE request player={} object={}", player->GetId(), hero->GetId()));
+		mOverdriveHeroes[player->GetId()] = hero->GetId();
+		if (!mLua->GetAbility(abilityId)) {
+			return StartOverdrive(player);
+		}
+		RakNet::CombatData cast {};
+		cast.abilityId = abilityId;
+		cast.abilityRank = 1;
+		cast.cursorPosition = hero->GetPosition();
+		cast.targetPosition = hero->GetPosition();
+		mHeroWalker->End(hero, "overdrive");
+		return UseAbility(hero, cast);
+	}
+
+	bool Instance::StartOverdrive(const PlayerPtr& player) {
+		const auto hero = OverdriveHero(player);
+		if (!player || !hero || hero->GetHealth() <= 0 || !player->StartOverdrive()) {
+			return false;
+		}
+
+		// modifier_overdrive.lua on the deployed hero: free casts, shorter cooldowns, half the damage taken,
+		// immunities, no swap. It ends by itself when the player's overdrive is over (its tick waits on
+		// IsOverdriveActive). INFERRED: the client's StartOverdrive (0x9c34e0) asks its deployed hero's
+		// modifiers for something after setting the flag; that this is the modifier's request was not read.
+		const uint32_t modifier = mLua ? RequestEngineModifier(*mLua, hero->GetId(), "OverdriveModifier") : 0;
+		mOverdriveModifiers[player->GetId()] = modifier;
+		ServerEvent started;
+		started.mServerEventDef = utils::hash_id("overdrive_start.ServerEventDef");
+		started.mObjectId = hero->GetId();
+		started.mPosition = hero->GetPosition();
+		SendServerEvent(started);
+		if (mLua) {
+			mLua->Trace(std::format("OVERDRIVE start player={} object={} modifier={}", player->GetId(), hero->GetId(), modifier));
+		}
+		return true;
+	}
+
+	void Instance::UpdateOverdrive(float seconds) {
+		for (const auto& [_, player] : mPlayers) {
+			if (!player || !player->IsOverdriveCharged()) {
+				continue;
+			}
+			const auto hero = OverdriveHero(player);
+			// A dead hero's overdrive is over (the modifier ends at its agent's death).
+			const bool heroGone = !hero || hero->GetHealth() <= 0;
+			const bool ended = heroGone ? player->EndOverdrive()
+				: player->TickOverdrive(seconds, hero->GetAttributeValue(AttributeType::OverdriveDuration));
+			if (!ended) {
+				continue;
+			}
+			// The modifier's own tick returns when IsOverdriveActive turns false, but only a modifier with the
+			// default deactivation ends with its tick here (ModifierSystem's EndsWithTick), and this one's is
+			// OnAgentDeath: the self-check found it, and its OverdriveBuildup 1.5, still on the hero. It is
+			// ended here. INFERRED: that the native engine ends it when its tick returns.
+			if (const auto it = mOverdriveModifiers.find(player->GetId()); it != mOverdriveModifiers.end()) {
+				if (mLua) {
+					EndEngineModifier(*mLua, it->second);
+				}
+				mOverdriveModifiers.erase(it);
+			}
+			if (hero) {
+				ServerEvent over;
+				over.mServerEventDef = utils::hash_id("overdrive_end.ServerEventDef");
+				over.mObjectId = hero->GetId();
+				over.mPosition = hero->GetPosition();
+				SendServerEvent(over);
+			}
+			if (mLua) {
+				mLua->Trace(std::format("OVERDRIVE end player={} cause={}", player->GetId(), heroGone ? "hero died" : "ran out"));
+			}
+		}
 	}
 
 	void Instance::OnHeroDeath(const ObjectPtr& hero) {
@@ -532,6 +1407,7 @@ namespace Game {
 		if (!object || !object->IsPlayerControlled()) {
 			return;
 		}
+		mHeroWalker->End(object, "undeploy");
 		object->SetVisible(false);
 		object->SetInSquadReserve(true);
 		StopPassive(object);

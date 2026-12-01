@@ -44,8 +44,12 @@ The rule is in `orbdrops.h`, with no Instance in it, and its doctests are in `te
 - **Lifetime**: a dropped orb lives 30 s (its noun's lifetime). Placed orbs (HealthOrbPlaced,
   ManaOrbPlaced) have none.
 
-Only the orb part of the drop is built. Catalysts, loot and DNA (bits 4, 8 and 0x10) keep the old
-stand-ins.
+With the default config only the orb part of the drop is built. Catalysts (crystals from
+crystaltuning), loot containers and DNA objects (bits 4, 8 and 0x10) are built behind `LOOT_DROPS`
+(off by default), with their pickups; see [loot.md](loot.md). With it off, a kill's DNA is collected at
+the kill (`LOOT_REWARDS`) and the catalysts keep the old stand-ins. An object marked by
+`nGameObject.MarkCantDropLoot` drops nothing at all on the client (0x9ce8d0, orbs included); the server
+skips its orbs only with `LOOT_DROPS` on, so the default orb drop stays as before.
 
 ## The tuning
 

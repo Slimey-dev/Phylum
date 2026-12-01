@@ -11,12 +11,17 @@
 #include "utils/functions.h"
 
 #include "game/instance.h"
+#include "game/herowalker.h"
+#include "game/heropositioncheck.h"
 #include "game/actionevents.h"
 #include "game/objectmanager.h"
+#include "game/markersetroll.h"
 #include "game/serverevent.h"
 #include "game/catalyst.h"
 #include "game/config.h"
 #include "game/directorstate.h"
+#include "game/gamemanager.h"
+#include "game/gameroster.h"
 
 #include <glm/gtx/euler_angles.hpp>
 
@@ -29,6 +34,8 @@
 #include <RakNetStatistics.h>
 
 #include <time.h>
+#include <chrono>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <algorithm>
@@ -155,8 +162,14 @@ namespace RakNet {
 		stop();
 	}
 
-	void Server::start(uint16_t port) {
-		mThread = std::thread([this, port] {
+	bool Server::start(uint16_t port) {
+		// GAME_START_CHECK: the thread tells this caller whether RakNet opened the port. Before, a failed
+		// Startup returned in silence (RakPeer's IsPortInUse pre-check prints only in _DEBUG builds), and the
+		// client then connected to whatever held the port: today, the last game's Instance.
+		const bool startCheck = Game::Config::GetBool(Game::ConfigKey::CONFIG_GAME_START_CHECK);
+		auto startup = std::make_shared<std::promise<bool>>();
+		auto started = startup->get_future();
+		mThread = std::thread([this, port, startCheck, startup] {
 			CrashReport::GuardThread();
 			// The game's rolls happen on this thread. Its own stream keeps one game from rolling the
 			// same crits, damage and catalysts as the game before it.
@@ -175,7 +188,21 @@ namespace RakNet {
 
 			auto socketDescriptor = SocketDescriptor(port, nullptr);
 			if (!mSelf->Startup(4, 10, &socketDescriptor, 1)) {
+				if (startCheck) {
+					// RakPeer::Startup also fails on a socket it cannot create or bind, or on its own 127.0.0.1
+					// send test, not only on a port in use: the line names both.
+					std::cout << "RakNet: Startup failed on UDP port " << port << " for game " << mGame.GetId()
+						<< " (the port is in use by another game or program, or a socket error). This game has no server and its client cannot join it."
+						<< std::endl;
+					RakNetworkFactory::DestroyRakPeerInterface(mSelf);
+					mSelf = nullptr;
+					startup->set_value(false);
+				}
 				return;
+			}
+			mServing = true;
+			if (startCheck) {
+				startup->set_value(true);
 			}
 			mSelf->SetOccasionalPing(true);
 			// mSelf->SetUnreliableTimeout(1000);
@@ -194,6 +221,9 @@ namespace RakNet {
 					run_one();
 				}
 				UpdatePendingBasicAttacks();
+				UpdateVotes(mGame.GetTime());
+				UpdateClose(utils::get_milliseconds());
+				mGame.RefreshProgressionAtLeave();
 				ReportNet();
 
 				if (mGame.Update()) {
@@ -211,19 +241,44 @@ namespace RakNet {
 				RakSleep(1);
 			}
 
+			// A game its last player left, removed while a between-levels countdown could still cash its
+			// client out (a sweep or a joinGame did not wait for it): the countdown's Cash Out now.
+			HandOverBeforeClose();
+			mServing = false;
+			// Blocks up to 300 ms so what is still queued (the cash-out block, the disconnection) goes out.
 			mSelf->Shutdown(300);
 			RakNetworkFactory::DestroyRakPeerInterface(mSelf);
 		});
+
+		if (!startCheck) {
+			return true;
+		}
+		// Startup binds a socket and starts RakNet's own thread: milliseconds.
+		if (started.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+			std::cout << "RakNet: Startup on UDP port " << port << " for game " << mGame.GetId() << " has not answered in 5 s; going on" << std::endl;
+			return true;
+		}
+		try {
+			return started.get();
+		} catch (const std::future_error&) {
+			return true;
+		}
 	}
 
 	void Server::stop() {
+		bool wasRunning = false;
 		{
 			std::lock_guard<std::mutex> lock(mMutex);
+			wasRunning = mRunning;
 			mRunning = false;
 		}
 
 		if (mThread.joinable()) {
+			// The loop's last turn (HandOverBeforeClose) runs on the game's thread before it ends.
 			mThread.join();
+		} else if (wasRunning && mOffline) {
+			// A check's offline server has no thread: the check's own thread is the game's.
+			HandOverBeforeClose();
 		}
 	}
 
@@ -267,6 +322,34 @@ namespace RakNet {
 	void Server::add_task(std::function<void(void)> task) {
 		std::lock_guard<std::mutex> lock(mTaskMutex);
 		mTasks.push(std::move(task));
+	}
+
+	void Server::RunTasksForCheck() {
+		std::queue<std::function<void(void)>> tasks;
+		{
+			std::lock_guard<std::mutex> lock(mTaskMutex);
+			std::swap(tasks, mTasks);
+		}
+		while (!tasks.empty()) {
+			tasks.front()();
+			tasks.pop();
+		}
+	}
+
+	void Server::HandleOfflinePacket(PacketID packet, const std::vector<uint8_t>& bytes) {
+		const auto client = GetClient(uint8_t { 0 });
+		if (!client || !mPacketObserver) {
+			return;
+		}
+		std::vector<unsigned char> data(bytes.begin(), bytes.end());
+		mInStream = BitStream(data.data(), static_cast<unsigned int>(data.size()), true);
+		switch (packet) {
+			case PacketID::PlayerStatusUpdate: OnPlayerStatusUpdate(client); break;
+			case PacketID::ChainPlayerMsgs: OnChainPlayerMsgs(client); break;
+			case PacketID::DebugPing: OnDebugPing(client); break;
+			default: break;
+		}
+		mInStream.Reset();
 	}
 
 	void Server::add_client_task(uint8_t id, PacketID packet) {
@@ -498,13 +581,101 @@ namespace RakNet {
 	}
 
 	void Server::RemoveClient(Packet* packet) {
-		if (const auto client = GetClient(packet)) {
-			mNetReport.Forget(client->GetId());
+		if (packet) {
+			RemoveClientAt(packet->systemAddress);
 		}
-		if (packet && mClients.erase(packet->systemAddress) > 0) {
+	}
+
+	void Server::RemoveClientAt(const SystemAddress& address) {
+		const auto it = mClients.find(address);
+		if (it != mClients.end() && it->second) {
+			const auto& client = it->second;
+			mNetReport.Forget(client->GetId());
+			// A vote left open by a client that dropped: its countdown goes with it, so a later connection
+			// given the same id does not inherit it.
+			mVoteTimers.erase(client->GetId());
+			mCashOutSent.erase(client->GetId());
+		}
+		if (mClients.erase(address) > 0) {
 			// For scripts/npc_sync.py, which ends a report here: the instance runs on with no one to send to.
 			mGame.GetLua().Trace(std::format("PLAYER left=1 clients={}", mClients.size()));
 		}
+	}
+
+	void Server::DisconnectOfflineForCheck() {
+		RemoveClientAt(SystemAddress());
+	}
+
+	void Server::RequestClose(uint64_t nowMs) {
+		// Only the Blaze/HTTP thread asks. The time first: the game thread reads the flag, then the time.
+		if (!mCloseRequested.load()) {
+			mCloseRequestedAt = nowMs;
+			mCloseRequested = true;
+		}
+	}
+
+	bool Server::HandOverCouldStillCome() const {
+		if (!VoteTimerActive(Game::VoteKind::BetweenLevels) || !mGame.ChainVoteTimeoutOn()) {
+			return false;
+		}
+		for (const auto& [id, timer] : mVoteTimers) {
+			if (!timer.IsRunning() || timer.GetKind() != Game::VoteKind::BetweenLevels) {
+				continue;
+			}
+			const auto client = GetClient(id);
+			if (!client || !VoteStillOpen(client, Game::VoteKind::BetweenLevels)) {
+				continue;
+			}
+			const auto& player = client->GetPlayer();
+			if (player && !mGame.GetRewardLedger().HandedOver(player->GetId())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	size_t Server::HandOverBeforeClose() {
+		// Only a game GameManager closes because its last player left (GAME_REMOVE_WHEN_EMPTY on): any other
+		// stop (the server's exit with a player in a game, a check's own game) is as before.
+		if (!mCloseRequested.load() || !HandOverCouldStillCome()) {
+			return 0;
+		}
+		std::vector<ClientPtr> due;
+		for (const auto& [id, timer] : mVoteTimers) {
+			if (!timer.IsRunning() || timer.GetKind() != Game::VoteKind::BetweenLevels) {
+				continue;
+			}
+			const auto client = GetClient(id);
+			if (!client || !VoteStillOpen(client, Game::VoteKind::BetweenLevels)) {
+				continue;
+			}
+			const auto& player = client->GetPlayer();
+			if (player && !mGame.GetRewardLedger().HandedOver(player->GetId())) {
+				due.push_back(client);
+			}
+		}
+		for (const auto& client : due) {
+			mGame.GetLua().Trace(std::format("VOTE close client={} action=cashout", client->GetId()));
+			std::cout << "GameManager: game " << mGame.GetId() << " goes before its vote countdown ended; client " << static_cast<uint32_t>(client->GetId())
+				<< " cashes out now, as at the countdown's end" << std::endl;
+			CashOut(client);
+		}
+		return due.size();
+	}
+
+	bool Server::UpdateClose(uint64_t nowMs) {
+		if (mCloseReported || !mCloseRequested.load()) {
+			return false;
+		}
+		const auto requestedAt = mCloseRequestedAt.load();
+		if (!Game::GameClose::Ready(true, requestedAt, nowMs, mClients.size(), HandOverCouldStillCome())) {
+			return false;
+		}
+		mCloseReported = true;
+		std::cout << "GameManager: game " << mGame.GetId() << " is done (" << (mClients.empty() ? "its client disconnected" : "the wait for its client is over")
+			<< ", " << (nowMs > requestedAt ? nowMs - requestedAt : 0) << " ms after its last player left)" << std::endl;
+		Game::GameManager::PostCloseReady(mGame.GetId());
+		return true;
 	}
 
 	ClientPtr Server::GetClient(Packet* packet) const {
@@ -533,9 +704,14 @@ namespace RakNet {
 		client->mPlayer = mGame.AddPlayer(user, client->mId);
 		mClients.emplace(SystemAddress(), client);
 		mPacketObserver = std::move(observer);
+		mOffline = true;
 	}
 
 	void Server::Send(BitStream& stream, const ClientPtr& client, PacketReliability reliability) {
+		if (mMuted) {
+			++mMutedPackets;
+			return;
+		}
 		if (mPacketObserver) {
 			stream.ResetReadPointer();
 
@@ -754,6 +930,82 @@ namespace RakNet {
 		HandleActionCommand(client, object, command, 0);
 	}
 
+	// The commands that carry a move part (ActionCommandMovementData).
+	static bool IsMoveType(ActionCommand type) {
+		return type == ActionCommand::Movement || type == ActionCommand::StopMovement || type == ActionCommand::Cancel;
+	}
+
+	void Server::OnHeroRequest(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t abilityId,
+		bool stale, bool released) {
+		const auto& player = client->GetPlayer();
+		uint32_t targetId = 0;
+		// The rank the client checks the range at (0x9de710 range[rank]). The command's rank field is not it:
+		// it is 0 in 1066 of the 1074 type 7 and 8 commands of play tests 5 and 6, and 0x4e54d0 refuses rank 0
+		// (-0x270a). So a hero ability is checked at the rank the server gave the client in the character data
+		// (Player::GetAbilityRank, all 1 today: player.cpp), and a squad ability, or a rank of 0 there, at rank
+		// 1. INFERRED: that the client checks at the character data's rank.
+		int32_t rank = 1;
+		bool interaction = false;
+		glm::vec3 point = command.data.position;
+		switch (command.data.type) {
+			case ActionCommand::UseCharacterAbility:
+				if (abilityId == 0 && player) {
+					abilityId = player->GetAbilityId(static_cast<uint8_t>(player->GetCurrentDeckIndex()), command.ability.index);
+				}
+				targetId = command.ability.targetId;
+				point = command.ability.targetPosition;
+				if (player) {
+					rank = std::max<int32_t>(1, static_cast<int32_t>(player->GetAbilityRank(static_cast<uint8_t>(player->GetCurrentDeckIndex()),
+						command.ability.index)));
+				}
+				break;
+
+			case ActionCommand::UseSquadAbility:
+				if (abilityId == 0 && player) {
+					abilityId = player->GetAbilityId(0xFF, command.ability.index);
+				}
+				targetId = command.ability.targetId;
+				point = command.ability.targetPosition;
+				break;
+
+			// Types 9 and 11: the client predicts them at rank 1, at the target object's position
+			// (0x4e5b90 cases 9 and 11).
+			case ActionCommand::CatalystPickup:
+				// The client predicts PickUpCrystal (0x4e5b90 case 9).
+				abilityId = utils::hash_id("PickUpCrystal");
+				targetId = command.catalyst.objectId;
+				interaction = true;
+				break;
+
+			case ActionCommand::UseInteractableObject:
+				// The object's own interactable ability (0x9d8a40).
+				targetId = command.value;
+				interaction = true;
+				abilityId = 0;
+				if (const auto target = mGame.GetObjectManager().Get(command.value); target && target->GetInteractableData()) {
+					abilityId = target->GetInteractableData()->GetAbility();
+				}
+				break;
+
+			default:
+				return;
+		}
+		if (interaction) {
+			if (const auto target = mGame.GetObjectManager().Get(targetId)) {
+				point = target->GetPosition();
+			}
+		}
+		const auto sync = command.data.unk[0];
+		if (released) {
+			mGame.GetHeroWalker().OnReleased(object, abilityId, rank, targetId, point, sync);
+			return;
+		}
+		// The server holds a request that comes while it counts the hero busy (AnswerAbilityRequest,
+		// AnswerSquadRequest), and the client predicts it only then: so does the walk (OnReleased).
+		const bool busy = Game::HeroAction::IsBusy(client->GetBusyWindow(), object->GetId(), utils::get_milliseconds());
+		mGame.GetHeroWalker().OnRequest(object, abilityId, rank, targetId, point, interaction, stale, command.data.position, busy, sync);
+	}
+
 	void Server::TraceAction(const std::string& line) {
 		mGame.GetLua().Trace("ACTION " + line);
 	}
@@ -812,8 +1064,12 @@ namespace RakNet {
 		if (ownHero) {
 			const auto lead = static_cast<int32_t>(command.data.inputSyncStamp - object->GetInputSyncStamp());
 			stale = lead < 0;
+			const auto drift = mGame.GetHeroPositionCheck().Judge(object, static_cast<uint32_t>(command.data.type),
+				IsMoveType(command.data.type) ? command.movement.unk2 : 0, command.data.position, stale);
+			// HERO_POSITION_ENFORCE (off by default): an impossible stamp is refused and the client snapped back.
+			stale = stale || mGame.GetHeroPositionCheck().Enforce(object, drift);
 			if (!stale) {
-				object->SetPositionSimulated(command.data.position);
+				mGame.GetHeroWalker().Rebase(object, command.data.position);
 			} else {
 				// The client learns the stamp only from field 2 of the ObjectUpdate that follows the raise
 				// (ObjectTeleport's 0x5392f0 does not set hero+0x58), sent once and unreliably: lost, every
@@ -825,6 +1081,17 @@ namespace RakNet {
 			}
 		}
 
+		// A request ends or keeps the hero's walk as the client's own prediction does when it sends it
+		// (0x4d5a90), before any answer, hold, refusal or duplicate drop here (HeroWalker, HERO_WALK). A copy
+		// of a request the server already accepted is predicted too: 0x4d5a90 predicts only a sync newer than
+		// the slot's gate byte, but the gate moves only when the type 1 reaches the client (0x4d64d0 case 1),
+		// and a copy that reaches the server after it sent the type 1 was sent before the client had it, so
+		// the client predicted it (unless its hero was busy). Not modelled: the gate byte itself, a sync
+		// older than it that the client refuses (0x4d5a90's 0x32 window).
+		if (ownHero) {
+			OnHeroRequest(client, object, command, abilityId, stale);
+		}
+
 		// A request sent again. The client's pursuit arrival (0x4d5f50) builds its retry with the pursuit
 		// slot's sync, target 0 and the flag byte 1 (0x4d53c0), and can send it a second time: its local
 		// range check for the retry (0x4e54d0 -> 0x9de710, against the stored point only) can put the same
@@ -834,8 +1101,9 @@ namespace RakNet {
 		// player's real next request answered "held dropped" for it (0x4dec70 clears it on the client), and
 		// it ran later as a second targetless swing that froze the hero (sync 151, 0.9 s, play test 5).
 		// So a retry is known by its sync: one the server accepted (type 1) is dropped unanswered. The type 1
-		// for it already cleared the client's pending and pursuit slots (0x4d64d0 case 1, any sync) and
-		// moved its gate byte past it, so no copy can be predicted again (0x4d5a90 refuses older syncs).
+		// for it clears the client's pending and pursuit slots (0x4d64d0 case 1, any sync) and moves its gate
+		// byte to the sync once it arrives; a copy the client sent before that was predicted on the client and
+		// is predicted here too (OnHeroRequest, above), only its answer is dropped.
 		// One that arrives for a live chase casts what the chase asked for: the client rebuilds the index as
 		// the first bar slot with the same id (0x4d50e0), so a squad slot comes back as a hero slot (7 -> 4)
 		// and a request made before the type 8 came takes its sync (case 8 does not compare it). One for a
@@ -843,8 +1111,8 @@ namespace RakNet {
 		// sync ends the client's pursuit. A copy of a request the server still holds (busy or cooldown, not
 		// answered yet) is dropped too: taken as new, it replaced the held one, whose type 2 ended the chase
 		// and the client's prediction, and the copy then ran with no target. The sync rules used here are
-		// confirmed in the client: 0x4d64d0 cases 1, 2 and 8, 0x4d5a90 (gate byte +0, result 3), 0x4d5f50,
-		// 0x4d53c0 and 0x4d50e0. The windows they are kept for are INFERRED (RequestSyncs).
+		// read from the client: 0x4d64d0 cases 1, 2 and 8, 0x4d5a90 (result 3), 0x4d5f50, 0x4d53c0 and
+		// 0x4d50e0. The windows they are kept for are INFERRED (RequestSyncs).
 		if ((command.data.type == ActionCommand::UseCharacterAbility || command.data.type == ActionCommand::UseSquadAbility) &&
 			Game::RequestSyncs::IsRetryShape(command.ability.targetId, command.ability.unk)) {
 			const auto sync = command.data.unk[0];
@@ -918,9 +1186,19 @@ namespace RakNet {
 				}
 
 				mGame.MoveObject(object, *locomotionData, Game::Instance::MoveOrigin::Player);
+				if (ownHero) {
+					if (locomotionData->GetGoalFlags() & 0x020) {
+						// A stop (0x020): MoveObject put the hero on the goal and ended its walk, but not the
+						// HeroWalkState Rebase kept going, which re-planned the old goal within 250 ms.
+						mGame.GetHeroWalker().End(object, "stopflag", object->GetPosition());
+					} else {
+						mGame.GetHeroWalker().Walk(object, command.movement.goalPosition, stale, command.data.position);
+					}
+				}
 
 				// A move ends a held attack, and a basic request still waiting is answered.
 				RejectPendingBasicAttack(client);
+				RejectPendingInteraction(client, "move");
 				// And the client's pursuit (0x4e5b90 case 3 clears its slot +0x84/+0x88). The chase is kept
 				// for a request the client still had queued and pursues after the move (CastPursuit::EndByMove;
 				// how long it is kept is INFERRED).
@@ -955,7 +1233,7 @@ namespace RakNet {
 				// charge) is stopped on its client as before: that client learns of it only this way. So is a
 				// jump the server gives it: cut short, Stop() makes it a teleport down to the ground, which
 				// every client needs (the clients play a jump on to its end).
-				const bool playersStop = ownHero && !locomotionData->IsWalkingTracked() && !locomotionData->IsJumping();
+				const bool playersStop = ownHero && !locomotionData->IsServerWalk() && !locomotionData->IsJumping();
 				if (playersStop && !stale) {
 					// Where the command says it stopped, not the server's guess along the walk (Stop() would
 					// take that from a walk under way).
@@ -976,8 +1254,13 @@ namespace RakNet {
 
 			// Switch hero
 			case ActionCommand::SwitchCharacter: {
+				// The client stops the commanding hero (0x4e5b90 case 5).
+				if (ownHero) {
+					mGame.GetHeroWalker().End(object, "swap", stale ? std::nullopt : std::optional<glm::vec3>(command.data.position));
+				}
 				RejectPendingBasicAttack(client);
 				RejectPendingBasicAttack(client, true);
+				RejectPendingInteraction(client, "swap");
 				// Refused where the client itself would refuse it (0x9c2b30).
 				mGame.RequestSwap(player, command.value);
 				break;
@@ -1041,7 +1324,19 @@ namespace RakNet {
 				// or switch's own).
 				const auto target = mGame.GetObjectManager().Get(command.value);
 				const auto* interactable = target ? target->GetInteractableData().get() : nullptr;
-				AnswerInteraction(client, object, command, command.value, interactable ? interactable->GetAbility() : 0);
+				const uint32_t predictedId = interactable ? interactable->GetAbility() : 0;
+				RejectPendingInteraction(client, "another touch");
+				if (!HoldInteraction(client, object, command, command.value, predictedId)) {
+					AnswerInteraction(client, object, command, command.value, predictedId);
+				}
+				break;
+			}
+
+			// The HUD's overdrive button (0x4e84f0 sends the command with one byte and no request).
+			case ActionCommand::Overdrive: {
+				if (ownHero) {
+					mGame.RequestOverdrive(player, object);
+				}
 				break;
 			}
 
@@ -1127,6 +1422,7 @@ namespace RakNet {
 				combatData.abilityId, combatData.targetId));
 			client->GetRequestSyncs().Record(command.data.unk[0], Game::RequestSyncs::Answer::Pursued, mGame.GetTime());
 			SendActionPursuit(client, command.data.unk[0], object->GetId());
+			mGame.GetHeroWalker().OnPursuit(object, combatData.abilityId, combatData.abilityRank, combatData.targetId, command.data.unk[0]);
 
 			// The hero walks to its target first, which is a new action too (0xa149c0).
 			if (auto events = mGame.GetActionEvents()) {
@@ -1255,6 +1551,8 @@ namespace RakNet {
 		reply.step = step.play.value_or(HeroAction::keepStep);
 		reply.userData = step.next;
 		SendActionAccepted(client, reply);
+		// Case 1 clears the client's in-range slot (+4) whatever the sync, so a later reply 8 re-aims nothing.
+		mGame.GetHeroWalker().OnAnswer(object->GetId(), reply.sync, true);
 		// A copy of this request is dropped (HandleActionCommand), and the client's pursuit ends with any
 		// type 1 (0x4d64d0 case 1 clears +0x34 whatever the sync), so the server's chase does too.
 		client->GetRequestSyncs().Record(reply.sync, Game::RequestSyncs::Answer::Accepted, mGame.GetTime());
@@ -1289,6 +1587,8 @@ namespace RakNet {
 	void Server::RejectRequest(const ClientPtr& client, uint8_t sequence, uint32_t objectId, const std::string& cause) {
 		TraceAction(std::format("reply=2 object={} sync={} userData=-1 cause={}", objectId, sequence, cause));
 		SendActionReject(client, sequence, objectId);
+		// Case 2 clears the client's in-range slot (+4) when the sync is its own.
+		mGame.GetHeroWalker().OnAnswer(objectId, sequence, false);
 		// A type 2 with the chase's sync ends the client's pursuit (0x4d64d0 case 2).
 		mGame.ForgetChase(objectId, sequence);
 	}
@@ -1375,6 +1675,11 @@ namespace RakNet {
 		// A retry that is refused again keeps the first request's expiry.
 		const auto [command, expiresAt, abilityId] = *pending;
 		client->SetPendingBasicAttack(std::nullopt, squad);
+		// The client predicts a request it held once its hero is free, or (a cooldown) plays the cast this
+		// answer starts: its walk goes on, ends or pursues now (INFERRED timing, HeroWalker::OnReleased).
+		if (deployed ? object == deployed : object->IsPlayerControlled()) {
+			OnHeroRequest(client, object, command, abilityId, false, true);
+		}
 		if (squad) {
 			AnswerSquadRequest(client, object, command, abilityId, expiresAt);
 		} else {
@@ -1423,7 +1728,79 @@ namespace RakNet {
 			if (AnswerPendingIfReady(client, false) && !client->GetPendingBasicAttack()) {
 				AnswerPendingIfReady(client, true);
 			}
+			UpdatePendingInteraction(client);
 		}
+	}
+
+	namespace {
+		// Metres past the obelisk ability's range a touch still runs at once (CastPursuit::slack). The client
+		// stops its own walk at 0.9 of the range.
+		constexpr float interactSlack = Game::CastPursuit::slack;
+		// How long a touch waits for its hero. The client counts its hero busy for 3 s at most while it has
+		// no answer (0x4de940), so the answer comes before that wherever the hero is.
+		constexpr uint64_t interactHoldMs = 2800;
+
+		// The gap between a hero's and an obelisk's edges, less the ability's range: above 0 is out of reach.
+		float InteractionShortfall(const Game::ObjectPtr& hero, const Game::ObjectPtr& target, float range) {
+			return glm::distance(hero->GetPosition(), target->GetPosition()) - hero->GetFootprintRadius() -
+				target->GetFootprintRadius() - range - interactSlack;
+		}
+	}
+
+	bool Server::HoldInteraction(const ClientPtr& client, const Game::ObjectPtr& object, const ActionCommandData& command, uint32_t targetId,
+		uint32_t predictedId) {
+		// The obelisks' abilities are shouldPursue with a range of 1 to 1.5 m: the client sends the touch
+		// when the obelisk is clicked and walks its hero there by itself. Answered at once, the server cast
+		// the ability from wherever the hero stood, so an obelisk opened from across the room (play test
+		// 2026-11-30, touches from 10 and 15 m). The answer now waits for the server's own walk of the hero.
+		// INFERRED: the native reply for a touch out of range (a type 8, as for an attack) was not found.
+		if (!Game::Config::GetBool(Game::CONFIG_INTERACT_REACH) || !object) {
+			return false;
+		}
+		const auto abilityId = mGame.GetInteractionAbility(object, targetId);
+		const auto ability = abilityId ? mGame.GetLua().GetAbility(abilityId) : nullptr;
+		const auto target = mGame.GetObjectManager().Get(targetId);
+		if (!ability || !target || !ability->ShouldPursue()) {
+			return false;
+		}
+		const float shortfall = InteractionShortfall(object, target, ability->GetRange(1));
+		if (shortfall <= 0) {
+			return false;
+		}
+		TraceAction(std::format("held object={} sync={} touch={} cause=reach short={:.1f}", object->GetId(), command.data.unk[0], targetId, shortfall));
+		client->mPendingInteraction = PendingInteraction { command, targetId, predictedId, mGame.GetTime() + interactHoldMs };
+		return true;
+	}
+
+	void Server::UpdatePendingInteraction(const ClientPtr& client) {
+		if (!client->mPendingInteraction) {
+			return;
+		}
+		const auto pending = *client->mPendingInteraction;
+		const auto& player = client->GetPlayer();
+		const auto deployed = player ? player->GetDeployedCharacterObject() : nullptr;
+		const auto object = mGame.GetObjectManager().Get(pending.command.data.objectId);
+		const auto target = mGame.GetObjectManager().Get(pending.targetId);
+		const auto abilityId = object ? mGame.GetInteractionAbility(object, pending.targetId) : 0;
+		const auto ability = abilityId ? mGame.GetLua().GetAbility(abilityId) : nullptr;
+		if (!player || !object || !target || !ability || (deployed && deployed != object) || object->IsInSquadReserve()) {
+			RejectPendingInteraction(client, "touch gone");
+			return;
+		}
+		if (InteractionShortfall(object, target, ability->GetRange(1)) > 0 && mGame.GetTime() < pending.answerAt) {
+			return;
+		}
+		client->mPendingInteraction.reset();
+		AnswerInteraction(client, object, pending.command, pending.targetId, pending.predictedId);
+	}
+
+	void Server::RejectPendingInteraction(const ClientPtr& client, const std::string& cause) {
+		if (!client->mPendingInteraction) {
+			return;
+		}
+		const auto pending = *client->mPendingInteraction;
+		client->mPendingInteraction.reset();
+		RejectRequest(client, pending.command.data.unk[0], pending.command.data.objectId, cause);
 	}
 
 	void Server::OnChainPlayerMsgs(const ClientPtr& client) {
@@ -1440,15 +1817,7 @@ namespace RakNet {
 					SendChainVoteMessages(client, value);
 					SendChainVoteMessages(client, 1);
 				} else if (value == 2) {
-					// Cashout
-					SendChainVoteMessages(client, value);
-					if (Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
-						// 0xA9 2 takes the client to the cash-out state (0x449210). Its data goes when it
-						// asks (subtype 4), or else when it answers this DebugPing from there.
-						client->SetGameState(GameState::ChainCashOut);
-						mCashOutSent.erase(client->GetId());
-						SendDebugPing(client);
-					}
+					CashOut(client);
 				} else if (value == 4 && Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
 					OnCashOutRequest(client);
 				}
@@ -1467,6 +1836,39 @@ namespace RakNet {
 				uint32_t squadId;
 				Read<uint32_t>(mInStream, squadId);
 
+				// After a won level this is Continue (the same 6 bytes as Deploy, 0x527bf0): the next chain
+				// level in this game (docs/campaign.md). Refused (CHAIN_CONTINUE off, no next level, a cap the
+				// client would not allow), the client is not left waiting: it cashes out.
+				// A second Deploy or Continue once the level is loading or played (a resend): the first one
+				// is being served, and a second SetSquad would rebuild the heroes during the load. One in the
+				// cash-out or Game Over (a Continue clicked as the countdown cashed out) has no level to go
+				// to: PreDungeon cannot follow those states, and SetSquad would rebuild heroes in a dead world.
+				const auto deployState = client->GetGameState();
+				if (deployState == GameState::PreDungeon || deployState == GameState::Dungeon || deployState == GameState::ChainCashOut ||
+					deployState == GameState::GameOver) {
+					mGame.GetLua().Trace(std::format("LEVEL deploy ignored client={} squad={} state={}", client->GetId(), squadId,
+						static_cast<uint32_t>(client->GetGameState())));
+					break;
+				}
+				if (client->GetGameState() == GameState::ChainVoting && mGame.GetChainData().IsCompleted()) {
+					// What PrepareGameStart needs, checked before level 1 is torn down: without it the client
+					// would wait on the loading screen for a GamePrepareForStart that never comes.
+					const auto& user = client->GetUser();
+					if (!client->GetPlayer() || !user || !user->GetSquadById(squadId)) {
+						mGame.GetLua().Trace(std::format("LEVEL continue refused client={} squad={} player={} user={} reason=no-squad",
+							client->GetId(), squadId, client->GetPlayer() != nullptr, user != nullptr));
+						CashOut(client);
+						break;
+					}
+					// INFERRED (a Phylum choice): a refused Continue cashes out rather than leave the client
+					// on its loading screen.
+					if (!mGame.BeginNextLevel()) {
+						mGame.GetLua().Trace(std::format("LEVEL continue refused client={} squad={}", client->GetId(), squadId));
+						CashOut(client);
+						break;
+					}
+					mGame.GetLua().Trace(std::format("LEVEL continue client={} squad={}", client->GetId(), squadId));
+				}
 				PrepareGameStart(client, unknown, squadId);
 				break;
 			}
@@ -1681,6 +2083,8 @@ namespace RakNet {
 
 		auto& gameStateData = client->GetGameStateData();
 		gameStateData.state = static_cast<uint32_t>(GameState::PreDungeon);
+		// The vote is over: its countdown with it.
+		mVoteTimers.erase(client->GetId());
 
 		player->SetSquad(squad);
 
@@ -2549,7 +2953,9 @@ namespace RakNet {
 
 			Write<uint32_t>(outStream, chainData.GetLevel()); // level file
 			Write<uint32_t>(outStream, chainData.GetMarkerSet()); // markerset file? (sub_AEAAE0?) // chainData.GetMarkerSet()
-			Write<uint32_t>(outStream, 1); // before this updates its set to 8... unknown use. (argC in sub_9C2590, arg8 in sub_9DB650) 0b1011
+			// The mask the client's variant roll tests each markerset's conditions against (0x9d6340's fourth
+			// argument); the server's own copy of the roll uses the same constant (game/markersetroll.h).
+			Write<uint32_t>(outStream, Game::variantMarkersetMask);
 			// 0bABCD | 1 bit per player?
 
 			// level index? must be (>= 0 && <= 72)
@@ -2649,6 +3055,10 @@ namespace RakNet {
 			case 0: {
 				// No fucking clue what data this is...
 				auto& data = mGame.GetChainData();
+				// The client's layout with CHAIN_CONTINUE on (game/chainvote.h), else the bytes always sent.
+				data.SetClientLayout(mGame.ChainContinueOn());
+				// The vote before a run sends the level's own VO (PRE_RUN_VOTE_FROM_LEVEL, docs/campaign.md).
+				data.SetLevelVoiceOver(mGame.PreRunVoteFromLevelOn());
 				// data.mPlayerAsset = 0x0000000A;
 
 				// data.mEnemyNouns[1] = utils::hash_id("nct_lieu_su_stealther.noun");
@@ -2659,18 +3069,22 @@ namespace RakNet {
 			}
 
 			case 1: {
-				// The vote's countdown (0x449290 -> 0x527950). With the level's end on it counts down from
-				// the first time it is asked for, so asking again does not restart it. INFERRED: 30 s, as
-				// before; what the original allowed, and what happened when it ran out, is not known, and
-				// nothing happens then.
-				constexpr uint64_t voteMilliseconds = 30'000;
-				float secondsUntilDeployment = voteMilliseconds / 1000.f;
+				// The vote's countdown (0x449290 -> 0x527950), the server's (game/votetimer.h): started the
+				// first time it is asked for, so asking again does not restart it, and resent by UpdateVotes.
+				// 30 s before a run, CHAIN_VOTE_SECONDS after a won level (INFERRED: 150, ChainLevels' unkFloat).
+				float secondsUntilDeployment = mGame.PreRunVoteSeconds();
 				if (Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
 					const auto now = mGame.GetTime();
-					if (mVoteDeadlineMs == 0 || now > mVoteDeadlineMs + voteMilliseconds) {
-						mVoteDeadlineMs = now + voteMilliseconds;
+					auto& timer = mVoteTimers[client->GetId()];
+					// As before: a countdown over for more than its own length starts again when asked for.
+					const bool stale = timer.IsRunning() && now > timer.GetEndMs() + timer.GetLengthMs();
+					if (!timer.IsRunning() || stale) {
+						const bool between = mGame.GetChainData().IsCompleted();
+						// With CHAIN_CONTINUE off the vote after a win counts 30 s, as it always did.
+						timer.Start(now, between ? Game::VoteKind::BetweenLevels : Game::VoteKind::PreRun,
+							between && mGame.ChainContinueOn() ? mGame.ChainVoteSeconds() : mGame.PreRunVoteSeconds());
 					}
-					secondsUntilDeployment = now >= mVoteDeadlineMs ? 0.f : (mVoteDeadlineMs - now) / 1000.f;
+					secondsUntilDeployment = timer.RemainingSeconds(now);
 				}
 
 				Write<float>(outStream, secondsUntilDeployment);
@@ -2686,6 +3100,117 @@ namespace RakNet {
 		}
 
 		Send(outStream, client, StateReliability);
+	}
+
+	void Server::CashOut(const ClientPtr& client) {
+		mVoteTimers.erase(client->GetId());
+		// Only the vote after a won level hands the chain's rewards over: a Cash Out [02] anywhere else (a
+		// stray or early one in the Dungeon or at the vote before a run) still takes the client to the
+		// cash-out screen, as base4 did, but must not use up the chain's one hand-over.
+		const auto stateBefore = client->GetGameState();
+		const bool atWonVote = stateBefore == GameState::ChainVoting && mGame.GetChainData().IsCompleted();
+		SendChainVoteMessages(client, 2);
+		if (Game::Config::GetBool(Game::ConfigKey::CONFIG_LEVEL_END)) {
+			// 0xA9 2 takes the client to the cash-out state (0x449210). Its data goes when it
+			// asks (subtype 4), or else when it answers this DebugPing from there.
+			client->SetGameState(GameState::ChainCashOut);
+			mCashOutSent.erase(client->GetId());
+			// The chain's rewards go to its account (docs/loot.md), whether the player clicked Cash Out,
+			// the between-levels countdown ran out or a Continue was refused (docs/campaign.md). A second
+			// hand-over in the same chain gives nothing (RewardLedger).
+			if (atWonVote) {
+				mGame.HandOverRewards(client->GetPlayer());
+			} else {
+				mGame.GetLua().Trace(std::format("LOOT hand-over client={} skipped=not at the vote after a win state={}", client->GetId(),
+					static_cast<uint32_t>(stateBefore)));
+			}
+			SendDebugPing(client);
+		}
+	}
+
+	void Server::EndLevel() {
+		for (const auto& [_, client] : mClients) {
+			client->mPendingBasicAttack.reset();
+			client->mPendingSquadRequest.reset();
+			client->mPendingInteraction.reset();
+			client->mBusyWindow.reset();
+			client->mRequestSyncs = Game::RequestSyncs {};
+		}
+		mCashOutSent.clear();
+		mVoteTimers.clear();
+	}
+
+	bool Server::VoteTimerActive(Game::VoteKind kind) const {
+		return kind == Game::VoteKind::BetweenLevels ? mGame.ChainContinueOn() : mGame.ChainDeployTimeoutOn();
+	}
+
+	bool Server::VoteStillOpen(const ClientPtr& client, Game::VoteKind kind) const {
+		if (!client) {
+			return false;
+		}
+		const auto state = client->GetGameState();
+		const bool completed = mGame.GetChainData().IsCompleted();
+		if (kind == Game::VoteKind::BetweenLevels) {
+			// LevelComplete puts the client in ChainVoting (instancelevel.cpp).
+			return state == GameState::ChainVoting && completed;
+		}
+		// The pre-run vote: the client has asked for the vote data (the timer exists) and not deployed.
+		// INFERRED that it does not tell the server when it leaves the planet screen for the ship, so a
+		// player who backs out is still counted as voting (CHAIN_DEPLOY_TIMEOUT is off by default).
+		return (state == GameState::Spaceship || state == GameState::ChainVoting) && !completed;
+	}
+
+	void Server::UpdateVotes(uint64_t nowMs) {
+		std::vector<uint8_t> due;
+		std::vector<std::pair<uint8_t, Game::VoteTimeout>> ended;
+		for (auto& [id, timer] : mVoteTimers) {
+			if (!timer.IsRunning() || !VoteTimerActive(timer.GetKind())) {
+				continue;
+			}
+			if (timer.ResendDue(nowMs)) {
+				due.push_back(id);
+			}
+			const auto action = timer.Expired(nowMs, mGame.ChainVoteTimeoutOn(), mGame.ChainDeployTimeoutOn());
+			if (action != Game::VoteTimeout::None) {
+				ended.emplace_back(id, action);
+			}
+		}
+		for (const auto id : due) {
+			const auto client = GetClient(id);
+			const auto it = mVoteTimers.find(id);
+			if (client && it != mVoteTimers.end() && VoteStillOpen(client, it->second.GetKind())) {
+				SendChainVoteMessages(client, 1);
+			}
+		}
+		for (const auto& [id, action] : ended) {
+			const auto client = GetClient(id);
+			const auto kind = action == Game::VoteTimeout::CashOut ? Game::VoteKind::BetweenLevels : Game::VoteKind::PreRun;
+			if (!VoteStillOpen(client, kind)) {
+				continue;
+			}
+			mGame.GetLua().Trace(std::format("VOTE timeout client={} action={}", id, action == Game::VoteTimeout::CashOut ? "cashout" : "deploy"));
+			if (action == Game::VoteTimeout::CashOut) {
+				CashOut(client);
+			} else if (const auto& user = client->GetUser()) {
+				// The squad the vote showed as selected: the account's default PvE squad, else the first.
+				auto squad = user->GetSquadById(user->get_account().defaultDeckPveId);
+				if (!squad && !user->GetSquads().empty()) {
+					squad = user->GetSquads().front();
+				}
+				if (squad) {
+					PrepareGameStart(client, 1, squad->GetId());
+				}
+			}
+		}
+	}
+
+	size_t Server::SetMutedForLevelChange(bool muted) {
+		mMuted = muted;
+		const auto held = mMutedPackets;
+		if (!muted) {
+			mMutedPackets = 0;
+		}
+		return held;
 	}
 
 	void Server::OnCashOutRequest(const ClientPtr& client) {

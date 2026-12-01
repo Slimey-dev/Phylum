@@ -16,6 +16,8 @@
 #define SOL_PRINT_ERRORS 1
 #include <sol/sol.hpp>
 
+#include "luaevents.h"
+
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
@@ -248,6 +250,15 @@ namespace Game {
 			uint64_t GetDeathTimerEndMs(uint32_t id) const;
 
 			LuaThread* SpawnThread();
+
+			// AddEvent's callbacks (game/luaevents.h), held on the game thread by {generation, id}.
+			struct EventCall {
+				sol::protected_function callback;
+				std::vector<sol::object> args;
+			};
+			LuaEventTable<EventCall>& GetEvents() { return mEvents; }
+			// A queued AddEvent's server task: runs its callback once, if it is still this state's.
+			void FireEvent(uint64_t generation, uint32_t id);
 			LuaThread* SpawnThreadFor(const ObjectPtr& object);
 			void RenewThread(LuaThread* thread);
 			LuaThread* GetThread(lua_State* L) const;
@@ -336,6 +347,8 @@ namespace Game {
 			uint64_t mNextThreadTicket = 1;
 
 			std::vector<LuaThread*> mThreadPool;
+			// Before the state: a member of Lua goes before LuaBase's mState, and ~Lua clears it first anyway.
+			LuaEventTable<EventCall> mEvents;
 	};
 
 	// Coroutine
@@ -397,6 +410,12 @@ namespace Game {
 			bool FinishOnDeath() const;
 			bool HasGlobalCooldown() const;
 			bool ShouldPursue() const;
+			// allowsMovement (definition +0x5c; nAllowsMovement Never 0, Always 1, OnConsole 2): 1 lets its
+			// caster's walk go on when the client predicts the cast in range (0x4d5a90). Read by HeroWalker.
+			int AllowsMovement() const;
+			// faceTargetOnCreate (definition +0x15c, default true): in range, the client turns its hero to the
+			// target point first, which replaces its walk with a stop (0x4d5a90 -> 0xa15610). Read by HeroWalker.
+			bool FaceTargetOnCreate() const;
 			// A channelled ability's minimumChannelTimeMs (definition +0x154 and +0x158): how long after its
 			// start the client counts its hero free again (HeroAction::FreeAt). None when it is not channelled.
 			std::optional<uint32_t> GetMinimumChannelMs() const;
@@ -445,6 +464,8 @@ namespace Game {
 			bool mFinishOnDeath { false };
 			bool mHasGlobalCooldown { false };
 			bool mShouldPursue { false };
+			int mAllowsMovement { 0 };
+			bool mFaceTargetOnCreate { true };
 			bool mChannelled { false };
 			uint32_t mMinimumChannelMs { 1500 };
 

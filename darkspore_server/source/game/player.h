@@ -7,6 +7,7 @@
 #include "character.h"
 #include "catalyst.h"
 #include "noun.h"
+#include "overdrive.h"
 
 #include <tuple>
 #include <utility>
@@ -106,7 +107,37 @@ namespace Game {
 			bool HasBeatenLevel(uint32_t levelIndex) const;
 			// The account's chain progression (LabsPlayer field 17); set by hand only by the self-check.
 			void SetChainProgression(uint32_t progression);
+			// The level is over and its world goes (a chain move): the hero objects are dropped (they die with
+			// their ObjectManager) and the status is 0. The catalysts stay: they persist through a chain
+			// (tip 0x0b4c36f9). The new heroes come from the squad the Continue names (SetSquad).
+			void EndLevel();
+			uint32_t GetChainProgression() const { return mChainProgression; }
+			// Catalysts. The lock is LabsPlayer field 20, mbLockedCrystals (client player +0x136d), which
+			// nPlayer.UnlockCrystals clears (0xa051e0, the 1-3 tutorial job). INFERRED: an account that has
+			// not beaten 1-3 starts locked (CATALYST_GATE; ABILITY_UNLOCKS false opens it for everyone).
+			void ResetCrystalLock();
+			void UnlockCrystals();
+			bool AreCrystalsUnlocked() const { return !mbLockedCrystals; }
+			// How many of the nine slots this account has (its unlock_catalysts, 1 to 9): a pickup fills
+			// the first free one of those.
+			uint32_t GetCatalystSlotCount() const { return mCatalystSlots; }
 
+			// Overdrive (game/overdrive.h, OVERDRIVE). The meter, the running flag and the lock go to the
+			// client as LabsPlayer fields 10, 11 and 19 whenever they change.
+			// The level's start: 20 on the meter, locked until 2-1 is beaten.
+			void ResetOverdrive();
+			// nPlayer.UnlockOverdrive (the 2-1 tutorial job, 0xa051be): unlocked, with a full meter.
+			void UnlockOverdrive();
+			bool IsOverdriveUnlocked() const { return !mOverdrive.locked; }
+			bool CanUseOverdrive() const;
+			bool AddOverdriveKill(float buildup);
+			bool StartOverdrive();
+			// True when it has just run out.
+			bool TickOverdrive(float seconds, float duration);
+			bool EndOverdrive();
+			const OverdriveMeter& GetOverdrive() const { return mOverdrive; }
+
+			// Overdrive is running (mbIsCharged, IsOverdriveActive 0x9c2a20).
 			bool IsOverdriveCharged() const;
 
 			void Setup();
@@ -162,6 +193,9 @@ namespace Game {
 			uint32_t mCurrentCreatureId = 0;
 			uint32_t mAvatarLevel = 0;
 			uint32_t mChainProgression = 0;
+			uint32_t mCatalystSlots = 9;
+			OverdriveMeter mOverdrive;
+			void SyncOverdrive();
 			// LabsPlayer field 21, client player + 0x1370: how many abilities are unlocked. The name is
 			// the client's own (its reflection's "mLockedAbilityMin"); it is compared signed.
 			int32_t mLockedAbilityMin = 0;

@@ -3,6 +3,7 @@
 #include "walktimer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -85,6 +86,37 @@ namespace Game {
 		return plan;
 	}
 
+	std::optional<glm::vec3> LandOnMesh(const NavMesh* mesh, uint32_t layer, const glm::vec3& start, const glm::vec3& target) {
+		if (!HasMesh(mesh)) {
+			return target;
+		}
+		// 0xa15240: a test at the target, then one every landingStep back toward the start for as long as
+		// the next step is still short of it, so the last 0.2 m before the start is never tried. Counted in
+		// whole steps, so a huge distance cannot stall a float counter (INFERRED cap: no shipped jump comes
+		// near landingMaxSteps * landingStep).
+		const float length = Sideways(start, target);
+		for (int step = 0; step < landingMaxSteps; ++step) {
+			const float back = static_cast<float>(step) * landingStep;
+			if (step > 0 && !(back + landingStep < length)) {
+				break;
+			}
+			const auto point = length > 0 ? target + (start - target) * (back / length) : target;
+			if (const auto spot = mesh->Locate(point, layer, landingReach)) {
+				// The spot on the mesh the test found is the landing (0xa15240 copies the test's output point
+				// to the land point, +0x1b8), across the ground. INFERRED, a deliberate deviation: 0xa15240 copies
+				// the output point's height too, but the height here stays the stepped point's, because the mesh
+				// lies about 0.4 m above the ground the stamps report (as PlanWalk keeps it). Also a deviation:
+				// 0xa15240 steps along the 3D direction and length, this across the ground (the ends are both
+				// taken on the ground, so the two differ only on slopes).
+				return glm::vec3(spot->position.x, spot->position.y, point.z);
+			}
+			if (length <= 0) {
+				break;
+			}
+		}
+		return std::nullopt;
+	}
+
 	std::optional<glm::vec3> ClosestPosition(const NavMesh* mesh, uint32_t layer, const glm::vec3& point) {
 		if (!HasMesh(mesh)) {
 			return std::nullopt;
@@ -121,6 +153,22 @@ namespace Game {
 			return point;
 		}
 		return walk.point;
+	}
+
+	float DistanceToObstacle(const NavMesh* mesh, uint32_t layer, const glm::vec3& agent, const glm::vec3& direction) {
+		const float length = glm::length(direction);
+		// Not a number either: nothing to cast along.
+		if (!(length > 0.f) || !std::isfinite(length)) {
+			return 0.f;
+		}
+		if (!HasMesh(mesh)) {
+			return obstacleReach;
+		}
+		const auto walk = mesh->WalkLine(agent, agent + direction / length * obstacleReach, layer);
+		if (walk.polygon == NavMesh::noPolygon || walk.reachedEnd) {
+			return obstacleReach;
+		}
+		return glm::distance(agent, walk.point);
 	}
 
 	float WalkingDistance(const NavMesh* mesh, uint32_t layer, const glm::vec3& agent, const glm::vec3& point) {

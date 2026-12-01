@@ -19,6 +19,10 @@ list), `aibrain.h` (stimuli and the tree's choice) and `aitargeting.h` (the perc
 | Mob (NPC that is not a hero's summon) | `TickWithoutGambits`: the first-aggro cast at the first player in aggro range, then facing it | The brain below |
 | Hero summon (`IsHeroSummon`) | `Think`: gambits at the nearest hostile in aggro range | Same |
 
+`AI_MOBS` is read once into function-local statics (aicontrol.cpp `RunsGambits`, object.cpp), so a
+self-check with AI on needs its own process with `AI_MOBS` true in its config.xml (the campaign track's
+`PHYLUM_CHECK_SUITE=campaign` folder); `AI::BrainTicksForCheck` counts mob brain runs.
+
 `RunsGambits` (aicontrol.cpp) is still the gate, and `AI::UsesBrain` is `RunsGambits` and not a
 summon. Summons keep their nearest-hostile targeting, which was tuned against Sage's saplings and
 Tork's pets. In the client they had a threat list too, so moving them onto `AggroList` is open

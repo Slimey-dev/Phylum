@@ -2,50 +2,14 @@
 // Include
 #include "types.h"
 #include "utils/functions.h"
+#include "game/chainlevels.h"
+#include "game/chainvote.h"
+
+#include <iostream>
 
 #include <numbers>
 
-// Campaign level order
-constexpr std::array<std::string_view, 25> levelNames {
-	// tutorial
-	"Darkspore_Tutorial_cryos_1_v2",
 
-	// 1-1 to 1-4
-	"zelems_1",
-	"zelems_3",
-	"nocturna_4",
-	"nocturna_1",
-
-	// 2-1 to 2-4
-	"verdanth_1",
-	"verdanth_3",
-	"zelems_2",
-	"zelems_4",
-
-	// 3-1 to 3-4
-	"cryos_4",
-	"cryos_3",
-	"verdanth_2",
-	"verdanth_4",
-
-	// 4-1 to 4-4
-	"infinity_2",
-	"infinity_3",
-	"cryos_1",
-	"cryos_2",
-
-	// 5-1 to 5-4
-	"nocturna_3",
-	"nocturna_2",
-	"infinity_1",
-	"infinity_4",
-
-	// 6-1 to 6-4
-	"scaldron_1",
-	"scaldron_2",
-	"scaldron_3",
-	"scaldron_4"
-};
 
 // RakNet
 namespace RakNet {
@@ -1057,7 +1021,9 @@ namespace RakNet {
 	}
 
 	std::string_view ChainVoteData::GetName() const {
-		return levelNames[mLevelIndex];
+		// The game's chain table (game/chainlevels.h). An index it does not know has no name; the setters
+		// below never store one.
+		return Game::ChainLevels::Game().LevelName(mLevelIndex);
 	}
 
 	uint32_t ChainVoteData::GetLevel() const {
@@ -1083,21 +1049,42 @@ namespace RakNet {
 	}
 
 	void ChainVoteData::SetLevelByIndex(uint32_t index) {
-		if (index < levelNames.size()) {
-			mLevelIndex = index;
-			mLevel = utils::hash_id(GetName().data() + std::string(".Level"));
+		const auto& chain = Game::ChainLevels::Game();
+		if (!chain.Find(index)) {
+			const auto clamped = static_cast<uint32_t>(chain.Count());
+			std::cout << "ChainVoteData: level index " << index << " is not in the chain table, using " << clamped << std::endl;
+			index = clamped;
 		}
+		mLevelIndex = index;
+		mLevel = utils::hash_id(std::string(GetName()) + ".Level");
 	}
 
 	void ChainVoteData::SetLevelInstance(uint32_t index) {
+		const auto& chain = Game::ChainLevels::Game();
+		if (!chain.Find(index)) {
+			std::cout << "ChainVoteData: level index " << index << " is not in the chain table, kept " << mLevelIndex << std::endl;
+			return;
+		}
 		mLevelIndex = index;
 	}
 
+	void ChainVoteData::SetMarkersetSeed(uint32_t index, uint32_t seed) {
+		mMarkersetSeed = seed;
+		mMarkersetSeedIndex = index;
+	}
+
 	uint32_t ChainVoteData::GetMarkerSet() const {
+		if (mMarkersetSeed != 0 && mMarkersetSeedIndex == mLevelIndex) {
+			return mMarkersetSeed;
+		}
+
 		std::string markerSet = "levelshop";
 		markerSet = "ai_1";
 
-		std::string levelName = GetName().data();
+		// Not a markerset: GamePrepareForStart's second field seeds the client's variant-markerset roll
+		// (0x9bdbb0 stores it at sim+0x7490, 0x9d6720 -> 0x9d6340 seeds its generator with it), so the hash
+		// of a name no file has is only a fixed seed per level (docs/campaign.md).
+		std::string levelName(GetName());
 		levelName += "_" + markerSet + ".Markerset";
 		return utils::hash_id(levelName);
 	}
@@ -1150,7 +1137,116 @@ namespace RakNet {
 		mHasLevelResults = true;
 	}
 
+	void ChainVoteData::SetNextLevel(uint32_t index, uint32_t levelId, const std::array<uint32_t, 6>& enemyNouns,
+		const std::array<uint32_t, 2>& preload, uint32_t chainCap) {
+		mNextIndex = index;
+		mNextLevel = levelId;
+		mNextEnemyNouns = enemyNouns;
+		mNextLevelNouns = preload;
+		mChainCap = chainCap;
+	}
+
+	void ChainVoteData::ClearNextLevel() {
+		mNextIndex = 0;
+		mNextLevel = 0;
+		mNextEnemyNouns = {};
+		mNextLevelNouns = {};
+		mChainCap = 0;
+	}
+
+	uint32_t ChainVoteData::GetLevelNoun(uint32_t index) const {
+		return index < mLevelNouns.size() ? mLevelNouns[index] : 0;
+	}
+
+	void ChainVoteData::SetLevelNounId(uint32_t noun, uint32_t index) {
+		if (index < mLevelNouns.size()) {
+			mLevelNouns[index] = noun;
+		}
+	}
+
+	void ChainVoteData::ClearLevelResults() {
+		mChainSummary = {};
+		mHasLevelResults = false;
+	}
+
+	uint32_t ChainVoteData::VoiceOverOf(uint32_t index) {
+		const auto* entry = Game::ChainLevels::Game().Find(index);
+		return entry && !entry->unk5.empty() ? utils::hash_id(entry->unk5) : 0;
+	}
+
+	std::array<uint8_t, 0x151> ChainVoteData::ClientLayoutBytes() const {
+		Game::ChainVoteFields fields;
+		// Phylum always sent these at 0x3D/0x41 and 0xDD/0xE1, which the vote's handlers do not read.
+		fields.unreadCamera = utils::hash_id("fmv_02_zelems.vp6");
+		fields.unreadCameraOverride = utils::hash_id("fmv_03_nocturna.vp6");
+		// Overwritten by subtype 1, which follows at once.
+		fields.seconds = 30 * 60 * 1000.f;
+		fields.starLevel = mStarLevel;
+		fields.won = mProgression;
+		fields.finishedLevel = mLevel;
+
+		if (mCompletedLevel) {
+			// After a won level: the next level (0x00/0x04, its nouns, its VO), the cap, and the finished
+			// level's results. With no next level prepared everything next is 0 and the cap 0: Cash Out.
+			fields.nextLevel = mNextLevel;
+			fields.nextIndex = mNextIndex;
+			fields.enemyNouns = mNextEnemyNouns;
+			fields.preload = mNextLevelNouns;
+			fields.voiceOver = mNextIndex ? VoiceOverOf(mNextIndex) : 0;
+			fields.chainCap = mChainCap;
+			fields.resultsIndex = mLevelIndex;
+			for (uint32_t i = 0; i < 4; ++i) {
+				// The DNA collected and XP added (LOOT_REWARDS, SetRewards); without them the INFERRED
+				// placeholders Phylum always sent.
+				fields.dna[i] = mHasRewards ? mRewardDna[i] : 30 + i * 30;
+				fields.xp[i] = mHasRewards ? mRewardXp[i] : 40 + i * 40;
+				auto& row = fields.rows[i];
+				row.playerIndex = static_cast<uint8_t>(i);
+				if (mHasLevelResults) {
+					const auto& result = mChainSummary[i];
+					row.kills = result.kills;
+					row.unknown = result.unk;
+					row.damageDealt = result.damageDealt;
+					row.damageTaken = result.damageTaken;
+					row.healingDone = result.healingDone;
+					row.healingReceived = result.healingReceived;
+				} else {
+					row.kills = 10 + i * 10;
+					row.unknown = 5;
+					row.damageDealt = 15;
+					row.damageTaken = 10;
+					row.healingDone = 25;
+					row.healingReceived = 5;
+				}
+			}
+		} else {
+			// Before a run: the level itself, cap 0 as always (the first planet only deploys).
+			fields.nextLevel = mLevel;
+			fields.nextIndex = mLevelIndex;
+			fields.enemyNouns = mEnemyNouns;
+			fields.preload = mLevelNouns;
+			fields.voiceOver = VoiceOverOf(mLevelIndex);
+		}
+		return Game::WriteChainVote(fields);
+	}
+
+	void ChainVoteData::SetRewards(const std::array<uint32_t, 4>& dna, const std::array<uint32_t, 4>& xp) {
+		mRewardDna = dna;
+		mRewardXp = xp;
+		mHasRewards = true;
+	}
+
 	void ChainVoteData::WriteTo(RakNet::BitStream& stream) const {
+		// The client layout only after a won level. The vote before a run keeps base4's bytes even with
+		// the key on (its nouns are the level's data either way): that screen worked in every play test,
+		// and no goal needs it changed. ClientLayoutBytes' pre-run branch is what it would send instead.
+		if (mClientLayout && mCompletedLevel) {
+			const auto bytes = ClientLayoutBytes();
+			stream.Write(reinterpret_cast<const char*>(bytes.data()), static_cast<unsigned int>(bytes.size()));
+			return;
+		}
+
+		// CHAIN_CONTINUE off: the bytes Phylum always sent (base4), unchanged.
 		// This data is set directly into the state machine?
 
 		/*
@@ -1216,7 +1312,9 @@ namespace RakNet {
 		Write<uint32_t>(stream, utils::hash_id("fmv_02_zelems.vp6")); // some value
 
 		stream.SetWriteOffset(writeOffset + bytes_to_bits(0x45));
-		Write<uint32_t>(stream, utils::hash_id("vo_ship_flow_reinfect_zelems")); // voiceover clip
+		// The VO clip: before a run with PRE_RUN_VOTE_FROM_LEVEL the level's own (none for 1-1 and 1-2);
+		// else 2-3's reinfect_zelems line, as Phylum always sent it.
+		Write<uint32_t>(stream, mLevelVoiceOver && !mCompletedLevel ? VoiceOverOf(mLevelIndex) : utils::hash_id("vo_ship_flow_reinfect_zelems"));
 		Write<uint32_t>(stream, 0); // tests against "mCompletedLevel" for something, but this is not a boolean.
 
 		if (mCompletedLevel) {
@@ -1224,14 +1322,12 @@ namespace RakNet {
 			Write<uint32_t>(stream, 0);
 			Write<uint32_t>(stream, mLevelIndex);
 
-			// DNA
+			// DNA collected (telemetry LABS_DNA_AWARDED, the panel's dnaCollected), then XP added (xpad).
 			for (int i = 0; i < 4; ++i) {
-				Write<uint32_t>(stream, 30 + i * 30);
+				Write<uint32_t>(stream, mHasRewards ? mRewardDna[i] : 30 + i * 30);
 			}
-
-			// ?
 			for (int i = 0; i < 4; ++i) {
-				Write<uint32_t>(stream, 40 + i * 40);
+				Write<uint32_t>(stream, mHasRewards ? mRewardXp[i] : 40 + i * 40);
 			}
 			if (mHasLevelResults) {
 				// 0x19 bytes per player from 0x75: the player index, kills, an unknown u32, damage dealt,

@@ -2,6 +2,7 @@
 // Include
 #include "scriptcheck.h"
 
+#include "campaigncheck.h"
 #include "gamemanager.h"
 #include "heroabilitysweep.h"
 #include "instance.h"
@@ -9,8 +10,10 @@
 #include "modifiercheck.h"
 #include "projectileflightcheck.h"
 
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <string>
 
 // Game
 namespace Game {
@@ -53,6 +56,20 @@ namespace Game {
 				function object:SetStealthType() end
 				function object:SetAttributeSnapshot() end
 				function object:AddEffect() return 1 end
+				-- Methods the real object has and scripts reach through the adapters (a stand-in without
+				-- them failed 21 abilities here that run in play, ZelemBasicRanged_Blink among them).
+				function object:RemoveEffect() end
+				function object:UseAbility() return true end
+				function object:MirrorBaseAttributes() end
+				-- Three numbers, as the real one: the identity orientation's right is +x.
+				function object:GetRightDirection() return 1, 0, 0 end
+				function object:SetBodyCollidable() end
+				-- And the ones nGameObject's forwarders call by name (GetManaPoints, GetIsStealthed, ...).
+				function object:GetMana() return 100 end
+				function object:GetMaxMana() return 100 end
+				function object:SetMana() end
+				function object:IsStealthed() return false end
+				function object:Kill() end
 				function object:GetTeam() return team end
 				function object:GetHealth() return 100 end
 				function object:GetMaxHealth() return 100 end
@@ -64,6 +81,7 @@ namespace Game {
 				function object:GetBodyRadius() return 1 end
 				function object:GetModifiedMovementSpeed() return 10 end
 				function object:GetWalkDistanceLeft() return 0 end
+				function object:GetWalkVelocity() return { x = 0, y = 0, z = 0 } end
 				function object:GetCurrentSpeed() return 10 end
 				function object:IsCombatant() return true end
 				function object:IsJumping() return false end
@@ -161,6 +179,8 @@ namespace Game {
 			nLocomotion.IsPositionReachable = function() return true end
 			nLocomotion.IsPositionReachableExact = function() return true end
 			nLocomotion.FindBallRollPosition = function(_, x, y, z) return true, x, y, z end
+			-- An open field: nothing in the way within the cast's reach.
+			nLocomotion.DistanceToObstacle = function() return 1000 end
 			nLocomotion.FindRandomPositionFromPoint = function(x, y, z) return x, y, z end
 			nLocomotion.GetClosestSpawnPosition = function(_, x, y, z) return x, y, z end
 			nMathUtil.CircleIntersectsArc = function() return true end
@@ -169,6 +189,9 @@ namespace Game {
 			nThread.WaitUntilTime = countEngineCall
 			nThread.WaitForXSeconds = countEngineCall
 			nThread.WaitForJumpComplete = countEngineCall
+			-- The walk at a target ends within reach, and the one to a point where it was sent.
+			nThread.MoveTowardObject = function() countEngineCall() return true end
+			nThread.MoveTowardPoint = countEngineCall
 
 			-- Scripts run the launch as a thread. Here it runs at once, inside the ability.
 			nThread.Create = function(_, callback, ...)
@@ -273,6 +296,19 @@ namespace Game {
 	void ScriptCheck::WriteReport(const std::filesystem::path& reportPath) {
 		std::ofstream report(reportPath);
 
+		// PHYLUM_CHECK_SUITE (check runs only): "campaign" or "levels" runs only the campaign checks of
+		// that suite (game/campaigncheck.h), each in its own instance, so a run in another folder (AI_MOBS
+		// on, or one level after another) cannot change the main run's verdicts. Unset or "all": every check.
+		const char* suiteValue = std::getenv("PHYLUM_CHECK_SUITE");
+		const std::string suite = suiteValue && *suiteValue ? suiteValue : "all";
+		if (suite == "campaign" || suite == "levels") {
+			auto* consoleBuffer = std::cout.rdbuf(report.rdbuf());
+			std::ofstream modifierReport("script-modifier.txt");
+			CampaignCheck::Run(modifierReport, suite);
+			std::cout.rdbuf(consoleBuffer);
+			return;
+		}
+
 		// The check has its own file, so a run never mixes with what a live server logged.
 		constexpr const char* gapLogPath = "script-check-missing.txt";
 		std::filesystem::remove(gapLogPath);
@@ -304,6 +340,12 @@ namespace Game {
 				sol::error err = result;
 				std::cout << "Script check failed: " << err.what() << std::endl;
 			}
+		}
+
+		// After every other check, so their draws and objects stay as they were; each has its own instance.
+		{
+			std::ofstream modifierReport("script-modifier.txt", std::ios::app);
+			CampaignCheck::Run(modifierReport, suite);
 		}
 
 		std::cout.rdbuf(consoleBuffer);

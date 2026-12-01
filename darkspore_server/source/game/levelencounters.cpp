@@ -4,6 +4,7 @@
 #include "aggrolist.h"
 #include "aicontrol.h"
 #include "captainaffixes.h"
+#include "config.h"
 #include "directortuning.h"
 #include "directorspawner.h"
 #include "enginemodifier.h"
@@ -19,6 +20,7 @@
 #include "utils/functions.h"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <iostream>
 
@@ -36,10 +38,14 @@ namespace Game {
 		constexpr const char* hordeTriggerEnter = "HordeTrigger_OnEnterPlayer"; // 0x9facb0, a stub in the client
 		constexpr const char* spawnBoss = "DirectorTrigger_SpawnBoss"; // 0x9facf0, a stub in the client
 		constexpr const char* gateEnter = "HordeGateTeleporter_OnEnter"; // 0xa1cb20 -> 0xa1c670(0x1968eb10, 1)
+		// The client's does nothing in client mode (0x9bcf80, simulator +0x1b); the server's requests the tunnel modifier.
+		constexpr const char* tunnelEnter = "TunnelTeleporter_OnEnter"; // 0xa1c820
 
 		// The modifier a gate requests on whatever enters it (GUID 0x1968eb10,
 		// Modifiers/modifier_horde_gate_teleporter.lua).
 		constexpr const char* gateModifier = "HordeGateTeleporter";
+		// The one a tunnel requests (GUID 0x591ef6f8, Modifiers/modifier_tunnel_teleporter.lua).
+		constexpr const char* tunnelModifier = "TunnelTeleporterModifier";
 
 		// The graphics states the door callbacks set (0xa648d0 for a door without an interactable).
 		constexpr const char* doorOpened = "door opened";
@@ -99,6 +105,17 @@ namespace Game {
 			}
 			if (ListensFor(*marker, activateGate) && marker->GetTeleporterData()) {
 				mGates[id] = Gate { id, marker->GetTeleporterData()->GetDestinationId(), 0 };
+			}
+			// A tunnel (TunnelTeleporter): a teleporter whose trigger is made with the level (deferTriggerCreation
+			// false, unlike a gate's) and whose native callback is the tunnel's. 1-3 has four in its design set.
+			if (const auto& teleporter = marker->GetTeleporterData(); teleporter && teleporter->GetTriggerVolumeData() &&
+				!teleporter->DeferTriggerCreation() && Is(teleporter->GetTriggerVolumeData()->GetOnEnter(), tunnelEnter) &&
+				!mTunnels.contains(id) && Config::GetBool(ConfigKey::CONFIG_LEVEL_TUNNELS)) {
+				const auto spec = SpecFor(*marker, *teleporter->GetTriggerVolumeData());
+				const uint32_t handle = mTriggers.Add(spec);
+				mTunnels[id] = Tunnel { id, teleporter->GetDestinationId(), handle };
+				mGame.GetLua().Trace(std::format("TUNNEL marker={} markerset={} trigger={} to={} activation={} once={}", id, name, handle,
+					teleporter->GetDestinationId(), static_cast<uint32_t>(spec.activation), spec.onceOnly));
 			}
 
 			// A plain trigger zone (triggerComponent), such as 1-1's tutorial unlock. Made whether the
@@ -205,6 +222,10 @@ namespace Game {
 		return mDirectorState;
 	}
 
+	void LevelEncounters::RearmTrigger(uint32_t handle) {
+		mTriggers.Rearm(handle);
+	}
+
 	const LevelTriggers& LevelEncounters::GetTriggers() const {
 		return mTriggers;
 	}
@@ -228,7 +249,101 @@ namespace Game {
 		return mDoors;
 	}
 
-	std::optional<bool> LevelEncounters::CallNative(const std::string& name, uint32_t handle, uint32_t objectId) {
+	std::vector<GroundBox> LevelEncounters::GetClosedDoorBoxes() const {
+		std::vector<GroundBox> boxes;
+		for (const auto& [_, objectId] : mDoors) {
+			const auto object = mGame.GetObjectManager().Get(objectId);
+			if (!object || !object->HasCollision() || !object->GetNoun() || !object->GetNoun()->GetSPBoundingBox()) {
+				continue;
+			}
+			const auto& [low, high] = *object->GetNoun()->GetSPBoundingBox();
+			const float scale = object->GetScale() > 0 ? object->GetScale() : 1.f;
+			const auto& q = object->GetOrientation();
+			const float yaw = std::atan2(2.f * (q.w * q.z + q.x * q.y), 1.f - 2.f * (q.y * q.y + q.z * q.z));
+			const float c = std::cos(yaw);
+			const float s = std::sin(yaw);
+			// The box's own centre, turned with the door (the door noun's box is centred, but not every one is).
+			const glm::vec2 middle = (glm::vec2(low.x, low.y) + glm::vec2(high.x, high.y)) * 0.5f * scale;
+			GroundBox box;
+			box.centre = object->GetPosition() + glm::vec3(middle.x * c - middle.y * s, middle.x * s + middle.y * c, 0.f);
+			box.halfExtents = (glm::vec2(high.x, high.y) - glm::vec2(low.x, low.y)) * 0.5f * scale;
+			box.yaw = yaw;
+			boxes.push_back(box);
+		}
+		return boxes;
+	}
+
+	LevelEncounters::Summary LevelEncounters::Summarize() const {
+		Summary summary;
+		for (const auto& [marker, encounter] : mEncounters) {
+			if (encounter.isBoss) {
+				++summary.bosses;
+				summary.bossMarker = marker;
+				summary.bossLeader = encounter.leaderNoun;
+				summary.bossStarted = encounter.state && encounter.state->IsStarted();
+			} else {
+				++summary.hordes;
+				summary.hordeMarkers.push_back(marker);
+			}
+		}
+		summary.gates = mGates.size();
+		for (const auto& [marker, _] : mTunnels) {
+			summary.tunnelMarkers.push_back(marker);
+		}
+		summary.zones = mZones.size();
+		summary.doors = mDoors.size();
+		return summary;
+	}
+
+	LevelEncounters::Parts LevelEncounters::CountParts(uint32_t encounterMarker) const {
+		Parts parts;
+		const auto scope = mScopes.find(encounterMarker);
+		if (scope == mScopes.end()) {
+			return parts;
+		}
+		const auto inScope = [this, &scope](uint32_t markerId) {
+			const auto it = mScopes.find(markerId);
+			return it != mScopes.end() && it->second == scope->second;
+		};
+
+		const uint32_t closed = utils::hash_id(doorClosed);
+		const uint32_t opened = utils::hash_id(doorOpened);
+		for (const auto& [markerId, objectId] : mDoors) {
+			if (!inScope(markerId)) {
+				continue;
+			}
+			++parts.doors;
+			if (const auto door = mGame.GetObjectManager().Get(objectId)) {
+				parts.doorsClosed += door->HasCollision() && door->GetGraphicsState() == closed ? 1 : 0;
+				parts.doorsOpened += !door->HasCollision() && door->GetGraphicsState() == opened ? 1 : 0;
+			}
+		}
+		for (const auto& [markerId, gate] : mGates) {
+			if (inScope(markerId)) {
+				++parts.gates;
+				parts.gatesOn += gate.trigger != 0 ? 1 : 0;
+			}
+		}
+		for (const auto& [markerId, marker] : mMarkers) {
+			parts.spawners += inScope(markerId) && marker && ListensFor(*marker, registerSpawner) ? 1 : 0;
+		}
+		return parts;
+	}
+
+	std::optional<LevelEncounters::TunnelEnds> LevelEncounters::GetTunnel(uint32_t markerId) const {
+		const auto tunnel = mTunnels.find(markerId);
+		if (tunnel == mTunnels.end()) {
+			return std::nullopt;
+		}
+		const auto from = mMarkers.find(tunnel->second.markerId);
+		const auto to = mMarkers.find(tunnel->second.destinationId);
+		if (from == mMarkers.end() || to == mMarkers.end() || !from->second || !to->second) {
+			return std::nullopt;
+		}
+		return TunnelEnds { tunnel->second.trigger, from->second->GetPosition(), to->second->GetPosition() };
+	}
+
+std::optional<bool> LevelEncounters::CallNative(const std::string& name, uint32_t handle, uint32_t objectId) {
 		const auto* spec = mTriggers.Get(handle);
 		if (!spec) {
 			return std::nullopt;
@@ -246,6 +361,10 @@ namespace Game {
 
 		if (Is(name, gateEnter)) {
 			return TeleportThroughGate(handle, objectId);
+		}
+
+		if (Is(name, tunnelEnter)) {
+			return EnterTunnel(handle, objectId);
 		}
 
 		ReportOnce("LEVELTRIGGER no native callback " + name);
@@ -285,9 +404,14 @@ namespace Game {
 
 		lua.Trace(std::format("LEVELTRIGGER lua={} trigger={} object={}", name, handle, objectId));
 		// As a script volume's callback (ScriptTriggerVolumes): on a thread of its own, so it may
-		// wait. Its answer comes too late to count, and the tutorial scripts give none.
+		// wait. Its answer comes too late to count, and the tutorial scripts give none, so a job that
+		// was started counts as the trigger's fire: a once-only zone runs its job once. Read from the
+		// client (0xa15fb0), only a true answer spends the trigger, and the server did the same until
+		// the play test of 2026-11-30: swapping heroes inside 1-1's unlock zone (each swap is a new
+		// object entering) ran nTutorial_RandomUnlock three times in ten seconds and opened every squad
+		// ability half a level early. INFERRED that the native server did not do that.
 		lua.CallCoroutine<void>(nullptr, value.as<sol::function>(), handle, objectId);
-		return false;
+		return true;
 	}
 
 	void LevelEncounters::Raise(const std::string& scope, const std::string& event, uint32_t sourceMarker) {
@@ -386,6 +510,35 @@ namespace Game {
 		return true;
 	}
 
+	bool LevelEncounters::EnterTunnel(uint32_t handle, uint32_t objectId) {
+		const auto* spec = mTriggers.Get(handle);
+		const auto tunnel = spec ? mTunnels.find(spec->ownerId) : mTunnels.end();
+		const auto object = mGame.GetObjectManager().Get(objectId);
+		// 0xa1c864 / 0xa1c871: a player's object only (0x9e4970, then 0x9e4ac0; INFERRED that the second is a
+		// player's too). A mob in the box is not taken.
+		if (tunnel == mTunnels.end() || !object || !object->IsPlayerControlled()) {
+			return false;
+		}
+		const auto from = mMarkers.find(tunnel->second.markerId);
+		const auto to = mMarkers.find(tunnel->second.destinationId);
+		if (from == mMarkers.end() || to == mMarkers.end() || !from->second || !to->second) {
+			ReportOnce(std::format("TUNNEL marker={} has no destination marker {}", tunnel->first, tunnel->second.destinationId));
+			return false;
+		}
+
+		// 0xa1c8c1-0xa1c98b: the far end's x, y, z, the tunnel's own, then the facing of each (the object's
+		// rotation about z, +0x30, in degrees, times 2 pi / 360). The script walks the hero to the tunnel, 6 m on
+		// along its facing, teleports it to the far end and walks it 6 m out along that end's facing.
+		const glm::vec3& at = from->second->GetPosition();
+		const glm::vec3& out = to->second->GetPosition();
+		const std::vector<float> properties { out.x, out.y, out.z, at.x, at.y, at.z, glm::radians(from->second->GetRotation().z),
+			glm::radians(to->second->GetRotation().z) };
+		const uint32_t id = RequestEngineModifier(mGame.GetLua(), objectId, tunnelModifier, 1, properties);
+		mGame.GetLua().Trace(std::format("TUNNEL marker={} object={} to={:.1f},{:.1f},{:.1f} modifier={}", tunnel->first, objectId, out.x, out.y,
+			out.z, id));
+		return id != 0;
+	}
+
 	bool LevelEncounters::StartEncounter(Encounter& encounter) {
 		auto& state = *encounter.state;
 		if (state.IsStarted()) {
@@ -406,6 +559,16 @@ namespace Game {
 			encounter.leaderNoun = bossLevel ? pickBoss() : pickCaptain();
 			if (encounter.leaderNoun == 0) {
 				encounter.leaderNoun = bossLevel ? pickCaptain() : pickBoss();
+			}
+			// The prepared leader wins, so the leader spawned is the one the vote preloaded (0x501b80 empties
+			// the client's preload set at the last level's end). INFERRED: that the client would mishandle
+			// a leader it did not preload is not shown; the override only keeps the two equal.
+			if (mDirector.preparedLeader != 0 && mDirector.preparedLeader != encounter.leaderNoun) {
+				const auto rolled = NounDatabase::Instance().Get(encounter.leaderNoun);
+				const auto prepared = NounDatabase::Instance().Get(mDirector.preparedLeader);
+				mGame.GetLua().Trace(std::format("HORDE leader override rolled={} prepared={}", rolled ? rolled->GetName() : "-",
+					prepared ? prepared->GetName() : "-"));
+				encounter.leaderNoun = mDirector.preparedLeader;
 			}
 
 			const auto noun = NounDatabase::Instance().Get(encounter.leaderNoun);

@@ -13,6 +13,9 @@
 #include "sporenet/user.h"
 #include "sporenet/creature.h"
 #include "sporenet/vendor.h"
+#include "sporenet/storagefile.h"
+
+#include "game/gamemanager.h"
 
 #include "utils/functions.h"
 #include "utils/json.h"
@@ -249,6 +252,15 @@ auto parse_cookies(HTTP::Request& request) {
 
 // Game
 namespace Game {
+	namespace {
+		// What Cash Outs handed over goes to the account before the web API answers (docs/loot.md).
+		void CommitRewards(const SporeNet::UserPtr& user, const char* where) {
+			if (user && Config::GetBool(CONFIG_SAVE_REWARDS)) {
+				user->CommitRewards(true, where);
+			}
+		}
+	}
+
 	constexpr std::string_view skipLauncherScript = R"(
 <!DOCTYPE html PUBLIC "-//IETF//DTD HTML 2.0//EN">
 <html>
@@ -772,7 +784,9 @@ namespace Game {
 			// TODO: Unlocking everything from start to test; remove that in the future
 			SporeNet::Account& account = user->get_account();
 			account.tutorialCompleted = false;
-			account.chainProgression = 24;
+			// The MapRoom offers min(chain_progression + 1, 72) (0x5177ac), so 0 starts a new account at 1-1;
+			// 24 started it at 7-1. The tutorial stays skipped (new_player_progress below).
+			account.chainProgression = 0;
 			account.creatureRewards = 100;
 			account.currentGameId = 1;
 			account.currentPlaygroupId = 1;
@@ -1049,6 +1063,7 @@ namespace Game {
 		auto [document, docResponse] = create_xml_response();
 
 		const auto& user = session.get_user();
+		CommitRewards(user, "getPartList");
 		add_common_keys(docResponse, user != nullptr);
 
 		if (user) {
@@ -1102,7 +1117,7 @@ namespace Game {
 						part.SetIsFlair(false);
 						part.SetLevel(5);
 						part.SetMarketStatus(1);
-						part.SetRarity(SporeNet::PartRarity::Rare);
+						part.SetRarity(SporeNet::StoredPartRarity::Uncommon); // stored 2, as before the rename
 						part.SetStatus(0);
 						part.SetUsage(1);
 						part.SetCreationDate(utils::get_unix_time());
@@ -1160,15 +1175,16 @@ namespace Game {
 		auto partIds = utils::explode_string(request.uri.parameter("part_id"), ',');
 		auto statuses = utils::explode_string(request.uri.parameter("status"), ',');
 
-		size_t len = std::min<size_t>(partIds.size(), statuses.size());
-		if (len > 0) {
-			auto& parts = user->get_parts();
-			for (size_t i = 0; i < len; ++i) {
-				auto partIndex = utils::to_number<uint32_t>(partIds[i]);
-				auto status = utils::to_number<uint8_t>(statuses[i]);
-				parts.data()[partIndex].SetStatus(status);
-			}
+		// The ids are getPartList's 1-based positions; an unknown one is skipped (it used to index the
+		// vector one past, without a bound).
+		std::vector<uint32_t> ids;
+		std::vector<uint8_t> values;
+		const size_t len = std::min<size_t>(partIds.size(), statuses.size());
+		for (size_t i = 0; i < len; ++i) {
+			ids.push_back(utils::to_number<uint32_t>(partIds[i]));
+			values.push_back(utils::to_number<uint8_t>(statuses[i]));
 		}
+		user->get_parts().SetStatuses(ids, values);
 
 		empty_xml_response(response);
 	}
@@ -1421,6 +1437,7 @@ namespace Game {
 			// Send some error?
 			return;
 		}
+		CommitRewards(user, "getAccount");
 
 		const auto& request = session.get_request();
 		const auto& account = user->get_account();
@@ -1504,7 +1521,10 @@ namespace Game {
 
 	void API::game_account_logout(HTTP::Session& session, HTTP::Response& response) {
 		const auto& user = session.get_user();
+		CommitRewards(user, "logout");
 		if (user) {
+			// GAME_REMOVE_WHEN_EMPTY: a game the user is still in goes once its client is done.
+			GameManager::LeaveAllGames(user, "logout");
 			user->Logout();
 		}
 	}
@@ -1695,6 +1715,7 @@ namespace Game {
 	}
 
 	void API::game_game_exitGame(HTTP::Session& session, HTTP::Response& response) {
+		CommitRewards(session.get_user(), "exitGame");
 		auto [document, docResponse] = create_xml_response();
 		add_common_keys(docResponse);
 

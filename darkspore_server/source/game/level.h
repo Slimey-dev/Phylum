@@ -272,6 +272,9 @@ namespace Game {
 	class Markerset {
 		public:
 			bool Load(const std::string& difficultyName, const std::string& markersetAsset);
+			// Whether Load found and read the file. A level keeps an empty markerset for a name whose file
+			// is missing (as it always did); this tells the two apart.
+			bool IsLoaded() const { return mLoaded; }
 
 			void Read(pugi::xml_node node);
 
@@ -290,6 +293,7 @@ namespace Game {
 			std::string mGroup;
 
 			float mWeight = 1;
+			bool mLoaded = false;
 
 			friend class Level;
 	};
@@ -361,6 +365,11 @@ namespace Game {
 		public:
 			Level();
 			~Level();
+			// Declared, so a commit moves a prepared level instead of copying every markerset.
+			Level(const Level&) = default;
+			Level(Level&&) noexcept = default;
+			Level& operator=(const Level&) = default;
+			Level& operator=(Level&&) noexcept = default;
 
 			bool Load(const std::string& difficultyName, const std::string& levelName);
 

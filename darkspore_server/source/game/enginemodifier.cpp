@@ -26,6 +26,19 @@ namespace Game {
 		return result.get<uint32_t>();
 	}
 
+	void EndEngineModifier(Lua& lua, uint32_t modifierId) {
+		if (modifierId == 0) {
+			return;
+		}
+		sol::state_view state(lua.GetState());
+		sol::protected_function end = state["nModifier"]["MarkForDelete"];
+		sol::protected_function_result result = end(modifierId);
+		if (!result.valid()) {
+			sol::error error = result;
+			lua.Trace("ERROR engine-modifier end id=" + std::to_string(modifierId) + " " + error.what());
+		}
+	}
+
 	uint32_t RequestEngineModifier(Lua& lua, uint32_t agentId, std::string_view modifierName, int32_t rank, const std::vector<float>& properties) {
 		// Modifiers are registered by the hash of their name (nModifier.RegisterModifier, nUtil.SPID).
 		return RequestEngineModifier(lua, agentId, utils::hash_id(std::string(modifierName)), rank, properties);

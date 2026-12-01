@@ -688,6 +688,9 @@ namespace Game {
 			static std::tuple<glm::vec3, float> GetExtents(PresetExtents preset);
 
 			const BoundingBox& GetBoundingBox() const;
+			// cSPBoundingBox (min, max), when the noun has one: the box the level editor gives the object (a
+			// horde door's 13 x 2.3 slab, whose model is a builtins!sphere). HeroWalker's closed doors.
+			const std::optional<std::pair<glm::vec3, glm::vec3>>& GetSPBoundingBox() const;
 
 			const std::unique_ptr<DoorData>& GetDoorData() const;
 			const std::unique_ptr<SwitchData>& GetSwitchData() const;
@@ -712,6 +715,8 @@ namespace Game {
 
 			bool HasLocomotion() const;
 			bool IsCreature() const;
+			// hasCombatantComponent: a creature has one, and so has a destructible machine.
+			bool HasCombatantComponent() const { return mHasCombatantComponent; }
 			bool IsPlayer() const;
 
 			const std::optional<NounInteractable>& GetInteractable() const { return mInteractable; }
@@ -720,11 +725,16 @@ namespace Game {
 			// Seconds the object lives (the dropped orbs' 30), 0 for no limit.
 			float GetLifetime() const { return mLifetime; }
 
+			// SharedComponentData/defaultGfxState's name, or empty.
+			const std::string& GetDefaultGfxState() const { return mDefaultGfxState; }
+
 		private:
 			BoundingBox mBoundingBox;
+			std::optional<std::pair<glm::vec3, glm::vec3>> mSPBoundingBox;
 
 			std::optional<NounInteractable> mInteractable;
 			std::optional<NounTriggerBox> mTriggerBox;
+			std::string mDefaultGfxState;
 			float mLifetime = 0.f;
 
 			std::unique_ptr<DoorData> mDoorData;
@@ -754,6 +764,7 @@ namespace Game {
 			bool mIsFlora = false;
 			bool mIsMineral = false;
 			bool mIsCreature = false;
+			bool mHasCombatantComponent = false;
 			bool mIsPlayer = false;
 			bool mIsSpawned = false;
 

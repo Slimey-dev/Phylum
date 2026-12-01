@@ -8,6 +8,7 @@
 
 #include "blaze/client.h"
 #include "blaze/functions.h"
+#include "game/gamemanager.h"
 #include "utils/functions.h"
 
 #include <iostream>
@@ -644,6 +645,15 @@ namespace Blaze {
 			return;
 		}
 
+		// GAME_REMOVE_WHEN_EMPTY: the user leaves every game it is still in (a client that crashed or was
+		// closed in a game never sent removePlayer, and RakNet never times its connection out here).
+		// INFERRED: the client sends loginPersona only when it starts a session, never while it plays in a
+		// live game of this one (no saved log has a second loginPersona in one server run). The client's
+		// joinGame at login asks for GID 1, its account's current_game_id, which the server always writes
+		// as 1 (game/api.cpp): without this, a kept game 1 would be found there. No saved log shows that
+		// join answered (docs/campaign.md, "When a game goes"), so the rejoin itself is INFERRED.
+		Game::GameManager::LeaveAllGames(user, "a new login");
+
 		// LoginPersona does not have its own response function.
 		uint64_t currentTime = utils::get_unix_time();
 		int64_t userId = user->get_id();
@@ -674,6 +684,8 @@ namespace Blaze {
 	void AuthComponent::Logout(Request& request) {
 		const auto& user = request.get_user();
 		if (user) {
+			// GAME_REMOVE_WHEN_EMPTY: a game the user is still in goes once its client is done.
+			Game::GameManager::LeaveAllGames(user, "logout (blaze)");
 			user->Logout();
 		}
 	}

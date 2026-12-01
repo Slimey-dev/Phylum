@@ -49,8 +49,9 @@ that choice is lost; the client never reads the asset. INFERRED rule (`ChooseLev
 - FinishLevelQuickly first: the HUD shows the level clock only while it is listed (0x4231ba).
 - Then the level's list in order, leaving out what the level cannot run yet, five in all at most (the
   HUD tracker 0x41d300 and the end-of-level list 0x43ed00 show five):
-  - DestroyAllDestructables: the server places no destructibles, and its ObjectiveStatus divides by
-    their count (`GetRegisteredDestructibles` is 0);
+  - DestroyAllDestructables: the server's destructibles cannot be destroyed yet (with
+    `LEVEL_DESTRUCTIBLES` they only stand, [level-objects.md](level-objects.md)), and its ObjectiveStatus
+    divides by their count (`GetRegisteredDestructibles` is 0);
   - LootCrystals: quest crystals do not drop (`nGameObject.DropObject`);
   - TouchAllObelisks and DontUseHealthObelisks: only when the level has such obelisks.
 - For 1-1 that is FinishLevelQuickly, DefeatAllMonsters, TouchAllObelisks, DontUseHealthObelisks and
@@ -221,7 +222,10 @@ ability BeamOut.
    cash-out's 0xAB, as do ChainGame 1 and an AUTOSWAP's PlayerCharacterDeploy; one lost datagram left
    the client in the level, without Game Over, or with the dead hero. The chain is marked completed, one level further on, with each player's
    kills and damage (the vote's end-of-level panel, record +0x4d+0x29) and the medal counts for the
-   cash-out. DNA, XP and the loot chances keep their old fixed values (stage 5).
+   cash-out. With `LOOT_REWARDS` on (the default) the DNA collected, the XP earned and the loot chances
+   come from the game's rules and the chain's RewardLedger, and the vote's end-of-level panel carries
+   the same DNA and XP (0x55/0x65; [loot.md](loot.md)); with it off they keep their old fixed values.
+   With `CHAIN_CONTINUE` on, the next chain level is prepared here for the vote ([campaign.md](campaign.md)).
    Each of the panel's rows is 0x19 bytes from record+0x75: the player index first, then kills, an
    unknown u32 and four floats (0x43e9a0; its loop at 0x43ec90 reads the index). The panel shows a row
    only for an index that names a player. The server wrote the index last, at the next row's index
@@ -230,9 +234,16 @@ ability BeamOut.
    the same layout now. Self-check `vote-rows-name-their-player` reads both.
 5. **Cash-out.** The cash-out state reads only ChainCashOut **0xAB** subtype 0 with 712 bytes
    (0x4499d0). It is now sent with that opcode when the client asks for it (ChainPlayerMsgs subtype 4),
-   not with ChainVote's opcode on every DebugPing.
-6. **The vote's countdown** (0xA9 subtype 1) counts down from the first time it is asked for, 30 s as
-   before (INFERRED). Nothing happens when it runs out: what the original did then is not known.
+   not with ChainVote's opcode on every DebugPing. Whatever starts the cash-out (the Cash Out click, the
+   between-levels countdown running out, or a refused Continue), the chain's rewards are handed over to
+   the account then, once (`Server::CashOut` -> `Instance::HandOverRewards`; saved with `SAVE_REWARDS`,
+   [loot.md](loot.md)).
+6. **The vote's countdown** (0xA9 subtype 1) is the server's own now (`game/votetimer.h`). Between
+   levels (`CHAIN_CONTINUE` on) it is `CHAIN_VOTE_SECONDS` (150, at least 10) and the vote cashes out at 0
+   (`CHAIN_VOTE_TIMEOUT`); subtype 1 is resent 2 s in, then every 30 s. Before a run it is 30 s and
+   nothing happens at 0 (`CHAIN_DEPLOY_TIMEOUT` off). All INFERRED. With `CHAIN_CONTINUE` off the vote
+   after a win counts 30 s from the first ask, once, and nothing happens at 0, as before. Continue after
+   a won level is [campaign.md](campaign.md)'s.
 7. **RETURN TO SHIP** (PlayerStatusUpdate 0x88 {u32 0x20, f32 1.0}). Its only sender is HUD_BeamOut.swf's
    button (MaxisBeamOut.OnBeamOutClicked, 0x41b9f0 -> 0x4e4f80), at most once per level (game+0x3da8).
    The client makes the button ready only after mbBossComplete has held for 2 s with mbBossHorde, 11 s

@@ -205,7 +205,7 @@ namespace Game {
 			}
 
 			case MovementType::HomingProjectile: {
-				SteerToTarget();
+				SteerToTarget(deltaTime);
 				Projectile(deltaTime);
 				break;
 			}
@@ -453,6 +453,10 @@ LAB_009ef634:
 		return std::exchange(mLanded, false);
 	}
 
+	uint32_t Locomotion::GetJumpCount() const {
+		return mJumpCount;
+	}
+
 	ProjectileParameters& Locomotion::GetProjectileParameters() {
 		mObject->SetFlags(mObject->GetFlags() | Object::Flags::UpdateLocomotion);
 		mDataBits.set(LocomotionDataBits::ProjectileParameters);
@@ -512,6 +516,8 @@ LAB_009ef634:
 
 	void Locomotion::SetInitialDirection(const glm::vec3& direction) {
 		mInitialDirection = direction;
+		// A shot's launch: its homing periods start over, along this direction (0xa30450 copies it to +0xb8).
+		mHoming = HomingState { .direction = direction };
 		mDataBits.set(LocomotionDataBits::InitialDirection);
 	}
 
@@ -681,6 +687,9 @@ LAB_009ef634:
 		}
 		mWalk.Clear();
 		mWalkTracked = false;
+		// A stop or a teleport ends what the player's client walked its hero toward too (0x5392f0 ->
+		// 0x4dfad0(1) stops the hero on its client).
+		mHeroWalk.End();
 
 		// reset data
 		mTargetId = 0;
@@ -874,6 +883,7 @@ LAB_009ef634:
 		}
 		// The jump replaces the walk (ObjectJump), which would otherwise drag the object back onto its line.
 		EndWalk();
+		++mJumpCount;
 
 		const glm::vec3 flatFacing(facing.x, facing.y, 0.f);
 		if (glm::length(flatFacing) > 0.0001f) {
@@ -902,7 +912,15 @@ LAB_009ef634:
 		StartTrackedWalk(std::vector<glm::vec3> { from, to }, to, 0.f);
 	}
 
-	void Locomotion::StartTrackedWalk(std::vector<glm::vec3> path, const glm::vec3& goal, float stop) {
+	void Locomotion::StartTrackedWalk(std::vector<glm::vec3> path, const glm::vec3& goal, float stop, WalkOrigin origin) {
+		// A walk the server gives a hero (a charge, a fear) replaces the one its player started.
+		// A player walk planned again (every 250 ms, a follow every tick) keeps its HPOS clock: HPOS stays
+		// every 250 ms (HeroWalker::Update). Any other walk starts its trace at once, as it always did.
+		const bool samePlayerWalk = origin == WalkOrigin::Player && mWalkOrigin == WalkOrigin::Player;
+		mWalkOrigin = origin;
+		if (origin == WalkOrigin::Server) {
+			mHeroWalk.End();
+		}
 		// Something with no speed at all never walks on the client (0x9e49d0 gives it 0; the
 		// VerdanthBasicRanged plant has both speeds at 0): it stays where it is. It used to be put on the
 		// walk's end, beside its target, with nothing sent.
@@ -915,7 +933,9 @@ LAB_009ef634:
 		mWalkStop = stop;
 		mWalkTracked = mWalk.IsWalking();
 		mWalkClockMs = utils::get_milliseconds();
-		mPositionTraceMs = 0;
+		if (!samePlayerWalk) {
+			mPositionTraceMs = 0;
+		}
 		// In the air it goes on with its jump; the walk waits for the landing (Update).
 		if (!mJumpArc) {
 			mObject->SetPositionSimulated(mWalkTracked ? mWalk.GetPosition() : mWalk.GetEnd());
@@ -968,6 +988,39 @@ LAB_009ef634:
 
 	bool Locomotion::IsWalkingTracked() const {
 		return mWalkTracked && mWalk.IsWalking();
+	}
+
+	bool Locomotion::IsServerWalk() const {
+		return IsWalkingTracked() && mWalkOrigin == WalkOrigin::Server;
+	}
+
+	bool Locomotion::IsPlayerWalk() const {
+		return IsWalkingTracked() && mWalkOrigin == WalkOrigin::Player;
+	}
+
+	glm::vec3 Locomotion::GetWalkVelocity() const {
+		if (!IsWalkingTracked() || mJumpArc) {
+			return glm::zero<glm::vec3>();
+		}
+		return mWalk.GetHeading() * GetWalkSpeedNow();
+	}
+
+	glm::vec3 Locomotion::PositionNow() const {
+		if (!mWalkTracked || mJumpArc || mWalkClockMs == 0 || !mWalk.IsWalking()) {
+			return mObject->GetPosition();
+		}
+		const auto now = utils::get_milliseconds();
+		WalkTimer walk = mWalk;
+		walk.Advance(now > mWalkClockMs ? static_cast<float>(now - mWalkClockMs) / 1000.f : 0.f, GetWalkSpeedNow());
+		return walk.GetPosition();
+	}
+
+	HeroWalkState& Locomotion::GetHeroWalk() {
+		return mHeroWalk;
+	}
+
+	const HeroWalkState& Locomotion::GetHeroWalk() const {
+		return mHeroWalk;
 	}
 
 	const glm::vec3& Locomotion::GetWalkEnd() const {
@@ -1170,8 +1223,15 @@ LAB_009ef634:
 			return {};
 		}
 
-		return mObject->GetGame().GetObjectManager().SweepObjects(from, to, GetProjectileHalfExtent(), { NounType::Creature }, mTargetId,
-			[this](const ObjectPtr& object) { return !mHitIds.contains(object->GetId()) && CanHit(object); });
+		// The client's shot looks for bodies in its physics world (0xa2f990), and only then asks whose
+		// they are (0xa2f7f0). A dead creature's body is no longer there: Behavior_Death's first act is
+		// nPhysics.SetObjectAsCollidable(id, false), and ability_burrow does the same under ground. So
+		// such a body stops no shot, its own target's included. Before, a corpse stopped every shot
+		// that crossed it until it faded, 10 to 15 s (play test of 2026-11-29).
+		// A breakable machine is a body too (LEVEL_BREAKABLES): a shot at it, or one that crosses it, hits it.
+		return mObject->GetGame().GetObjectManager().SweepObjects(from, to, GetProjectileHalfExtent(),
+			{ NounType::Creature, NounType::DestructibleOrnament }, mTargetId,
+			[this](const ObjectPtr& object) { return object->IsBodyCollidable() && !mHitIds.contains(object->GetId()) && CanHit(object); }, true);
 	}
 
 	void Locomotion::BeginFlight(const glm::vec3& position) {
@@ -1227,17 +1287,20 @@ LAB_009ef634:
 		}
 	}
 
-	// Approximate: turns straight at the target, ignoring turn rate and homing delay.
-	void Locomotion::SteerToTarget() {
+	// The client's homing mover (0xa30450), see homingflight.h. A target that is gone or dead is no
+	// longer steered at: the shot keeps its course (INFERRED from the mover's early exit for both).
+	void Locomotion::SteerToTarget(float deltaTime) {
 		const auto& target = mObject->GetGame().GetObjectManager().Get(mTargetId);
-		if (!target) {
+		if (!target || (target->HasCombatantData() && target->GetHealth() <= 0)) {
 			return;
 		}
 
 		const auto toTarget = target->GetCenterPoint() - mObject->GetCenterPoint();
-		if (toTarget != glm::zero<glm::vec3>()) {
-			mObject->SetLinearVelocity(glm::normalize(toTarget) * mProjectileParameters.mSpeed);
+		if (toTarget == glm::zero<glm::vec3>()) {
+			return;
 		}
+		mObject->SetLinearVelocity(SteerHoming(mHoming, mObject->GetLinearVelocity(), glm::normalize(toTarget),
+			mProjectileParameters.mSpeed, mProjectileParameters.mHomingDelay, mProjectileParameters.mTurnRate, deltaTime));
 	}
 
 	void Locomotion::Projectile(float value) {

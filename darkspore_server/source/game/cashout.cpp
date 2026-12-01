@@ -2,6 +2,9 @@
 // Include
 #include "cashout.h"
 
+#include "lootcatalog.h"
+#include "lootroll.h"
+
 #include "utils/functions.h"
 
 #include <algorithm>
@@ -35,8 +38,8 @@ namespace Game {
 		PutArray(bytes, 0x34, goldMedals);
 		PutArray(bytes, 0x44, silverMedals);
 		PutArray(bytes, 0x54, bronzeMedals);
-		PutArray(bytes, 0x64, uniqueChances);
-		PutArray(bytes, 0x74, rareChances);
+		PutArray(bytes, 0x64, rarifiedChance64);
+		PutArray(bytes, 0x74, purifiedChance74);
 		for (size_t i = 0; i < players; ++i) {
 			bytes[0x84 + i] = bonusGranted[i];
 		}
@@ -86,10 +89,33 @@ namespace Game {
 		return line;
 	}
 
-	uint32_t RarityForRoll(uint32_t roll, uint32_t uniqueChance, uint32_t rareChance) {
-		constexpr uint32_t special = 1; // PartRarity::Uncommon (INFERRED)
-		constexpr uint32_t rarified = 2; // PartRarity::Rare
-		constexpr uint32_t purified = 3; // PartRarity::Epic
+	CashOutRoll CashOutRoll::FromLootItem(const LootItem& item) {
+		CashOutRoll roll;
+		roll.rigblock = LootAssetHash(LootAssetKind::Rigblock, item.rigblock);
+		roll.suffix = LootAssetHash(LootAssetKind::Suffix, item.suffix);
+		roll.prefix = LootAssetHash(LootAssetKind::Prefix, item.prefix);
+		roll.prefixSecondary = LootAssetHash(LootAssetKind::Prefix, item.prefixSecondary);
+		roll.level = item.itemLevel < 1 ? 1u : static_cast<uint32_t>(item.itemLevel);
+		roll.rarity = item.rarity;
+		roll.roll = item.roll;
+		return roll;
+	}
+
+	uint32_t CashOutRarityForRoll(uint32_t roll, uint32_t rarifiedChance, uint32_t purifiedChance) {
+		const auto edge = [](uint32_t chance) { return 100 - std::min<uint32_t>(chance, 100); };
+		if (roll <= edge(rarifiedChance)) {
+			return LootRarity::special;
+		}
+		if (roll <= edge(purifiedChance)) {
+			return LootRarity::rarified;
+		}
+		return LootRarity::purified;
+	}
+
+	uint32_t PlaceholderRarityForRoll(uint32_t roll, uint32_t uniqueChance, uint32_t rareChance) {
+		constexpr uint32_t special = 1;
+		constexpr uint32_t rarified = 2;
+		constexpr uint32_t purified = 3;
 		const auto edge = [](uint32_t chance) { return 100 - std::min<uint32_t>(chance, 100); };
 		if (roll <= edge(uniqueChance)) {
 			return special;

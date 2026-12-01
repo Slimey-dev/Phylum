@@ -812,6 +812,9 @@ namespace Game {
 					ReadVec3(bboxNode.child("max"))
 				);
 			}
+			if (auto spNode = node.child("cSPBoundingBox")) {
+				mSPBoundingBox = std::make_pair(ReadVec3(spNode.child("min")), ReadVec3(spNode.child("max")));
+			}
 
 			auto nonPlayerClassName = utils::xml_get_text_node(node, "npcClassData");
 			if (!nonPlayerClassName.empty()) {
@@ -865,6 +868,11 @@ namespace Game {
 			}
 
 			mLifetime = utils::xml_get_text_node<float>(node, "lifetime");
+			// The graphics state an object of the noun starts in ("alive" for the destructible machines);
+			// a level marker's own defaultGfxState comes first (LevelDestructibles).
+			if (auto gfxStateNode = node.child("SharedComponentData").child("defaultGfxState")) {
+				mDefaultGfxState = utils::xml_get_text_node(gfxStateNode, "name");
+			}
 			if (auto interactableNode = node.child("SharedComponentData").child("interactable")) {
 				NounInteractable interactable;
 				interactable.ability = utils::xml_get_text_node(interactableNode, "interactableAbility");
@@ -893,6 +901,7 @@ namespace Game {
 			mIsFlora = utils::xml_get_text_node<bool>(node, "isFlora");
 			mIsMineral = utils::xml_get_text_node<bool>(node, "isMineral");
 			mIsCreature = utils::xml_get_text_node<bool>(node, "isCreature");
+			mHasCombatantComponent = utils::xml_get_text_node<bool>(node, "hasCombatantComponent");
 			mIsPlayer = utils::xml_get_text_node<bool>(node, "isPlayer");
 			mIsSpawned = utils::xml_get_text_node<bool>(node, "isSpawned");
 		} else {
@@ -946,6 +955,10 @@ namespace Game {
 
 	const BoundingBox& Noun::GetBoundingBox() const {
 		return mBoundingBox;
+	}
+
+	const std::optional<std::pair<glm::vec3, glm::vec3>>& Noun::GetSPBoundingBox() const {
+		return mSPBoundingBox;
 	}
 
 	const std::unique_ptr<DoorData>& Noun::GetDoorData() const {

@@ -6,12 +6,14 @@
 #include "version.h"
 
 #include "sporenet/instance.h"
+#include "sporenet/storagefile.h"
 
 #include "http/uri.h"
 
 #include "game/config.h"
 #include "game/gamemanager.h"
 #include "game/noun.h"
+#include "game/lootdata.h"
 #include "game/lua.h"
 #include "game/scriptcheck.h"
 
@@ -125,6 +127,12 @@ bool Application::OnInit() {
 	// and leave rand() (the scripts' math.random) unseeded, so their verdicts stay where they are. A
 	// played session seeds both with the configured seed, or a new one.
 	if (sCheckScripts || sCheckHeroes) {
+		// A check saves only into ./storage/check, never into the install (storagefile.h).
+		SporeNet::StorageFile::SetCheckMode(true);
+		// A check never runs the io service that would hear SIGINT and SIGTERM, so the signal set
+		// swallowed them: `timeout` and Ctrl-C could not stop a check run. Back to the defaults.
+		boost::system::error_code ignored;
+		mSignals.clear(ignored);
 		utils::random::seed(std::mt19937::default_seed);
 	} else {
 		uint32_t seed = 0;
@@ -142,9 +150,14 @@ bool Application::OnInit() {
 		std::cout << "Random seed: " << seed << " (RANDOM_SEED replays it)" << std::endl;
 	}
 
+	// Before the checks too: a check of Lua's AddEvent (game/campaigncheck.cpp) needs its thread, and
+	// Instance::AddTask had nothing to run on in a check run.
+	mScheduler = std::make_unique<Scheduler>();
+
 	if (sCheckScripts) {
 		(void)Game::NounDatabase::Instance();
 		Game::GlobalLua::Instance().Initialize();
+		Game::LootTables::LoadAtStartup();
 		Game::ScriptCheck::WriteReport("script-report.txt");
 		// The check's games close their Lua here, not in static destruction (see RemoveAllGames).
 		Game::GameManager::RemoveAllGames();
@@ -158,9 +171,6 @@ bool Application::OnInit() {
 		Game::GameManager::RemoveAllGames();
 		exit(0);
 	}
-
-	// Scheduler
-	mScheduler = std::make_unique<Scheduler>();
 
 	// SporeNet
 	mSporeNet = std::make_unique<SporeNet::Instance>();
@@ -223,6 +233,9 @@ bool Application::OnInit() {
 
 		// Load scripts
 		Game::GlobalLua::Instance().Initialize();
+
+		// The loot records, preferences and rules (docs/loot.md), once, before any level ends.
+		Game::LootTables::LoadAtStartup();
 	});
 	t.detach();
 
@@ -233,6 +246,16 @@ int Application::OnExit() {
 	// First, while the scheduler still exists: Instance::Stop cancels its tasks there. A game left
 	// running (Ctrl-C during a level) would otherwise close its Lua in static destruction.
 	Game::GameManager::RemoveAllGames();
+	// Then, with no game left to hand one over, the Cash Outs no web API call committed yet (the client
+	// left before exitGame, the server stopped at the vote's cash-out screen) go to their accounts
+	// (SAVE_REWARDS, docs/loot.md). Not in a check: its accounts are its own.
+	if (mSporeNet && !SporeNet::StorageFile::CheckMode()) {
+		for (const auto& user : mSporeNet->GetUserManager().GetUsers()) {
+			if (user) {
+				user->CommitRewardsOnLeave("server exit");
+			}
+		}
+	}
 	mGameAPI.reset();
 	mRedirectorServer.reset();
 	mBlazeServer.reset();
@@ -289,6 +312,13 @@ Scheduler& Application::GetScheduler() const {
 }
 
 SporeNet::Instance& Application::GetSporeNet() const {
+	return *mSporeNet;
+}
+
+SporeNet::Instance& Application::GetSporeNetForCheck() {
+	if (!mSporeNet) {
+		mSporeNet = std::make_unique<SporeNet::Instance>();
+	}
 	return *mSporeNet;
 }
 

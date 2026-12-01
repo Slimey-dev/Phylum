@@ -41,6 +41,11 @@ namespace Game {
 		tables.ratingConversions = ReadTable(root, "RatingConversion");
 		tables.healthIncreases = ReadTable(root, "HealthPercentIncrease");
 		tables.damageIncreases = ReadTable(root, "DamagePercentIncrease");
+		for (const auto& entry : root.child("ItemLevelRange").children("entry")) {
+			const auto pair = entry.child("entry");
+			tables.itemLevelRanges.emplace_back(pair.child("x").text().as_float(), pair.child("y").text().as_float());
+		}
+		tables.expectedAvatarLevels = ReadTable(root, "ExpectedAvatarLevel");
 		tables.starModeHealthMult = root.child("StarModeHealthMult").text().as_float(1.f);
 		tables.starModeDamageMult = root.child("StarModeDamageMult").text().as_float(1.f);
 		return DifficultyTuning(std::move(tables));
@@ -62,6 +67,20 @@ namespace Game {
 
 	float DifficultyTuning::GetRatingConversion(uint32_t difficulty) const {
 		return Row(mTables.ratingConversions, difficulty, 0.f);
+	}
+
+	std::pair<float, float> DifficultyTuning::GetItemLevelRange(uint32_t difficulty) const {
+		if (difficulty == 0 || difficulty > mTables.itemLevelRanges.size()) {
+			return { 0.f, 0.f };
+		}
+		return mTables.itemLevelRanges[difficulty - 1];
+	}
+
+	uint32_t DifficultyTuning::GetExpectedAvatarLevel(uint32_t difficulty) const {
+		if (difficulty == 0 || difficulty > mTables.expectedAvatarLevels.size()) {
+			return 0;
+		}
+		return static_cast<uint32_t>(mTables.expectedAvatarLevels[difficulty - 1]);
 	}
 
 	float DifficultyTuning::GetHealthIncrease(uint32_t difficulty) const {

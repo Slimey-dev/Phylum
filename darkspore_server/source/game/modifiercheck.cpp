@@ -4,6 +4,7 @@
 
 #include "actionevents.h"
 #include "bindingdestructors.h"
+#include "castpayment.h"
 #include "captainaffixes.h"
 #include "damageevents.h"
 #include "facing.h"
@@ -13,12 +14,24 @@
 #include "conditionregistry.h"
 #include "config.h"
 #include "director.h"
+#include "herowalker.h"
+#include "heropositioncheck.h"
+#include "pathcut.h"
 #include "hordeencounter.h"
 #include "instance.h"
 #include "level.h"
 #include "levelencounters.h"
 #include "levelexit.h"
+#include "leveldestructibles.h"
 #include "levelobjectives.h"
+#include "lootcheck.h"
+#include "lootdata.h"
+#include "lootdrops.h"
+#include "xpaward.h"
+#include "xptable.h"
+#include "difficultytuning.h"
+#include "lootroll.h"
+#include "lootrules.h"
 #include "lua.h"
 #include "objectivepackets.h"
 #include "modifiersystem.h"
@@ -36,6 +49,7 @@
 #include "raknet/server.h"
 #include "sporenet/room.h"
 #include "sporenet/user.h"
+#include "sporenet/storagefile.h"
 
 #include "utils/casepath.h"
 #include "utils/functions.h"
@@ -46,6 +60,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <numbers>
 #include <cstdio>
 #include <cstring>
 #include <format>
@@ -614,6 +629,25 @@ namespace {
 			end)
 		end
 
+		-- nThread.MoveTowardObject and MoveTowardPoint, as the charge scripts call them.
+		function ModifierCheckMoveToward(agent, target, distance, timeout, result)
+			nThread.Create(agent, function()
+				result.reached = nThread.MoveTowardObject(agent, target, distance, false, true, timeout)
+				result.done = true
+			end)
+		end
+
+		function ModifierCheckMoveTowardPoint(agent, x, y, z, distance, result)
+			nThread.Create(agent, function()
+				nThread.MoveTowardPoint(agent, x, y, z, distance)
+				result.done = true
+			end)
+		end
+
+		function ModifierCheckDistanceToObstacle(agent, dx, dy, dz)
+			return nLocomotion.DistanceToObstacle(agent, dx, dy, dz)
+		end
+
 		-- WaitForNearGoal on an object that is gone, then on one already at its goal (it stands).
 		function ModifierCheckNearGoalWaits(owner, gone, here, result)
 			nThread.Create(owner, function()
@@ -794,6 +828,10 @@ namespace {
 				CheckWalkInAirStartsAtLanding();
 				CheckLuaWalkKeepsWalkedTime();
 				CheckTurnRefusesBadPoint();
+				CheckStrafeMoveTakesNumbers();
+				CheckMoveTowardObjectWaitsForReach();
+				CheckMoveTowardPointWaitsForWalk();
+				CheckObjectsPastWorldBoxAreFound();
 				CheckWithinRangeWaitEndsWithWalk();
 				CheckSpeedlessWalkerStaysPut();
 				CheckWalkerTeleportAndFaceTurns();
@@ -819,12 +857,20 @@ namespace {
 				CheckHeroChannelFreesAtMinimum();
 				CheckHeroActiveWaitsForSwing();
 				CheckHeroUnpaidSwingClearsCooldown();
+				CheckHeroAttackOnMachineIsRefused();
+				CheckHeroBreaksMachine();
+				CheckOverdrive();
+				CheckCatalystGate();
+				CheckMachineSlowAura();
+				CheckDeathAnimationIsSentAgain();
+				CheckIsSameSpecies();
 				CheckHeroCancelAnswersReadyRequest();
 				CheckHeroBasicAnimatesAtAgentSpeed();
 				CheckHeroRequestRefusedOutOfWorld();
 				CheckLockedIndexIsRefused();
 				CheckResendOfAcceptedIsIgnored();
 				CheckInteractAnswersRequest();
+				CheckFarTouchWaitsForHero();
 				CheckStaleCommandResendsStamp();
 				CheckHeroDuplicateRetryIgnored();
 				CheckHeldRetryCopyDropped();
@@ -833,6 +879,7 @@ namespace {
 				CheckRetryUsesChasedAbility();
 				CheckStopNotEchoedToOwner();
 				CheckHeroScriptStopNoTeleport();
+				RunHeroWalkChecks();
 				CheckSquadStartRunsOnePassive();
 				CheckEnemyScalingHealthAndHits();
 				CheckOrbDrops();
@@ -847,12 +894,19 @@ namespace {
 						updates->emplace_back(Field<uint32_t>(bytes, 0), reliable);
 					}
 				});
+				// The loot rules' draws from a fixed seed, so a run's cash-out can be played again.
+				mGame.SetLootRandomForCheck(std::make_unique<Game::MtLootRandom>(20261128));
+				CheckKillDnaGoesToTheLedger();
 				CheckLevelDataNamesTheBoss();
 				CheckHordeRunsItsWaves();
+				RunHeroWalkLevelChecks();
 				CheckLevelObjectivesAndEnd();
 				CheckLevelPacketLayouts();
+				CheckCashOutDnaAndXp();
 				CheckCashOutRequestKeepsState();
 				CheckBossArenaSpawnsTheCaptain();
+				CheckCashOutHoldsTheChain();
+				CheckRewardsReachTheCheckAccount();
 				mGame.ObservePacketReliability(nullptr);
 				CheckLevelStateGoesReliably(*reliability, *updates);
 				CheckUnlockZoneUnlocksAbilityTwo();
@@ -876,6 +930,14 @@ namespace {
 				// The orb drops were held off for every check but CheckOrbDrops.
 				mGame.SetOrbDropsForCheck(true);
 				mGame.SetOrbRandomForCheck(nullptr);
+
+				// The in-level drops (LOOT_DROPS on for these checks only), far from everything else.
+				CheckDeathDropsLootAndDna();
+
+				// The loot data and rules (docs/loot.md); they touch no object and no shared roll.
+				Game::LootCheck::RunDataChecks([this](const char* name, bool good, const std::string& details) {
+					Report(name, good, details);
+				});
 			}
 
 		private:
@@ -912,7 +974,7 @@ namespace {
 			}
 
 			void Report(const char* name, bool good, const std::string& details) {
-				mReport << "MODIFIER " << name << (good ? " good " : " wrong ") << details << "\n";
+				mReport << "MODIFIER " << name << mReportSuffix << (good ? " good " : " wrong ") << details << "\n";
 			}
 
 			const Game::ModifierManager& Manager() {
@@ -1682,6 +1744,520 @@ namespace {
 			// ChainPlayerMsgs subtype 4 is the client's cash-out state asking for the data (0x449850), after
 			// subtype 2 has put the server's client in ChainCashOut. Setting that state again was refused and
 			// logged "Invalid state change from ChainCashOut to ChainCashOut"; the answer must still go.
+			// Player 0's part of a cash-out block (its bytes) against the game's rules, for the planets the
+			// chain has completed: min(planets, 4) items and the other records 0; 0x64/0x74 = nLootRules[1]
+			// (worked out again in C++) of the chain's medals; each item's rarity in its roll's band, its
+			// level 0x9cadd0's, its rigblock and suffix unique records eligible at that level, a Rarified
+			// one with a prefix. Nothing is hard-coded but the rules.
+			bool CashOutFollowsTheRules(const uint8_t* block, std::string& details) {
+				const auto dword = [block](size_t offset) {
+					uint32_t value = 0;
+					std::memcpy(&value, block + offset, sizeof(value));
+					return value;
+				};
+				const auto data = Game::LootTables::Get();
+				const uint32_t planets = dword(0x00);
+				const uint32_t difficulty = std::max<uint32_t>(mGame.GetDirectorDifficulty(), 1);
+				const auto& medals = mGame.GetRewardLedger().Medals(0);
+				const auto expected = Game::LootRulesExpected(std::max<uint32_t>(planets, 1), Game::DifficultySplit::Of(difficulty).tier,
+					medals, false, 0.0);
+				const uint32_t a = dword(0x64);
+				const uint32_t b = dword(0x74);
+				const bool medalsInBlock = dword(0x34) == medals.gold && dword(0x44) == medals.silver && dword(0x54) == medals.bronze;
+
+				std::map<uint32_t, const Game::LootRigblockRecord*> rigs;
+				for (const auto& record : data->catalog.Rigblocks()) {
+					rigs[Game::LootAssetHash(Game::LootAssetKind::Rigblock, record.id)] = &record;
+				}
+				std::map<uint32_t, const Game::LootSuffixRecord*> suffixes;
+				for (const auto& record : data->catalog.Suffixes()) {
+					suffixes[Game::LootAssetHash(Game::LootAssetKind::Suffix, record.id)] = &record;
+				}
+				std::map<uint32_t, const Game::LootPrefixRecord*> prefixes;
+				for (const auto& record : data->catalog.Prefixes()) {
+					prefixes[Game::LootAssetHash(Game::LootAssetKind::Prefix, record.id)] = &record;
+				}
+
+				const uint32_t wanted = std::min<uint32_t>(std::max<uint32_t>(planets, 1), 4);
+				uint32_t items = 0;
+				bool itemsGood = true;
+				bool restZero = true;
+				std::string seen;
+				for (uint32_t slot = 0; slot < 4; ++slot) {
+					const size_t record = 0x90 + 0x24 * slot;
+					if (slot >= wanted) {
+						for (size_t i = 0; i < 0x24; ++i) {
+							restZero = restZero && block[record + i] == 0;
+						}
+						continue;
+					}
+					const auto rigHash = dword(record);
+					const auto suffixHash = dword(record + 0x04);
+					const auto prefixHash = dword(record + 0x08);
+					const auto level = static_cast<int32_t>(dword(record + 0x10));
+					const auto rarity = dword(record + 0x14);
+					const auto roll = dword(record + 0x18);
+					items += rigHash != 0;
+					const auto rig = rigs.find(rigHash);
+					const auto suffix = suffixes.find(suffixHash);
+					bool good = roll >= 1 && roll <= 100 && rarity == Game::CashOutRarityForRoll(roll, a, b) &&
+						level == Game::ItemLevel(data->preferences, difficulty, rarity, false, planets) && rig != rigs.end() &&
+						suffix != suffixes.end() && rig->second->isUnique && rig->second->minLevel <= level && level <= rig->second->maxLevel &&
+						Game::SuffixEligible(*suffix->second, rarity, rig->second->partMask, rig->second->sciMask, level);
+					if (good && Game::RarityNeedsPrefix(rarity)) {
+						const auto prefix = prefixes.find(prefixHash);
+						good = prefix != prefixes.end() && Game::PrefixEligible(*prefix->second, rig->second->partMask, rig->second->sciMask, level);
+					}
+					itemsGood = itemsGood && good;
+					seen += std::format(" {}:{}:{}:{}{}", rig != rigs.end() ? rig->second->id : 0, suffix != suffixes.end() ? suffix->second->id : 0,
+						level, rarity, good ? "" : "!");
+				}
+				details = std::format("planets={} items={}/{} restZero={} chances={}/{} expected={}/{} medals={}/{}/{} inBlock={} difficulty={} items:{}",
+					planets, items, wanted, restZero, a, b, expected.rareChance, expected.epicChance, medals.gold, medals.silver, medals.bronze,
+					medalsInBlock, difficulty, seen);
+				return data->Usable() && planets >= 1 && items == wanted && restZero && itemsGood && a == expected.rareChance &&
+					b == expected.epicChance && medalsInBlock;
+			}
+
+			// After the boss arena's level end, the chain has two planets: the cash-out shows two items, the
+			// medal fields the two levels' totals and the chances nLootRules[1] of those. When that check's
+			// level did not end, this one ends a level itself (ResetLevelEnd, CompleteLevel).
+			void CheckCashOutHoldsTheChain() {
+				if (!Game::Config::GetBool(Game::CONFIG_LOOT_REWARDS)) {
+					Report("cash-out-after-two-levels-holds-the-chain", false, "LOOT_REWARDS off");
+					return;
+				}
+				bool forced = false;
+				if (mGame.GetCashOutData().planetsCompleted < 2) {
+					mGame.ResetLevelEnd();
+					mGame.CompleteLevel();
+					forced = true;
+				}
+				const auto bytes = mGame.GetCashOutData().Bytes();
+				std::string details;
+				const bool rules = CashOutFollowsTheRules(bytes.data(), details);
+				Report("cash-out-after-two-levels-holds-the-chain",
+					mGame.GetCashOutData().planetsCompleted == 2 && mGame.GetRewardLedger().LevelsCompleted(0) == 2 && rules &&
+						mGame.GetCashOutFallback().empty(),
+					std::format("forced={} levels={} fallback=[{}] {}", forced, mGame.GetRewardLedger().LevelsCompleted(0),
+						mGame.GetCashOutFallback(), details));
+			}
+
+			// The draws of a kill's DNA, fixed: the 25 % chance passes, r = 1.
+			class FixedLootRandom : public Game::LootRandom {
+				public:
+					float Unit() override { return mNext++ % 2 == 0 ? 0.1f : 0.5f; }
+					uint32_t Below(uint32_t) override { return 0; }
+				private:
+					uint32_t mNext = 0;
+			};
+
+			// kill-dna-goes-to-the-ledger: an enemy killed with nobody credited (single player: the only
+			// player) adds the rule's DNA (0x9cabf0) to that player's ledger once; a hero, a pet and an
+			// ally (team 1) add nothing.
+			void CheckKillDnaGoesToTheLedger() {
+				auto mob = Spawn();
+				const auto player = mGame.GetPlayerByIndex(0);
+				if (!mob || !player) {
+					Report("kill-dna-goes-to-the-ledger", false, std::format("mob={} player={}", mob != nullptr, player != nullptr));
+					return;
+				}
+				mGame.SetLootRandomForCheck(std::make_unique<FixedLootRandom>());
+				const auto before = mGame.GetRewardLedger().Dna(player->GetId());
+				const auto& npcClass = mob->GetNoun()->GetNonPlayerClassData();
+				float dnaDropped = 0.f;
+				if (const auto hero = player->GetDeployedCharacterObject()) {
+					dnaDropped = hero->GetAttributeValue(Game::AttributeType::DNADropped);
+				}
+				const auto difficulty = std::max<uint32_t>(mGame.GetDirectorDifficulty(), 1);
+				const auto expected = npcClass ? Game::DnaDropRule::Amount(difficulty, npcClass->GetChallengeValue(), dnaDropped, 1.0f) : -1;
+				const auto credited = mGame.CreditKillDna(mob, 0);
+				const auto after = mGame.GetRewardLedger().Dna(player->GetId());
+
+				// An ally of the players drops nothing.
+				auto ally = Spawn();
+				int32_t allyDna = -1;
+				if (ally) {
+					ally->SetTeam(1);
+					allyDna = mGame.CreditKillDna(ally, 0);
+					ally->MarkForDeletion();
+				}
+				mGame.SetLootRandomForCheck(std::make_unique<Game::MtLootRandom>(20261129));
+				mob->MarkForDeletion();
+				Report("kill-dna-goes-to-the-ledger", Game::Config::GetBool(Game::CONFIG_LOOT_REWARDS) && expected > 0 &&
+					credited == expected && after == before + expected && allyDna == 0,
+					std::format("challenge={} expected={} credited={} ledger={}->{} allyDna={}", npcClass ? npcClass->GetChallengeValue() : -1,
+						expected, credited, before, after, allyDna));
+			}
+
+			// After the first level's end: the block's DNA is what the ledger collected and the vote panel
+			// shows the same; XP before is the account's and after it the level's award (XpAward, INFERRED);
+			// an account at the cap earns nothing; the vote block carries the DNA and XP at 0x55 and 0x65,
+			// and without rewards the old 30.. / 40.. numbers.
+			void CheckCashOutDnaAndXp() {
+				const auto player = mGame.GetPlayerByIndex(0);
+				const auto& block = mGame.GetCashOutData();
+				const auto ledgerDna = mGame.GetRewardLedger().Dna(0);
+				RakNet::BitStream voteStream(8);
+				mGame.GetChainData().WriteTo(voteStream);
+				const auto* vote = reinterpret_cast<const uint8_t*>(voteStream.GetData());
+				const auto voteDword = [vote](size_t offset) {
+					uint32_t value = 0;
+					std::memcpy(&value, vote + offset, sizeof(value));
+					return value;
+				};
+				const auto voteDna = voteDword(0x55);
+				const auto voteXp = voteDword(0x65);
+				Report("cash-out-dna-is-what-was-collected",
+					block.dna[0] > 0 && block.dna[0] == ledgerDna && voteDna == static_cast<uint32_t>(block.dna[0]),
+					std::format("blockDna={} ledgerDna={} voteDna={}", block.dna[0], ledgerDna, voteDna));
+
+				if (!player || !player->GetUser()) {
+					Report("cash-out-xp-is-earned-below-the-cap", false, "no player");
+					return;
+				}
+				auto& account = player->GetUser()->get_account();
+				const auto difficulty = std::max<uint32_t>(mGame.GetDirectorDifficulty(), 1);
+				const auto award = Game::XpAward::ForLevel(difficulty, Game::DifficultyTuning::Game());
+				const auto expectedAfter = Game::XpAward::Apply(Game::XpTable::NormaliseLevel(account.level), block.xpBefore[0], award).xp;
+				const uint32_t before = block.xpBefore[0];
+				const uint32_t after = block.xpAfter[0];
+
+				// The same cash-out for an account at the cap.
+				const auto keptLevel = account.level;
+				const auto keptXp = account.xp;
+				account.level = 100;
+				account.xp = Game::XpTable::maxClientXp;
+				mGame.RefillLootRewardsForCheck();
+				const uint32_t capBefore = mGame.GetCashOutData().xpBefore[0];
+				const uint32_t capAfter = mGame.GetCashOutData().xpAfter[0];
+				account.level = keptLevel;
+				account.xp = keptXp;
+				mGame.RefillLootRewardsForCheck();
+				Report("cash-out-xp-is-earned-below-the-cap",
+					award > 0 && after == expectedAfter && after > before && capBefore == Game::XpTable::maxClientXp && capAfter == capBefore &&
+						mGame.GetCashOutData().xpAfter[0] == after,
+					std::format("award={} account={}/{} before={} after={} expected={} cap={}->{}", award, keptLevel, keptXp, before, after,
+						expectedAfter, capBefore, capAfter));
+
+				RakNet::ChainVoteData standIn;
+				standIn.SetCompleted(true);
+				RakNet::BitStream standInStream(8);
+				standIn.WriteTo(standInStream);
+				const auto* old = reinterpret_cast<const uint8_t*>(standInStream.GetData());
+				bool oldNumbers = true;
+				for (uint32_t p = 0; p < 4; ++p) {
+					uint32_t dna = 0, xp = 0;
+					std::memcpy(&dna, old + 0x55 + 4 * p, 4);
+					std::memcpy(&xp, old + 0x65 + 4 * p, 4);
+					oldNumbers = oldNumbers && dna == 30 + 30 * p && xp == 40 + 40 * p;
+				}
+				// The vote after a win in the client's layout (CHAIN_CONTINUE, docs/campaign.md) carries the same.
+				auto clientLayout = mGame.GetChainData();
+				clientLayout.SetClientLayout(true);
+				RakNet::BitStream layoutStream(8);
+				clientLayout.WriteTo(layoutStream);
+				const auto* layout = reinterpret_cast<const uint8_t*>(layoutStream.GetData());
+				uint32_t layoutDna = 0, layoutXp = 0;
+				std::memcpy(&layoutDna, layout + 0x55, 4);
+				std::memcpy(&layoutXp, layout + 0x65, 4);
+				const bool layoutSame = layoutDna == voteDna && layoutXp == voteXp;
+				Report("vote-block-carries-dna-and-xp",
+					voteDna == static_cast<uint32_t>(block.dna[0]) && voteXp == after - before && oldNumbers && layoutSame,
+					std::format("voteDna={} voteXp={} earned={} withoutRewards={} clientLayout={}/{}", voteDna, voteXp, after - before,
+						oldNumbers, layoutDna, layoutXp));
+			}
+
+			// rewards-reach-the-check-account: the Cash Out's hand-over (ChainPlayerMsgs subtype 2 calls
+			// HandOverRewards) and the web API's commit (User::CommitRewards, as exitGame does) give the check
+			// user the chain's DNA, XP and cash-out parts, stored rarity = client + 1; the account file is
+			// saved under ./storage/check with its pre-loot copy, and reads back the same. A second hand-over
+			// adds nothing. Run after both levels' checks, since the hand-over ends the chain.
+			void CheckRewardsReachTheCheckAccount() {
+				const auto player = mGame.GetPlayerByIndex(0);
+				const auto user = player ? player->GetUser() : nullptr;
+				if (!user) {
+					Report("rewards-reach-the-check-account", false, "no player");
+					return;
+				}
+				const auto& ledger = mGame.GetRewardLedger();
+				const auto dna = ledger.Dna(0);
+				const auto xpGain = ledger.XpGain(0);
+				auto items = ledger.Pickups(0);
+				const auto& cashOut = ledger.CashOutItems(0);
+				items.insert(items.end(), cashOut.begin(), cashOut.end());
+				auto& account = user->get_account();
+				const auto dnaBefore = account.dna;
+				const auto expected = Game::XpAward::Apply(account.level, account.xp, xpGain);
+				const auto partsBefore = user->get_parts().size();
+
+				// The check user's file exists before its first reward, as a player's does.
+				const bool savedFirst = user->Save();
+				const auto file = std::filesystem::path(user->FilePath());
+				const bool handedOver = mGame.HandOverRewards(player);
+				const auto applied = user->CommitRewards(true, "check");
+
+				bool partsGood = user->get_parts().size() == partsBefore + items.size() && !items.empty();
+				for (size_t i = 0; partsGood && i < items.size(); ++i) {
+					const auto& part = user->get_parts().GetPart(partsBefore + i);
+					partsGood = part.GetRigblockId() == items[i].rigblock && part.GetSuffixId() == items[i].suffix &&
+						part.GetPrefixId() == items[i].prefix && part.GetLevel() == items[i].itemLevel &&
+						static_cast<uint32_t>(part.GetRarity()) == items[i].rarity + 1;
+				}
+				const bool accountGood = account.dna == dnaBefore + dna && account.level == expected.level && account.xp == expected.xp;
+
+				std::error_code error;
+				const bool inCheckFolder = file.parent_path().filename() == "check" && std::filesystem::exists(file, error);
+				const bool preLoot = std::filesystem::exists(file.string() + ".pre-loot", error);
+				auto reloaded = std::make_shared<SporeNet::User>(user->get_username());
+				const bool loaded = reloaded->Load();
+				const bool reloadGood = loaded && reloaded->get_account().dna == account.dna && reloaded->get_account().xp == account.xp &&
+					reloaded->get_account().level == account.level && reloaded->get_parts().size() == user->get_parts().size();
+
+				// Once per chain.
+				const bool secondHandOver = mGame.HandOverRewards(player);
+				const auto secondCommit = user->CommitRewards(true, "check");
+				Report("rewards-reach-the-check-account",
+					Game::Config::GetBool(Game::CONFIG_SAVE_REWARDS) && savedFirst && handedOver && applied == 1 && partsGood && accountGood &&
+						inCheckFolder && preLoot && reloadGood && !secondHandOver && secondCommit == 0,
+					std::format("dna={}+{}->{} xp={} level={} parts={}->{} partsGood={} file={} preLoot={} reload={} second={}/{}",
+						dnaBefore, dna, account.dna, account.xp, account.level, partsBefore, user->get_parts().size(), partsGood,
+						inCheckFolder ? "storage/check" : file.string(), preLoot, reloadGood, secondHandOver, secondCommit));
+			}
+
+			// Every Unit() low, every Below() 0: each chance passes, the first slot, roll 1 (Common).
+			class LowLootRandom : public Game::LootRandom {
+				public:
+					float Unit() override { return 0.01f; }
+					uint32_t Below(uint32_t) override { return 0; }
+			};
+
+			// kill-drops-loot-by-the-rule, dna-is-picked-up-by-walking-over-it, drops-with-ai-mobs: with
+			// LOOT_DROPS set on here only, an enemy's death (draws forced to pass) drops a DNA object with
+			// the rule's amount and an item container by its rarity, sent with their loot data; a living
+			// deployed hero that walks onto the DNA takes it into its player's ledger once, with a
+			// dna_pickup event; and the same death with AI_MOBS on drops the same way.
+			void CheckDeathDropsLootAndDna() {
+				const auto player = mGame.GetPlayerByIndex(0);
+				if (!player) {
+					Report("kill-drops-loot-by-the-rule", false, "no player");
+					return;
+				}
+				const auto keptDrops = Game::Config::Get(Game::CONFIG_LOOT_DROPS);
+				const auto keptAi = Game::Config::Get(Game::CONFIG_AI_MOBS);
+				Game::Config::Set(Game::CONFIG_LOOT_DROPS, "true");
+				mGame.SetLootRandomForCheck(std::make_unique<LowLootRandom>());
+				const glm::vec3 base(-700.f, 700.f, 0.f);
+
+				const auto dropAt = [this, &base](std::string& details) {
+					auto mob = Spawn();
+					if (!mob) {
+						details = "no mob";
+						return std::vector<Game::ObjectPtr> {};
+					}
+					mob->SetPosition(base);
+					mPackets->clear();
+					auto made = mGame.DropDeathLoot(mob, 0);
+					mob->MarkForDeletion();
+					return made;
+				};
+
+				std::string details;
+				const auto made = dropAt(details);
+				Game::ObjectPtr dna, container;
+				for (const auto& object : made) {
+					const auto name = object->GetNoun() ? object->GetNoun()->GetName() : "";
+					if (name == "DNA.Noun") dna = object;
+					else container = object;
+				}
+				const auto difficulty = std::max<uint32_t>(mGame.GetDirectorDifficulty(), 1);
+				const auto expectedDna = Game::DnaDropRule::Amount(difficulty, 6, 0.f, 0.51f);
+				const auto* item = container ? mGame.GetDroppedItem(container->GetId()) : nullptr;
+				const Game::LootData* lootData = container && container->GetLootData() ? container->GetLootData().get() : nullptr;
+				const bool dnaGood = dna && dna->GetLootData() && static_cast<int32_t>(dna->GetLootData()->GetDNAAmount()) == expectedDna;
+				const bool itemGood = item && lootData && container->GetNoun()->GetName() == Game::LootNounForRarity(item->rarity) &&
+					lootData->GetRarity() == static_cast<int32_t>(item->rarity) && lootData->GetLevel() == item->itemLevel &&
+					lootData->GetRigblockAsset() == Game::LootAssetHash(Game::LootAssetKind::Rigblock, item->rigblock) &&
+					lootData->GetSuffixAsset() == Game::LootAssetHash(Game::LootAssetKind::Suffix, item->suffix) &&
+					item->rarity == Game::LootRarity::common && item->itemLevel == Game::ItemLevel(difficulty, 0, false, 1) &&
+					container->GetInteractableData() && container->GetInteractableData()->GetUsesAllowed() == 1;
+				const auto sent = std::count(mPackets->begin(), mPackets->end(), "LootDataUpdate");
+				Report("kill-drops-loot-by-the-rule", made.size() == 2 && dnaGood && itemGood && sent >= 2,
+					std::format("made={} dna={} expected={} item={} noun={} rarity={} level={} lootDataSent={} {}", made.size(),
+						dna && dna->GetLootData() ? dna->GetLootData()->GetDNAAmount() : -1.f, expectedDna, item ? item->rigblock : 0,
+						container && container->GetNoun() ? container->GetNoun()->GetName() : "-", item ? item->rarity : 99,
+						item ? item->itemLevel : -1, sent, details));
+
+				// marked-mob-drops-no-loot: the game's own call, nGameObject.MarkCantDropLoot(id) as
+				// modifier_resurrect makes it, leaves the same death (draws forced to pass) with no drop and no
+				// kill DNA (0x9ce8d0); an unmarked mob still credits its DNA.
+				{
+					auto marked = Spawn();
+					auto unmarked = Spawn();
+					bool called = false;
+					std::string error;
+					if (marked && unmarked) {
+						marked->SetPosition(base + glm::vec3(0.f, -20.f, 0.f));
+						unmarked->SetPosition(base + glm::vec3(0.f, -40.f, 0.f));
+						const auto result = mState.safe_script(std::format("nGameObject.MarkCantDropLoot({})", marked->GetId()),
+							sol::script_pass_on_error);
+						called = result.valid();
+						if (!called) {
+							error = sol::error(result).what();
+						}
+					}
+					const bool flagged = marked && !marked->CanDropLoot() && unmarked && unmarked->CanDropLoot();
+					const auto markedDrops = marked ? mGame.DropDeathLoot(marked, 0) : std::vector<Game::ObjectPtr> {};
+					const auto keptRewards = Game::Config::Get(Game::CONFIG_LOOT_REWARDS);
+					Game::Config::Set(Game::CONFIG_LOOT_REWARDS, "true");
+					const auto markedDna = marked ? mGame.CreditKillDna(marked, 0) : -1;
+					const auto unmarkedDna = unmarked ? mGame.CreditKillDna(unmarked, 0) : 0;
+					Game::Config::Set(Game::CONFIG_LOOT_REWARDS, keptRewards);
+					for (const auto& object : markedDrops) {
+						object->MarkForDeletion();
+					}
+					Report("marked-mob-drops-no-loot", called && flagged && markedDrops.empty() && markedDna == 0 && unmarkedDna > 0,
+						std::format("called={} flagged={} drops={} markedDna={} unmarkedDna={} {}", called, flagged, markedDrops.size(), markedDna,
+							unmarkedDna, error));
+					if (marked) marked->MarkForDeletion();
+					if (unmarked) unmarked->MarkForDeletion();
+				}
+
+				// A hero walks onto the DNA.
+				const std::array<const char*, 1> nouns { "PC_SN_Tank.Noun" };
+				Game::Character character;
+				character.SetNoun(utils::hash_id(nouns[0]));
+				character.SetMaxHealth(200.f);
+				character.SetHealth(200.f);
+				player->SetCharacter(std::move(character), 0);
+				player->SwapCharacter(0);
+				const auto hero = player->GetDeployedCharacterObject();
+				const auto before = mGame.GetRewardLedger().Dna(player->GetId());
+				bool farAway = false;
+				if (hero && dna) {
+					hero->SetPosition(base + glm::vec3(30.f, 0.f, 0.f));
+					mGame.UpdateDnaPickups();
+					farAway = mGame.GetRewardLedger().Dna(player->GetId()) == before && !dna->IsMarkedForDeletion();
+					hero->SetPosition(dna->GetPosition() + glm::vec3(1.f, 0.f, 0.f));
+					mGame.UpdateDnaPickups();
+					mGame.UpdateDnaPickups();
+				}
+				const auto after = mGame.GetRewardLedger().Dna(player->GetId());
+				Report("dna-is-picked-up-by-walking-over-it", hero && dna && farAway && after == before + expectedDna && dna->IsMarkedForDeletion(),
+					std::format("hero={} farAwayKept={} ledger={}->{} amount={} removed={}", hero != nullptr, farAway, before, after, expectedDna,
+						dna && dna->IsMarkedForDeletion()));
+
+				// crystal-drops-from-difficulty-4: the 1-1 captain (challenge 75: 11 %) drops a crystaltuning
+				// crystal at difficulty 4 and none at 1.
+				{
+					const auto crystalsAt = [this, &base](uint32_t difficulty, std::vector<std::string>& nouns) {
+						auto captain = mGame.GetObjectManager().Create(utils::hash_id("ZelemSpecialHaster_Captain.Noun"));
+						if (!captain) {
+							return false;
+						}
+						captain->SetPosition(base + glm::vec3(0.f, 20.f, 0.f));
+						for (const auto& object : mGame.DropDeathLoot(captain, 0, difficulty)) {
+							if (object->GetNoun() && object->GetNoun()->GetType() == Game::NounType::Crystal) {
+								nouns.push_back(object->GetNoun()->GetName());
+							}
+							object->MarkForDeletion();
+						}
+						captain->MarkForDeletion();
+						return true;
+					};
+					std::vector<std::string> atFour, atOne;
+					const bool made = crystalsAt(4, atFour) && crystalsAt(1, atOne);
+					bool listed = !atFour.empty();
+					for (const auto& noun : atFour) {
+						bool found = false;
+						for (const auto& crystal : Game::LootTables::Get()->crystals.crystals) {
+							found = found || utils::string_iequals(crystal.noun, noun);
+						}
+						listed = listed && found;
+					}
+					Report("crystal-drops-from-difficulty-4", made && listed && atOne.empty(),
+						std::format("made={} atFour={} first={} listed={} atOne={} tuning={}", made, atFour.size(), atFour.empty() ? "-" : atFour.front(),
+							listed, atOne.size(), Game::LootTables::Get()->crystals.crystals.size()));
+				}
+
+				// With AI_MOBS on.
+				Game::Config::Set(Game::CONFIG_AI_MOBS, "true");
+				std::string aiDetails;
+				const auto withAi = dropAt(aiDetails);
+				Game::Config::Set(Game::CONFIG_AI_MOBS, keptAi);
+				Report("drops-with-ai-mobs", withAi.size() == 2, std::format("made={} {}", withAi.size(), aiDetails));
+
+				// picking-up-loot-credits-a-part: two containers picked up through the interaction (type 11's
+				// path, InteractWithObject): two LootPickup events with distinct nonzero ids and the client
+				// rarity, both items in the ledger; then a Cash Out and a commit give the check account both.
+				if (hero) {
+					auto lines = std::make_shared<std::vector<std::string>>();
+					mLua.SetTraceObserver([lines](const std::string& line) {
+						if (line.find("SERVEREVENT event=") != std::string::npos && line.find(" loot=") != std::string::npos) {
+							lines->push_back(line);
+						}
+					});
+					mGame.GetRewardLedger().Clear(); // a new chain: the level checks' was handed over
+					std::vector<Game::ObjectPtr> containers;
+					for (const auto& object : withAi) {
+						if (mGame.GetDroppedItem(object->GetId())) containers.push_back(object);
+					}
+					std::string second;
+					const auto more = dropAt(second);
+					for (const auto& object : more) {
+						if (mGame.GetDroppedItem(object->GetId())) containers.push_back(object);
+					}
+					std::vector<Game::LootItem> picked;
+					for (const auto& object : containers) {
+						picked.push_back(*mGame.GetDroppedItem(object->GetId()));
+						mGame.InteractWithObject(player, hero, object->GetId(), std::nullopt);
+					}
+					mLua.SetTraceObserver({});
+					const auto& pickups = mGame.GetRewardLedger().Pickups(player->GetId());
+					std::set<std::string> ids;
+					bool eventsGood = lines->size() == containers.size();
+					for (size_t i = 0; i < lines->size(); ++i) {
+						const auto at = (*lines)[i].find(" loot=");
+						auto fields = (*lines)[i].substr(at + 6);
+						fields = fields.substr(0, fields.find(' '));
+						const auto ref = fields.substr(0, fields.find(':'));
+						const auto rest = fields.substr(fields.find(':') + 1);
+						const auto inst = rest.substr(0, rest.find(':'));
+						ids.insert(ref);
+						eventsGood = eventsGood && ref == inst && ref != "0" && i < picked.size() &&
+							fields.ends_with(std::format(":{}:{}", picked[i].itemLevel, picked[i].rarity));
+					}
+					const auto pickedUp = pickups.size();
+					const auto user = player->GetUser();
+					const auto partsBefore = user ? user->get_parts().size() : 0;
+					const bool handedOver = mGame.HandOverRewards(player);
+					const auto applied = user ? user->CommitRewards(true, "check") : 0;
+					bool partsGood = user && user->get_parts().size() == partsBefore + picked.size();
+					for (size_t i = 0; partsGood && i < picked.size(); ++i) {
+						const auto& part = user->get_parts().GetPart(partsBefore + i);
+						partsGood = part.GetRigblockId() == picked[i].rigblock && static_cast<uint32_t>(part.GetRarity()) == picked[i].rarity + 1;
+					}
+					Report("picking-up-loot-credits-a-part", containers.size() == 2 && pickedUp == 2 && pickups.empty() && eventsGood && ids.size() == 2 &&
+						handedOver && applied == 1 && partsGood,
+						std::format("containers={} pickedUp={} events={} ids={} eventsGood={} handedOver={} applied={} parts={}->{} partsGood={}",
+							containers.size(), pickedUp, lines->size(), ids.size(), eventsGood, handedOver, applied, partsBefore,
+							user ? user->get_parts().size() : 0, partsGood));
+					for (const auto& object : more) object->MarkForDeletion();
+				} else {
+					Report("picking-up-loot-credits-a-part", false, "no hero");
+				}
+
+				for (const auto& object : made) object->MarkForDeletion();
+				for (const auto& object : withAi) object->MarkForDeletion();
+				if (hero) {
+					hero->MarkForDeletion();
+				}
+				player->SetCharacter(Game::Character(), 0);
+				player->SwapCharacter(0);
+				Game::Config::Set(Game::CONFIG_LOOT_DROPS, keptDrops);
+				mGame.SetLootRandomForCheck(std::make_unique<Game::MtLootRandom>(20261130));
+			}
+
 			void CheckCashOutRequestKeepsState() {
 				const auto client = mGame.GetServer().GetClient(uint8_t { 0 });
 				if (!client) {
@@ -1758,19 +2334,35 @@ namespace {
 					const auto dna = dword(0x04);
 					const auto xpBefore = dword(0x14);
 					const auto xpAfter = dword(0x24);
-					size_t items = 0;
-					bool rollsInRange = true;
-					for (size_t slot = 0; slot < 4; ++slot) {
-						items += dword(0x90 + 0x24 * slot) != 0;
-						const auto roll = dword(0x90 + 0x24 * slot + 0x18);
-						const auto rarity = dword(0x90 + 0x24 * slot + 0x14);
-						rollsInRange = rollsInRange && roll >= 1 && roll <= 100 && rarity <= 6;
+					if (Game::Config::GetBool(Game::CONFIG_LOOT_REWARDS)) {
+						// LOOT_REWARDS: the items, chances and medals by the game's rules (CashOutFollowsTheRules).
+						std::string details;
+						const bool rules = CashOutFollowsTheRules(block, details);
+						Report("cash-out-block-is-whole-and-sane",
+							staleBytes == 0 && static_cast<int32_t>(dna) == mGame.GetCashOutData().dna[0] && xpBefore <= 2410500 &&
+								xpAfter <= 2410500 && xpBefore <= xpAfter && rules,
+							std::format("staleBytes={} dna={:#x} xpBefore={} xpAfter={} {}", staleBytes, dna, xpBefore, xpAfter, details));
+					} else {
+						size_t items = 0;
+						bool rollsInRange = true;
+						for (size_t slot = 0; slot < 4; ++slot) {
+							items += dword(0x90 + 0x24 * slot) != 0;
+							const auto roll = dword(0x90 + 0x24 * slot + 0x18);
+							const auto rarity = dword(0x90 + 0x24 * slot + 0x14);
+							rollsInRange = rollsInRange && roll >= 1 && roll <= 100 && rarity <= 6;
+						}
+						Report("cash-out-block-is-whole-and-sane",
+							staleBytes == 0 && dna == 50 && xpBefore <= 2410500 && xpAfter <= 2410500 && xpBefore <= xpAfter &&
+								items == 4 && rollsInRange,
+							std::format("staleBytes={} dna={:#x} xpBefore={} xpAfter={} items={} rollsInRange={}", staleBytes, dna,
+								xpBefore, xpAfter, items, rollsInRange));
 					}
-					Report("cash-out-block-is-whole-and-sane",
-						staleBytes == 0 && dna == 50 && xpBefore <= 2410500 && xpAfter <= 2410500 && xpBefore <= xpAfter &&
-							items == 4 && rollsInRange,
-						std::format("staleBytes={} dna={:#x} xpBefore={} xpAfter={} items={} rollsInRange={}", staleBytes, dna,
-							xpBefore, xpAfter, items, rollsInRange));
+					// Nothing in the cash-out fell back to the placeholders, and every item was rolled.
+					const auto& fallback = mGame.GetCashOutFallback();
+					Report("cash-out-used-the-game-rules",
+						Game::Config::GetBool(Game::CONFIG_LOOT_REWARDS) && fallback.empty() && dword(0x90) != 0,
+						std::format("lootRewards={} fallback=[{}] status=[{}]", Game::Config::GetBool(Game::CONFIG_LOOT_REWARDS),
+							fallback, Game::LootTables::Get()->status));
 				}
 
 				// The vote's end-of-level panel names row p after the player whose index is at 0x75+0x19p of
@@ -2586,7 +3178,8 @@ namespace {
 				mPackets->clear();
 				const auto lines = TraceOf(agent, [&] {
 					turn(agent->GetId(), nan, 0.f, 0.f);
-					facing(agent->GetId(), glm::vec3(nan, 0.f, 0.f), target->GetId());
+					// As the game's scripts call it: (id, x, y, z, target).
+					facing(agent->GetId(), nan, 0.f, 0.f, target->GetId());
 					Wait(100);
 				});
 				const auto refused = CountLines(lines, "BAD POSITION ");
@@ -2597,6 +3190,188 @@ namespace {
 					std::format("refused={} unsent={} unchanged={}", refused, unsent, unchanged));
 				agent->MarkForDeletion();
 				target->MarkForDeletion();
+			}
+
+			// Behavior_Strafe (and SmallStrafe, StrafeOrIdle, ability_strafe, two more) call
+			// nLocomotion.MoveToPointWhileFacingTarget(id, x, y, z, target) with three numbers. The engine's
+			// function takes a vec3, and the one that turns the numbers into it left this name out, so every
+			// strafe ended in a Lua error and the mob stood still (play test of 2026-11-29, level 1-2: 156
+			// errors from one Acid Shell). The walk it starts faces its target (goal flags 0x101).
+			void CheckStrafeMoveTakesNumbers() {
+				auto agent = Spawn();
+				auto target = Spawn();
+				if (!agent || !target || !agent->HasLocomotionData()) {
+					Report("strafe-move-takes-numbers", false, "no agent");
+					return;
+				}
+				const glm::vec3 start(-640.f, -680.f, 0.f);
+				agent->SetPosition(start);
+				target->SetPosition(start + glm::vec3(0.f, 10.f, 0.f));
+				Wait(100);
+
+				const auto& locomotion = agent->GetLocomotionData();
+				const auto goal = start + glm::vec3(8.f, 0.f, 0.f);
+				sol::protected_function facing = mState["nLocomotion"]["MoveToPointWhileFacingTarget"];
+				bool called = false;
+				std::string error = "-";
+				const auto lines = TraceOf(agent, [&] {
+					sol::protected_function_result result = facing(agent->GetId(), goal.x, goal.y, goal.z, target->GetId());
+					called = result.valid();
+					if (!called) {
+						error = sol::error(result).what();
+						error = error.substr(0, error.find('\n')).substr(0, 60);
+					}
+					Wait(300);
+				});
+				const auto flags = locomotion->GetGoalFlags();
+				const bool facesTarget = flags == 0x101 && locomotion->GetTargetId() == target->GetId();
+				const float walked = agent->GetPosition().x - start.x;
+				const auto commands = CountLines(lines, "COMMAND ");
+				Report("strafe-move-takes-numbers", called && facesTarget && walked > 0.2f && walked < 8.f && commands == 1,
+					std::format("called={} flags=0x{:03x} facesTarget={} walked={:.2f} commands={} error={}", called, flags, facesTarget,
+						walked, commands, error));
+				agent->MarkForDeletion();
+				target->MarkForDeletion();
+			}
+
+			// nThread.MoveTowardObject (client 0xa08fd0) did not exist: every charge that waits on it ended in
+			// a Lua error at the call (ability_swipe, ability_nomadspecialone_charge and seven more). It walks
+			// the agent at its target and goes on with true once both footprints plus the distance separate
+			// them; with false when its timeout runs out first, when the target is gone, and at once when
+			// there is no target. nLocomotion.DistanceToObstacle answers without a mesh as an open field.
+			void CheckMoveTowardObjectWaitsForReach() {
+				auto agent = Spawn();
+				auto target = Spawn();
+				auto far = Spawn();
+				if (!agent || !target || !far || !agent->HasLocomotionData()) {
+					Report("move-toward-object-waits-for-reach", false, "no agent");
+					return;
+				}
+				const glm::vec3 start(-640.f, -760.f, 0.f);
+				agent->SetPosition(start);
+				// Close: the check mob walks 2 m a second.
+				target->SetPosition(start + glm::vec3(6.f, 0.f, 0.f));
+				far->SetPosition(start + glm::vec3(0.f, 400.f, 0.f));
+				Wait(100);
+
+				const auto& locomotion = agent->GetLocomotionData();
+				const float reach = 1.f + agent->GetFootprintRadius() + target->GetFootprintRadius();
+				sol::protected_function moveToward = mState["ModifierCheckMoveToward"];
+
+				// Reached: it waits while it walks, and goes on within reach.
+				sol::table reached = mState.create_table();
+				moveToward(agent->GetId(), target->GetId(), 1.f, 0.f, reached);
+				Wait(200);
+				const bool waited = !reached.get_or("done", false) && locomotion->IsWalking() && locomotion->GetTargetId() == target->GetId();
+				for (int waitedMs = 0; waitedMs < 4000 && !reached.get_or("done", false); waitedMs += 100) {
+					Wait(100);
+				}
+				const float gap = glm::distance(agent->GetPosition(), target->GetPosition());
+				const bool arrived = reached.get_or("done", false) && reached.get_or("reached", false) && gap <= reach + 0.1f && gap > reach - 1.f;
+
+				// Too far for its timeout: false after about half a second, still on its way.
+				sol::table late = mState.create_table();
+				moveToward(agent->GetId(), far->GetId(), 0.f, 0.5f, late);
+				Wait(300);
+				const bool stillWaiting = !late.get_or("done", false);
+				Wait(500);
+				const bool timedOut = late.get_or("done", false) && !late.get_or("reached", true);
+
+				// Its target goes while it walks: false.
+				sol::table lost = mState.create_table();
+				moveToward(agent->GetId(), far->GetId(), 0.f, 0.f, lost);
+				Wait(200);
+				far->MarkForDeletion();
+				Wait(300);
+				const bool targetGone = lost.get_or("done", false) && !lost.get_or("reached", true);
+
+				// No target at all: false, and at once.
+				sol::table none = mState.create_table();
+				moveToward(agent->GetId(), 0, 0.f, 0.f, none);
+				Wait(100);
+				const bool noTarget = none.get_or("done", false) && !none.get_or("reached", true);
+
+				sol::protected_function obstacle = mState["ModifierCheckDistanceToObstacle"];
+				const float open = obstacle(agent->GetId(), 1.f, 0.f, 0.f).get<float>();
+				const float nowhere = obstacle(agent->GetId(), 0.f, 0.f, 0.f).get<float>();
+				const bool openField = mGame.GetNavMesh() != nullptr || (open == 1000.f && nowhere == 0.f);
+
+				Report("move-toward-object-waits-for-reach", waited && arrived && stillWaiting && timedOut && targetGone && noTarget && openField,
+					std::format("waited={} arrived={} gap={:.2f} reach={:.2f} stillWaiting={} timedOut={} targetGone={} noTarget={} obstacle={:.0f},{:.0f}",
+						waited, arrived, gap, reach, stillWaiting, timedOut, targetGone, noTarget, open, nowhere));
+				sol::protected_function stop = mState["nLocomotion"]["Stop"];
+				stop(agent->GetId());
+				agent->MarkForDeletion();
+				target->MarkForDeletion();
+			}
+
+			// nThread.MoveTowardPoint (client 0xa08ea0), which only ability_nomadspacetimeagent_blink calls: a
+			// plain walk to the point, and the thread goes on when the walk is over.
+			void CheckMoveTowardPointWaitsForWalk() {
+				auto agent = Spawn();
+				if (!agent || !agent->HasLocomotionData()) {
+					Report("move-toward-point-waits-for-walk", false, "no agent");
+					return;
+				}
+				const glm::vec3 start(-640.f, -800.f, 0.f);
+				agent->SetPosition(start);
+				Wait(100);
+
+				const auto goal = start + glm::vec3(6.f, 0.f, 0.f);
+				sol::table result = mState.create_table();
+				sol::protected_function moveToward = mState["ModifierCheckMoveTowardPoint"];
+				moveToward(agent->GetId(), goal.x, goal.y, goal.z, 0.f, result);
+				Wait(200);
+				const bool waited = !result.get_or("done", false) && agent->GetLocomotionData()->IsWalking();
+				for (int waitedMs = 0; waitedMs < 4000 && !result.get_or("done", false); waitedMs += 100) {
+					Wait(100);
+				}
+				// It goes on once its centre is within its footprint of the point (0xa08740), a little before
+				// the walk's end: a wait that only ended with the walk left 0.00 here, this one about 0.9.
+				const float left = glm::distance(agent->GetPosition(), goal);
+				const bool there = result.get_or("done", false) && left < agent->GetFootprintRadius() + 0.1f && left > 0.4f;
+				Report("move-toward-point-waits-for-walk", waited && there,
+					std::format("waited={} there={} left={:.2f}", waited, there, left));
+				agent->MarkForDeletion();
+			}
+
+			// The object tree's root box is +-2500 and six levels reach past it (zelems_3's last horde arena
+			// is at y -2800). An object out there was dropped from the tree, so no search found it: every
+			// projectile flew through its target and nothing aggroed by range (play test of 2026-11-29, 1-2:
+			// the horde could not be killed). One made out there and one that walks out there are both found.
+			void CheckObjectsPastWorldBoxAreFound() {
+				auto made = Spawn();
+				auto moved = Spawn();
+				if (!made || !moved) {
+					Report("objects-past-world-box-are-found", false, "no agent");
+					return;
+				}
+				const glm::vec3 far(2349.f, -2805.f, 1.5f);
+				// Made there: its first place in the tree is outside the box.
+				made->SetPosition(far);
+				// Moved there: in the tree first, inside the box.
+				moved->SetPosition(glm::vec3(-640.f, -720.f, 0.f));
+				Wait(100);
+				moved->SetPosition(far + glm::vec3(3.f, 0.f, 0.f));
+				Wait(100);
+
+				const auto has = [](const std::vector<Game::ObjectPtr>& objects, const Game::ObjectPtr& object) {
+					return std::find(objects.begin(), objects.end(), object) != objects.end();
+				};
+				auto& objects = mGame.GetObjectManager();
+				const auto near = objects.GetObjectsInRadius(Game::BoundingSphere(far, 10.f), { Game::NounType::Creature });
+				const bool foundMade = has(near, made);
+				const bool foundMoved = has(near, moved);
+				// And back inside the box it is found there, and no longer out here.
+				const glm::vec3 inside(-640.f, -720.f, 0.f);
+				moved->SetPosition(inside);
+				Wait(100);
+				const bool foundBack = has(objects.GetObjectsInRadius(Game::BoundingSphere(inside, 10.f), { Game::NounType::Creature }), moved);
+				const bool goneFromFar = !has(objects.GetObjectsInRadius(Game::BoundingSphere(far, 10.f), { Game::NounType::Creature }), moved);
+				Report("objects-past-world-box-are-found", foundMade && foundMoved && foundBack && goneFromFar,
+					std::format("foundMade={} foundMoved={} foundBack={} goneFromFar={}", foundMade, foundMoved, foundBack, goneFromFar));
+				made->MarkForDeletion();
+				moved->MarkForDeletion();
 			}
 
 			// nLocomotion.MoveToPointWithinRange waits for its walk. Cut short (a knockback's Stop), the
@@ -4748,6 +5523,593 @@ namespace {
 				StopHero(rig);
 			}
 
+			// A player clicks one of the level's destructible machines (LEVEL_DESTRUCTIBLES). INFERRED that the
+			// client lets it, the machine being on team 0 with a combatant component: the check sends the
+			// request itself, and no client code is cited for the client's pick or target filter. The
+			// Sentinel's swing is answered and played and lets go of the hero, and the next request is
+			// answered: the hero is not held. Its hit
+			// reaches nothing: the machine has no health on the server (no hostile target), no area query (the
+			// swing's arc, the AI's perception, an area attack, a trigger volume) finds it, and a script's own
+			// TakeDamage on it lands nothing and sends no damage number. The swing pays as one at the air does
+			// (`paid`); a script that checks its target first pays nothing and has the cooldown its reply
+			// announced cleared (EndUnpaidRequest). The machine stays as it was. 1-1's scitech_3 3352690090
+			// (zelems_1_Smart_Objects_2), made as the level makes them and moved beside the hero.
+			void CheckHeroAttackOnMachineIsRefused() {
+				constexpr const char* name = "hero-attack-on-a-machine-is-refused";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-1040.f, 400.f, 0.f);
+				auto rig = StartHero(base);
+				Game::Markerset markerset;
+				Game::MarkerPtr marker;
+				if (markerset.Load("", "zelems_1_Smart_Objects_2.Markerset")) {
+					for (const auto& candidate : markerset.GetMarkers()) {
+						marker = candidate->GetId() == 3352690090u ? candidate : marker;
+					}
+				}
+				uint32_t gfxState = 0;
+				// As before the machines could break (LEVEL_BREAKABLES false).
+				ScopedConfig unbreakable(Game::ConfigKey::CONFIG_LEVEL_BREAKABLES, "false");
+				const auto machine = marker ? Game::LevelDestructibles::CreateOne(mGame.GetObjectManager(), marker, gfxState) : nullptr;
+				if (!rig.hero || !rig.enemy || !machine || !mLua.GetAbility(basicId)) {
+					Report(name, false, std::format("hero={} marker={} machine={}", rig.hero != nullptr, marker != nullptr, machine != nullptr));
+					if (machine) {
+						machine->MarkForDeletion();
+					}
+					StopHero(rig);
+					return;
+				}
+				// Only the machine within reach.
+				rig.enemy->SetPosition(base + glm::vec3(0.f, 60.f, 0.f));
+				machine->SetPosition(base + glm::vec3(2.f, 0.f, 0.f));
+				mGame.SendObjectCreate(machine);
+				RunHero(100, [] { return false; });
+
+				auto lines = std::make_shared<std::vector<std::string>>();
+				auto actions = rig.actions;
+				mLua.SetTraceObserver([lines, actions](const std::string& line) {
+					lines->push_back(line);
+					if (line.starts_with("ACTION ")) {
+						actions->push_back(line);
+					}
+				});
+				const auto traced = [&lines](const std::string& prefix) {
+					return std::count_if(lines->begin(), lines->end(), [&prefix](const std::string& line) { return line.starts_with(prefix); });
+				};
+				const std::string machineHit = std::format("COMBAT target={} ", machine->GetId());
+
+				// The swing, as the client sends a click on the machine.
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, machine, RakNet::ActionCommand::UseCharacterAbility, 131, 0), basicId);
+				const bool answered = rig.Reply(1, 131).has_value();
+				RunHero(1500, [&] { return rig.Reply(4, 131).has_value(); });
+				const bool released = rig.Reply(4, 131).has_value();
+				const bool paid = traced(std::format("ACTION unpaid object={} ability={}", rig.hero->GetId(), basicId)) == 0;
+				RunHero(500, [&] { return mGame.IsCastReady(rig.hero, basicId, 1); });
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, machine, RakNet::ActionCommand::UseCharacterAbility, 132, 1), basicId);
+				const bool nextAnswered = rig.Reply(1, 132).has_value();
+				RunHero(1500, [&] { return rig.Reply(4, 132).has_value(); });
+
+				// A script's own hit on it, and what an area query sees.
+				sol::protected_function hit = mState["ModifierCheckSnapshotHit"];
+				sol::protected_function_result result = hit(rig.hero->GetId(), machine->GetId(), 50.f);
+				const bool scriptHitRefused = result.valid() && !result.get<bool>(0);
+				const auto near = mGame.GetObjectManager().GetObjectsInRadius(Game::BoundingSphere(machine->GetPosition(), 6.f), {});
+				const bool hidden = std::none_of(near.begin(), near.end(), [&machine](const Game::ObjectPtr& object) { return object == machine; });
+				const auto region = mGame.GetObjectManager().GetObjectsInRegion(
+					Game::BoundingBox(machine->GetPosition() - glm::vec3(6.f), machine->GetPosition() + glm::vec3(6.f)), {});
+				const bool hiddenInRegion = std::none_of(region.begin(), region.end(), [&machine](const Game::ObjectPtr& object) { return object == machine; });
+
+				const auto hits = traced(machineHit);
+				const auto errors = traced("ERROR");
+				const bool kept = !machine->IsMarkedForDeletion() && !machine->HasCombatantData() && machine->GetHealth() == 0.f &&
+					machine->GetAI() == nullptr && !machine->HasCollision() && machine->IsLevelScenery();
+				Report(name, answered && released && nextAnswered && scriptHitRefused && hidden && hiddenInRegion && hits == 0 && errors == 0 && kept &&
+					gfxState == utils::hash_id("alive"),
+					std::format("answered={} released={} paid={} nextAnswered={} scriptHitRefused={} hiddenFromRadius={} hiddenFromRegion={} hitsOnMachine={} "
+						"errors={} kept={} alive={}", answered, released, paid, nextAnswered, scriptHitRefused, hidden, hiddenInRegion, hits, errors, kept,
+						gfxState == utils::hash_id("alive")));
+				machine->MarkForDeletion();
+				StopHero(rig);
+			}
+
+			// The machines break (LEVEL_BREAKABLES): each has its class's health (baseHealth 1, scaled), so a
+			// hero's swing at one breaks it. It stays, at no health, and runs its AIDefinition's death ability
+			// (InstrumentDeath2): the explosion breaks the machine 4.5 m behind it (radius 6, its own team) but
+			// not the one 30 m off. A shot's sweep and a script's own area query find a standing machine; the
+			// server's own queries (the AI's by type, an untyped one for a trigger volume) still do not.
+			void CheckHeroBreaksMachine() {
+				constexpr const char* name = "hero-breaks-a-machine";
+				constexpr const char* chainName = "machine-explosion-breaks-its-neighbour";
+				constexpr const char* queryName = "machine-is-found-by-shots-and-scripts-only";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-1040.f, 460.f, 0.f);
+				auto rig = StartHero(base);
+				Game::Markerset markerset;
+				Game::MarkerPtr marker;
+				if (markerset.Load("", "zelems_1_Smart_Objects_2.Markerset")) {
+					for (const auto& candidate : markerset.GetMarkers()) {
+						marker = candidate->GetId() == 3352690090u ? candidate : marker;
+					}
+				}
+				ScopedConfig breakable(Game::ConfigKey::CONFIG_LEVEL_BREAKABLES, "true");
+				uint32_t gfxState = 0;
+				std::vector<Game::ObjectPtr> machines;
+				for (const float x : { 2.f, 6.5f, 32.f }) {
+					auto machine = marker ? Game::LevelDestructibles::CreateOne(mGame.GetObjectManager(), marker, gfxState) : nullptr;
+					if (machine) {
+						machine->SetPosition(base + glm::vec3(x, 0.f, 0.f));
+						mGame.SendObjectCreate(machine);
+						machines.push_back(machine);
+					}
+				}
+				const auto cleanup = [&] {
+					for (const auto& machine : machines) {
+						machine->MarkForDeletion();
+					}
+					StopHero(rig);
+				};
+				if (!rig.hero || !rig.enemy || machines.size() != 3 || !mLua.GetAbility(basicId)) {
+					for (const auto check : { name, chainName, queryName }) {
+						Report(check, false, std::format("hero={} marker={} machines={}", rig.hero != nullptr, marker != nullptr, machines.size()));
+					}
+					cleanup();
+					return;
+				}
+				rig.enemy->SetPosition(base + glm::vec3(0.f, 60.f, 0.f));
+				RunHero(100, [] { return false; });
+				const auto& near = machines[0];
+				const auto& behind = machines[1];
+				const auto& far = machines[2];
+
+				// What finds a standing machine.
+				auto& objects = mGame.GetObjectManager();
+				const auto has = [](const std::vector<Game::ObjectPtr>& found, const Game::ObjectPtr& wanted) {
+					return std::find(found.begin(), found.end(), wanted) != found.end();
+				};
+				const Game::BoundingSphere around(far->GetPosition(), 6.f);
+				const bool serverBlind = !has(objects.GetObjectsInRadius(around, {}), far) &&
+					!has(objects.GetObjectsInRadius(around, { Game::NounType::Creature }, true), far);
+				const bool scriptSees = has(objects.GetObjectsInRadius(around, {}, true), far);
+				const glm::vec3 muzzle = far->GetPosition() + glm::vec3(0.f, -8.f, 1.f);
+				const glm::vec3 past = far->GetPosition() + glm::vec3(0.f, 8.f, 1.f);
+				const std::vector<Game::NounType> bodies { Game::NounType::Creature, Game::NounType::DestructibleOrnament };
+				const auto swept = objects.SweepObjects(muzzle, past, glm::vec3(0.2f), bodies, 0, nullptr, true);
+				const bool shotHits = std::ranges::any_of(swept, [&far](const auto& hit) { return hit.id == far->GetId(); });
+				const auto sweptOld = objects.SweepObjects(muzzle, past, glm::vec3(0.2f), bodies, 0, nullptr);
+				const bool plainSweepMisses = std::ranges::none_of(sweptOld, [&far](const auto& hit) { return hit.id == far->GetId(); });
+				// What DestroyAllDestructables reads: the count at its Init, and for each death the NPC type
+				// Destructible and a marker id that is not the number 0.
+				sol::protected_function_result objectiveFacts = mState.safe_script(std::format(R"lua(
+					local id = {}
+					return nObjective.GetRegisteredDestructibles(), nGameObject.GetNPCType(id) == nNPCType.Destructible, nGameObject.GetMarkerID(id) ~= 0
+				)lua", far->GetId()), sol::script_pass_on_error);
+				const size_t standingBefore = mGame.CountBreakables();
+				const bool objectiveReady = objectiveFacts.valid() && objectiveFacts.get<int>(0) == static_cast<int>(standingBefore) &&
+					standingBefore >= 3 && objectiveFacts.get<bool>(1) && objectiveFacts.get<bool>(2);
+				const bool standing = objectiveReady && std::ranges::all_of(machines, [](const Game::ObjectPtr& machine) {
+					return machine->IsBreakable() && machine->HasCombatantData() && machine->GetHealth() > 0 && machine->IsTargetable() &&
+						machine->GetAI() == nullptr && machine->IsBodyCollidable();
+				});
+				Report(queryName, standing && serverBlind && scriptSees && shotHits && plainSweepMisses,
+					std::format("standing={} objectiveReady={} health={:.2f} serverBlind={} scriptSees={} shotHits={} plainSweepMisses={}", standing,
+						objectiveReady, far->GetHealth(), serverBlind, scriptSees, shotHits, plainSweepMisses));
+
+				auto lines = std::make_shared<std::vector<std::string>>();
+				auto actions = rig.actions;
+				mLua.SetTraceObserver([lines, actions](const std::string& line) {
+					lines->push_back(line);
+					if (line.starts_with("ACTION ")) {
+						actions->push_back(line);
+					}
+				});
+				const auto traced = [&lines](const std::string& prefix) {
+					return std::count_if(lines->begin(), lines->end(), [&prefix](const std::string& line) { return line.starts_with(prefix); });
+				};
+
+				// The swing, as the client sends a click on the machine.
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, near, RakNet::ActionCommand::UseCharacterAbility, 141, 0), basicId);
+				const bool answered = rig.Reply(1, 141).has_value();
+				RunHero(1500, [&] { return rig.Reply(4, 141).has_value(); });
+				RunHero(300, [] { return false; });
+				const bool broken = near->GetHealth() <= 0 && near->HasCombatantData() && !near->IsMarkedForDeletion() && !near->IsBodyCollidable();
+				const auto hit = traced(std::format("COMBAT target={} ", near->GetId()));
+				const auto breaks = traced(std::format("BREAK object={} ", near->GetId()));
+				const bool deathAbility = std::ranges::any_of(*lines, [&near](const std::string& line) {
+					return line.starts_with(std::format("BREAK object={} ", near->GetId())) && line.ends_with("ability=InstrumentDeath2");
+				});
+				const auto errors = traced("ERROR");
+				Report(name, answered && broken && hit >= 1 && breaks == 1 && deathAbility && errors == 0,
+					std::format("answered={} broken={} health={:.2f} hits={} breaks={} deathAbility={} errors={}", answered, broken, near->GetHealth(), hit,
+						breaks, deathAbility, errors));
+
+				const bool chained = behind->GetHealth() <= 0 && !behind->IsMarkedForDeletion() &&
+					traced(std::format("BREAK object={} ", behind->GetId())) == 1;
+				const bool farStands = far->GetHealth() > 0 && traced(std::format("BREAK object={} ", far->GetId())) == 0;
+				const bool heroUnhurt = rig.hero->GetHealth() >= rig.hero->GetMaxHealth();
+				// Two broke: the objective's count of those standing went down by two.
+				const bool counted = mGame.CountBreakables() + 2 == standingBefore;
+				Report(chainName, chained && farStands && heroUnhurt && counted,
+					std::format("neighbourBroken={} farStands={} heroUnhurt={} standing={}->{}", chained, farStands, heroUnhurt, standingBefore,
+						mGame.CountBreakables()));
+
+				mLua.SetTraceObserver({});
+				cleanup();
+			}
+
+			// nGameObject.IsSameSpecies (0xa03d10): two objects of one noun are, of two nouns are not, and a missing one
+			// is not. The Zelem packfly's and the Scaldron copter's passives ask it, so a horde of them needs it. And
+			// nGameObject.GetAssetNameWithType (0xa080d0), which modifier_resurrect compares.
+			void CheckIsSameSpecies() {
+				constexpr const char* name = "is-same-species-compares-nouns";
+				auto first = Spawn();
+				auto second = Spawn();
+				auto other = SpawnNoun("ZelemBasicPackfly.Noun");
+				if (!first || !second || !other) {
+					Report(name, false, std::format("first={} second={} other={}", first != nullptr, second != nullptr, other != nullptr));
+					return;
+				}
+				sol::protected_function_result result = mState.safe_script(std::format(R"lua(
+					return nGameObject.IsSameSpecies({0}, {1}), nGameObject.IsSameSpecies({0}, {2}), nGameObject.IsSameSpecies({0}, 0),
+						nGameObject.IsSameSpecies({2}, {2}),
+						nGameObject.GetAssetNameWithType({0}) == nGameObject.GetAssetNameWithType({1}),
+						nGameObject.GetAssetNameWithType({0}) ~= nGameObject.GetAssetNameWithType({2}),
+						nGameObject.GetAssetNameWithType({2}) == "ZelemBasicPackfly.Noun", nGameObject.GetAssetNameWithType(0) == nil
+				)lua", first->GetId(), second->GetId(), other->GetId()), sol::script_pass_on_error);
+				const bool valid = result.valid();
+				const bool same = valid && result.get<bool>(0);
+				const bool differ = valid && !result.get<bool>(1);
+				const bool missing = valid && !result.get<bool>(2);
+				const bool self = valid && result.get<bool>(3);
+				// GetAssetNameWithType: the noun's name with its type, the same for one noun, nothing for a missing object.
+				const bool names = valid && result.get<bool>(4) && result.get<bool>(5) && result.get<bool>(6) && result.get<bool>(7);
+				Report(name, same && differ && missing && self && names, std::format("valid={} same={} differ={} missing={} self={} assetNames={}", valid,
+					same, differ, missing, self, names));
+				for (const auto& object : { first, second, other }) {
+					object->MarkForDeletion();
+				}
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// A death state that cannot interrupt another animation (game/animstates.h) is sent again for 2.1 s
+			// after the death, and no longer once the body is revived; one that interrupts by itself is sent
+			// once. The table is the client's (states.tsv); the check puts the mob's own death state in a copy
+			// of it, with and without the flag.
+			void CheckDeathAnimationIsSentAgain() {
+				constexpr const char* name = "death-that-cannot-interrupt-is-sent-again";
+				ScopedConfig on(Game::ConfigKey::CONFIG_DEATH_ANIMATION_RESEND, "true");
+				auto& table = Game::AnimStates::Instance();
+				const Game::AnimStates before = table;
+				auto first = Spawn();
+				auto second = Spawn();
+				auto third = Spawn();
+				if (!first || !second || !third) {
+					Report(name, false, "no mob");
+					return;
+				}
+				// The server's sends of a state to a mob, by the packets themselves (the trace folds repeats).
+				const size_t pendingBefore = mGame.GetDeathResendCount();
+				const uint32_t state = utils::hash_id("zlm_minn_sp_3_death_melee");
+				const uint32_t loud = utils::hash_id("gen_death_melee");
+				table = Game::AnimStates::Parse("zlm_minn_sp_3_death_melee\t0\t0\ngen_death_melee\t1\t0\n");
+
+				first->SetHealth(0.f);
+				mGame.SendDeathAnimation(first, state);
+				const bool queued = mGame.GetDeathResendCount() == pendingBefore + 1;
+				const auto firstSent = first->GetLastAnimationPlayTime();
+				for (int waited = 0; waited < 500; waited += 10) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					mGame.UpdateDeathAnimations(0);
+				}
+				const bool sentAgain = first->GetLastAnimationPlayTime() > firstSent && first->GetLastAnimationState() == state;
+
+				// One that interrupts by itself: once.
+				second->SetHealth(0.f);
+				mGame.SendDeathAnimation(second, loud);
+				const bool loudOnce = mGame.GetDeathResendCount() == pendingBefore + 1;
+
+				// Revived: no more.
+				third->SetHealth(0.f);
+				mGame.SendDeathAnimation(third, state);
+				const bool thirdQueued = mGame.GetDeathResendCount() == pendingBefore + 2;
+				third->SetHealth(third->GetMaxHealth());
+				mGame.UpdateDeathAnimations(0);
+				const bool revivedDropped = mGame.GetDeathResendCount() == pendingBefore + 1;
+
+				// And it stops by itself.
+				for (int waited = 0; waited < 2300 && mGame.GetDeathResendCount() > pendingBefore; waited += 10) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					mGame.UpdateDeathAnimations(0);
+				}
+				const bool ended = mGame.GetDeathResendCount() == pendingBefore;
+
+				// Off, or without the table: once.
+				bool offOnce = false;
+				{
+					ScopedConfig off(Game::ConfigKey::CONFIG_DEATH_ANIMATION_RESEND, "false");
+					mGame.SendDeathAnimation(first, state);
+					offOnce = mGame.GetDeathResendCount() == pendingBefore;
+				}
+				table = Game::AnimStates();
+				mGame.SendDeathAnimation(first, state);
+				const bool noTableOnce = mGame.GetDeathResendCount() == pendingBefore;
+				table = before;
+
+				Report(name, queued && sentAgain && loudOnce && thirdQueued && revivedDropped && ended && offOnce && noTableOnce,
+					std::format("queued={} sentAgain={} loudOnce={} revivedDropped={} ended={} offOnce={} noTableOnce={} tableStates={}", queued,
+						sentAgain, loudOnce, thirdQueued && revivedDropped, ended, offOnce, noTableOnce, before.Count()));
+				for (const auto& mob : { first, second, third }) {
+					mob->MarkForDeletion();
+				}
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// A Gravitic Stabilizer (DEST_prefab_islands_instrument_scitech_7) runs its passive once it can
+			// break (LEVEL_BREAKABLES): InstrumentSlowAura, a 12.5 m volume that puts ZelemSlow on its enemies. A
+			// hero 5 m from it is slowed; when the machine breaks the aura ends and the slow comes off.
+			void CheckMachineSlowAura() {
+				constexpr const char* name = "machine-slow-aura-slows-until-broken";
+				ScopedConfig breakable(Game::ConfigKey::CONFIG_LEVEL_BREAKABLES, "true");
+				const glm::vec3 base(-1040.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				Game::Markerset markerset;
+				Game::MarkerPtr marker;
+				const auto stabilizer = utils::hash_id("DEST_prefab_islands_instrument_scitech_7.Noun");
+				if (markerset.Load("", "zelems_1_Smart_Objects_2.Markerset")) {
+					for (const auto& candidate : markerset.GetMarkers()) {
+						if (!marker && candidate->GetNoun() == stabilizer) {
+							marker = candidate;
+						}
+					}
+				}
+				uint32_t gfxState = 0;
+				const auto machine = marker ? Game::LevelDestructibles::CreateOne(mGame.GetObjectManager(), marker, gfxState) : nullptr;
+				if (!rig.hero || !machine) {
+					Report(name, false, std::format("hero={} marker={} machine={}", rig.hero != nullptr, marker != nullptr, machine != nullptr));
+					if (machine) {
+						machine->MarkForDeletion();
+					}
+					StopHero(rig);
+					return;
+				}
+				if (rig.enemy) {
+					rig.enemy->SetPosition(base + glm::vec3(0.f, 60.f, 0.f));
+				}
+				const auto auraId = utils::hash_id("InstrumentSlowAura");
+				const auto slowId = utils::hash_id("ZelemSlow");
+				const bool slowBefore = Manager().FindFirst(rig.hero->GetId(), slowId) != nullptr;
+				machine->SetPosition(base + glm::vec3(5.f, 0.f, 0.f));
+				mGame.SendObjectCreate(machine);
+				// The check world's objects are not sent a create, which is where a level's machine starts its
+				// passive (Instance::SendObjectCreate; the campaign suite's trace has their PASSIVE lines).
+				if (!Manager().FindFirst(machine->GetId(), auraId)) {
+					Game::PassiveModifiers(mLua).Start(machine);
+				}
+				RunHero(1500, [&] { return Manager().FindFirst(rig.hero->GetId(), slowId) != nullptr; });
+				const bool auraRuns = Manager().FindFirst(machine->GetId(), auraId) != nullptr;
+				const bool slowed = Manager().FindFirst(rig.hero->GetId(), slowId) != nullptr;
+				machine->Kill();
+				RunHero(1500, [&] { return Manager().FindFirst(rig.hero->GetId(), slowId) == nullptr; });
+				const bool auraOver = Manager().FindFirst(machine->GetId(), auraId) == nullptr;
+				const bool freed = Manager().FindFirst(rig.hero->GetId(), slowId) == nullptr;
+				Report(name, machine->IsBreakable() && !slowBefore && auraRuns && slowed && auraOver && freed,
+					std::format("breakable={} slowBefore={} auraRuns={} slowed={} auraOver={} freed={}", machine->IsBreakable(), slowBefore, auraRuns,
+						slowed, auraOver, freed));
+				machine->MarkForDeletion();
+				StopHero(rig);
+			}
+
+			// Catalysts (CATALYST_GATE). An account that has not beaten 1-3 starts with them locked, and the
+			// tutorial's nPlayer.UnlockCrystals opens them. Its DropCrystals puts one crystal 1 to 3 m beyond
+			// the hero's edge, which the hero picks up into its first slot. A pickup fills only the slots the
+			// account has (unlock_catalysts): with one slot the second crystal stays on the ground. With the
+			// key off nothing is locked, the tutorial drops nothing and all nine slots take a crystal.
+			void CheckCatalystGate() {
+				constexpr const char* lockName = "catalysts-are-locked-until-their-tutorial";
+				constexpr const char* dropName = "tutorial-drops-a-crystal-by-the-hero";
+				constexpr const char* slotName = "pickup-fills-only-the-accounts-slots";
+				ScopedConfig gate(Game::ConfigKey::CONFIG_CATALYST_GATE, "true");
+				ScopedConfig unlocks(Game::ConfigKey::CONFIG_ABILITY_UNLOCKS, "true");
+				auto rig = StartHero(glm::vec3(-1040.f, 580.f, 0.f));
+				const auto player = mGame.GetPlayerByIndex(0);
+				if (!rig.hero || !player || !player->GetUser()) {
+					for (const auto name : { lockName, dropName, slotName }) {
+						Report(name, false, std::format("hero={} player={}", rig.hero != nullptr, player != nullptr));
+					}
+					StopHero(rig);
+					return;
+				}
+				if (rig.enemy) {
+					rig.enemy->SetPosition(rig.hero->GetPosition() + glm::vec3(0.f, 60.f, 0.f));
+				}
+				auto& account = player->GetUser()->get_account();
+				const uint32_t progressBefore = player->GetChainProgression();
+				const uint32_t slotsBefore = account.unlockCatalysts;
+				const auto clearSlots = [&] {
+					for (uint32_t slot = 0; slot < 9; ++slot) {
+						player->SetCatalyst(Game::Catalyst(), slot);
+					}
+				};
+				const auto filled = [&] {
+					uint32_t count = 0;
+					for (uint32_t slot = 0; slot < 9; ++slot) {
+						count += player->GetCatalyst(slot) ? 1 : 0;
+					}
+					return count;
+				};
+
+				// The lock.
+				account.unlockCatalysts = 1;
+				player->SetChainProgression(0);
+				player->ResetCrystalLock();
+				const bool lockedAtStart = !player->AreCrystalsUnlocked() && player->GetCatalystSlotCount() == 1;
+				player->SetChainProgression(3);
+				player->ResetCrystalLock();
+				const bool openWhenBeaten = player->AreCrystalsUnlocked();
+				player->SetChainProgression(0);
+				player->ResetCrystalLock();
+				sol::protected_function unlock = mState["nPlayer"]["UnlockCrystals"];
+				const sol::protected_function_result unlocked = unlock(0);
+				const bool opened = unlocked.valid() && player->AreCrystalsUnlocked();
+				Report(lockName, lockedAtStart && openWhenBeaten && opened,
+					std::format("lockedAtStart={} openWhenBeaten={} opened={}", lockedAtStart, openWhenBeaten, opened));
+
+				// The tutorial's drop and its pickup.
+				clearSlots();
+				const auto drops = mGame.DropTutorialCrystals(player, rig.hero);
+				const auto first = drops.size() == 1 ? drops.front() : nullptr;
+				const float away = first ? glm::distance(first->GetPosition(), rig.hero->GetPosition()) : -1.f;
+				const float inner = rig.hero->GetFootprintRadius() * 0.5f + 1.f;
+				const bool placed = first && first->GetLootData() && first->GetInteractableData() && away >= inner - 0.01f && away <= inner + 2.01f;
+				if (first) {
+					mGame.InteractWithObject(player, rig.hero, first->GetId());
+				}
+				const bool picked = first && first->IsMarkedForDeletion() && filled() == 1 && static_cast<bool>(player->GetCatalyst(0));
+				Report(dropName, placed && picked, std::format("made={} away={:.2f} inner={:.2f} placed={} picked={} filled={}", drops.size(), away,
+					inner, placed, picked, filled()));
+
+				// One slot: the second crystal stays.
+				const auto second = mGame.DropTutorialCrystals(player, rig.hero);
+				if (!second.empty()) {
+					mGame.InteractWithObject(player, rig.hero, second.front()->GetId());
+				}
+				const bool secondLeft = !second.empty() && !second.front()->IsMarkedForDeletion() && filled() == 1;
+				// Three slots: it goes in now.
+				account.unlockCatalysts = 3;
+				player->ResetCrystalLock();
+				if (!second.empty()) {
+					mGame.InteractWithObject(player, rig.hero, second.front()->GetId());
+				}
+				const bool secondTaken = !second.empty() && second.front()->IsMarkedForDeletion() && filled() == 2 && player->GetCatalystSlotCount() == 3;
+				// Off: nothing locked, nothing dropped, nine slots.
+				bool offOpen = false;
+				{
+					ScopedConfig off(Game::ConfigKey::CONFIG_CATALYST_GATE, "false");
+					player->ResetCrystalLock();
+					offOpen = player->AreCrystalsUnlocked() && player->GetCatalystSlotCount() == 9 && mGame.DropTutorialCrystals(player, rig.hero).empty();
+				}
+				Report(slotName, secondLeft && secondTaken && offOpen,
+					std::format("secondLeft={} secondTaken={} offOpen={} filled={}", secondLeft, secondTaken, offOpen, filled()));
+
+				for (const auto& drop : second) {
+					drop->MarkForDeletion();
+				}
+				clearSlots();
+				account.unlockCatalysts = slotsBefore;
+				player->SetChainProgression(progressBefore);
+				player->ResetCrystalLock();
+				StopHero(rig);
+			}
+
+			// Overdrive (game/overdrive.h). Locked for an account that has not beaten 2-1: the HUD's button
+			// (action command 6) is refused. The tutorial's nPlayer.UnlockOverdrive opens it with a full meter;
+			// the button then runs the Overdrive ability, whose nPlayer.StartOverdrive sets it running with
+			// OverdriveModifier on the hero; it runs out after its 15 s and the modifier ends with it. A fresh
+			// meter starts at 20 and 25 kills fill it.
+			void CheckOverdrive() {
+				constexpr const char* lockName = "overdrive-is-locked-until-its-tutorial";
+				constexpr const char* runName = "overdrive-button-starts-it-and-it-runs-out";
+				constexpr const char* fillName = "overdrive-meter-fills-by-kills";
+				ScopedConfig on(Game::ConfigKey::CONFIG_OVERDRIVE, "true");
+				ScopedConfig unlocks(Game::ConfigKey::CONFIG_ABILITY_UNLOCKS, "true");
+				ScopedConfig forced(Game::ConfigKey::CONFIG_OVERDRIVE_UNLOCKED, "false");
+				auto rig = StartHero(glm::vec3(-1040.f, 520.f, 0.f));
+				const auto player = mGame.GetPlayerByIndex(0);
+				if (!rig.hero || !player) {
+					for (const auto name : { lockName, runName, fillName }) {
+						Report(name, false, std::format("hero={} player={}", rig.hero != nullptr, player != nullptr));
+					}
+					StopHero(rig);
+					return;
+				}
+				if (rig.enemy) {
+					rig.enemy->SetPosition(rig.hero->GetPosition() + glm::vec3(0.f, 60.f, 0.f));
+				}
+				auto lines = std::make_shared<std::vector<std::string>>();
+				auto actions = rig.actions;
+				mLua.SetTraceObserver([lines, actions](const std::string& line) {
+					lines->push_back(line);
+					if (line.starts_with("ACTION ")) {
+						actions->push_back(line);
+					}
+				});
+				const auto traced = [&lines](const std::string& prefix) {
+					return std::count_if(lines->begin(), lines->end(), [&prefix](const std::string& line) { return line.starts_with(prefix); });
+				};
+				const auto press = [&] {
+					mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Overdrive, 0, 0), 0);
+				};
+				const uint32_t progressBefore = player->GetChainProgression();
+
+				// An account at 0: locked, and the button does nothing.
+				player->SetChainProgression(0);
+				player->ResetOverdrive();
+				const auto& meter = player->GetOverdrive();
+				const bool lockedAtStart = meter.locked && meter.energy == 20.f && !player->CanUseOverdrive();
+				press();
+				RunHero(600, [] { return false; });
+				const bool refused = traced("OVERDRIVE refused") == 1 && !player->IsOverdriveCharged();
+				// The 2-1 job's unlock.
+				sol::protected_function unlock = mState["nPlayer"]["UnlockOverdrive"];
+				const sol::protected_function_result unlocked = unlock(0);
+				const bool opened = unlocked.valid() && !meter.locked && meter.energy == 100.f && player->CanUseOverdrive();
+				Report(lockName, lockedAtStart && refused && opened,
+					std::format("lockedAtStart={} refused={} opened={} energy={}", lockedAtStart, refused, opened, meter.energy));
+
+				// The button.
+				press();
+				RunHero(1000, [&] { return player->IsOverdriveCharged(); });
+				const bool started = player->IsOverdriveCharged() && traced("OVERDRIVE start") == 1;
+				const bool modified = std::ranges::any_of(*lines, [](const std::string& line) {
+					return line.starts_with("OVERDRIVE start") && !line.ends_with("modifier=0");
+				});
+				press();
+				const bool secondRefused = traced("OVERDRIVE refused") == 2;
+				RunHero(500, [] { return false; });
+				const float early = meter.energy;
+				// Most of its 15 s at once, then the rest on the clock.
+				mGame.UpdateOverdrive(13.5f);
+				const bool stillOn = player->IsOverdriveCharged() && meter.energy > 0.f && meter.energy < 10.f;
+				RunHero(2500, [&] { return !player->IsOverdriveCharged(); });
+				const bool over = !player->IsOverdriveCharged() && meter.energy == 0.f && traced("OVERDRIVE end") == 1 && !player->CanUseOverdrive();
+				// The modifier went with it: its OverdriveBuildup 1.5 is off the hero.
+				RunHero(300, [] { return false; });
+				const float buildupAfter = rig.hero->GetAttributeValue(Game::AttributeType::OverdriveBuildup);
+				const auto errors = traced("ERROR");
+				Report(runName, started && modified && secondRefused && early > 90.f && early < 100.f && stillOn && over && buildupAfter == 0.f &&
+					errors == 0,
+					std::format("started={} modifier={} secondRefused={} early={:.1f} stillOn={} over={} buildupAfter={} errors={}", started, modified,
+						secondRefused, early, stillOn, over, buildupAfter, errors));
+
+				// A fresh, open meter: 20, then 3.3 a kill.
+				{
+					ScopedConfig open(Game::ConfigKey::CONFIG_OVERDRIVE_UNLOCKED, "true");
+					player->ResetOverdrive();
+				}
+				const bool fresh = !meter.locked && meter.energy == 20.f;
+				int kills = 0;
+				while (!player->CanUseOverdrive() && kills < 100) {
+					mGame.OnOverdriveKill(player->GetId());
+					++kills;
+				}
+				const bool ready = traced("OVERDRIVE ready") == 1;
+				// Off: an empty meter nothing moves, and the button is ignored.
+				bool offQuiet = false;
+				{
+					ScopedConfig off(Game::ConfigKey::CONFIG_OVERDRIVE, "false");
+					player->ResetOverdrive();
+					mGame.OnOverdriveKill(player->GetId());
+					press();
+					RunHero(600, [] { return false; });
+					offQuiet = meter.energy == 0.f && !meter.locked && !player->IsOverdriveCharged() && traced("OVERDRIVE start") == 1;
+				}
+				Report(fillName, fresh && kills == 25 && ready && offQuiet,
+					std::format("fresh={} kills={} ready={} offQuiet={}", fresh, kills, ready, offQuiet));
+
+				mLua.SetTraceObserver({});
+				player->SetChainProgression(progressBefore);
+				player->ResetOverdrive();
+				StopHero(rig);
+			}
+
 			// A type 10 for a request the server could already answer: the client may have predicted it (its
 			// clock runs behind), and the type 2 of a dropped one cut that swing (0x4d64d0 case 2). It is
 			// answered instead; one that still waits is dropped (hero-cancel-keeps-swing).
@@ -4990,6 +6352,99 @@ namespace {
 						accepted.has_value(), accepted ? Field<uint32_t>(accepted->bytes, 0x04) : 0, commit, releasedAfter, picked.has_value(),
 						rig.Reply(4, 112).has_value(), nothingRefused));
 				obelisk->MarkForDeletion();
+				StopHero(rig);
+			}
+
+			// An obelisk's ability is shouldPursue with a range of 1 m: the client sends the touch at the click
+			// and walks there. From out of reach the answer waits (Server::HoldInteraction): nothing while the
+			// hero is far, the accept once it stands by the obelisk; a hero that never gets there is answered
+			// before the client's 3 s busy limit; with INTERACT_REACH false the touch is answered at once.
+			void CheckFarTouchWaitsForHero() {
+				constexpr const char* name = "far-touch-waits-for-the-hero";
+				const auto abilityId = utils::hash_id("InteractHealthObelisk");
+				auto rig = StartHero(glm::vec3(-680.f, 440.f, 0.f));
+				if (!rig.hero || !mLua.GetAbility(abilityId)) {
+					Report(name, false, std::format("hero={}", rig.hero != nullptr));
+					StopHero(rig);
+					return;
+				}
+				const glm::vec3 start = rig.hero->GetPosition();
+				// A fresh obelisk for each touch: its ability uses it up.
+				std::vector<Game::ObjectPtr> obelisks;
+				const auto obeliskAt = [&](const glm::vec3& offset) {
+					auto obelisk = Spawn();
+					if (obelisk) {
+						obelisk->SetTeam(0);
+						obelisk->SetPosition(start + offset);
+						const auto& data = obelisk->CreateInteractableData();
+						data->SetAbility(abilityId);
+						data->SetUsesAllowed(1);
+						data->SetTimesUsed(0);
+						obelisks.push_back(obelisk);
+					}
+					return obelisk;
+				};
+				const auto touch = [&](const Game::ObjectPtr& obelisk, uint8_t sync) {
+					auto command = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::UseInteractableObject, sync, 0);
+					command.value = obelisk ? obelisk->GetId() : 0;
+					mGame.DriveActionCommand(rig.hero, command, 0);
+				};
+				const auto park = [&] {
+					rig.hero->SetPosition(start);
+					mGame.GetHeroWalker().End(rig.hero, "check", start);
+				};
+
+				// Far, and kept far: nothing for a second, then the hero is put by the obelisk.
+				const auto first = obeliskAt(glm::vec3(0.f, 14.f, 0.f));
+				touch(first, 131);
+				const float gapAtTouch = first ? glm::distance(rig.hero->GetPosition(), first->GetPosition()) : 0.f;
+				const bool heldAtOnce = !rig.Reply(1, 131).has_value() && !rig.Reply(2, 131).has_value();
+				park();
+				RunHero(1000, [&] { rig.hero->SetPosition(start); return rig.Reply(1, 131).has_value(); });
+				const bool heldWhileFar = !rig.Reply(1, 131).has_value() && !rig.Reply(2, 131).has_value();
+				if (first) {
+					rig.hero->SetPosition(first->GetPosition() - glm::vec3(0.f, 1.f, 0.f));
+				}
+				RunHero(500, [&] { return rig.Reply(1, 131).has_value(); });
+				const auto accepted = rig.Reply(1, 131);
+				const bool acceptedThere = accepted && Field<uint32_t>(accepted->bytes, 0x04) == abilityId;
+				RunHero(2500, [&] { return rig.Reply(4, 131).has_value(); });
+
+				// Far for good: answered before the client's busy limit all the same.
+				park();
+				const auto second = obeliskAt(glm::vec3(14.f, 0.f, 0.f));
+				touch(second, 132);
+				const auto sentAt = utils::get_milliseconds();
+				RunHero(3500, [&] { rig.hero->SetPosition(start); return rig.Reply(1, 132).has_value(); });
+				const auto waited = static_cast<int64_t>(utils::get_milliseconds() - sentAt);
+				const bool lateAnswer = rig.Reply(1, 132).has_value() && !rig.Reply(2, 132).has_value() && waited >= 2500 && waited <= 3000;
+				RunHero(2500, [&] { return rig.Reply(4, 132).has_value(); });
+
+				// A move while it waits takes its place: refused, as the client's own queue drops it.
+				park();
+				const auto third = obeliskAt(glm::vec3(-14.f, 0.f, 0.f));
+				touch(third, 133);
+				auto move = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Movement, 0, 0);
+				move.movement.goalPosition = start + glm::vec3(0.f, -3.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, move, 0);
+				const bool movedOff = rig.Reply(2, 133).has_value() && !rig.Reply(1, 133).has_value();
+
+				// Off: at once.
+				park();
+				const auto fourth = obeliskAt(glm::vec3(0.f, -14.f, 0.f));
+				{
+					ScopedConfig off(Game::ConfigKey::CONFIG_INTERACT_REACH, "false");
+					touch(fourth, 134);
+				}
+				const bool offAtOnce = rig.Reply(1, 134).has_value();
+				RunHero(2500, [&] { return rig.Reply(4, 134).has_value(); });
+
+				Report(name, gapAtTouch > 10.f && heldAtOnce && heldWhileFar && acceptedThere && lateAnswer && movedOff && offAtOnce,
+					std::format("gap={:.1f} heldAtOnce={} heldWhileFar={} acceptedThere={} lateAnswer={} waited={}ms movedOff={} offAtOnce={}",
+						gapAtTouch, heldAtOnce, heldWhileFar, acceptedThere, lateAnswer, waited, movedOff, offAtOnce));
+				for (const auto& obelisk : obelisks) {
+					obelisk->MarkForDeletion();
+				}
 				StopHero(rig);
 			}
 
@@ -5361,6 +6816,1907 @@ namespace {
 					std::format("called={} teleports={} moves={} updates={} sameStamp={} teleported={}", called, teleports, moves, updates,
 						sameStamp, teleported));
 				StopHero(rig);
+			}
+
+			// ----- Hero walks (HERO_WALK, docs/sync.md "Hero walks"; Game::HeroWalker) -----
+
+			// Sets a config key for a block and puts the old value back on every way out of it.
+			struct ScopedConfig {
+				Game::ConfigKey key;
+				std::string old;
+				ScopedConfig(Game::ConfigKey configKey, const std::string& value) : key(configKey), old(Game::Config::Get(configKey)) {
+					Game::Config::Set(key, value);
+				}
+				~ScopedConfig() {
+					Game::Config::Set(key, old);
+				}
+				ScopedConfig(const ScopedConfig&) = delete;
+				ScopedConfig& operator=(const ScopedConfig&) = delete;
+			};
+
+			// Every hero-walk check, then the player-command checks that a moving hero position could break
+			// run again with HERO_WALK on, with a fresh client state (syncs, busy window, held requests) so
+			// the first pass cannot make their requests duplicates.
+			void RunHeroWalkChecks() {
+				// The check world has no navmesh (a few checks load zelems_1's): its open ground is walked
+				// straight, which a level without a loaded mesh does not do by default.
+				ScopedConfig openGround(Game::ConfigKey::CONFIG_HERO_WALK_WITHOUT_MESH, "true");
+				{
+					ScopedConfig walk(Game::ConfigKey::CONFIG_HERO_WALK, "true");
+					CheckHeroWalkFollowsMove();
+					CheckHeroWalkHoldsWhenRooted();
+					CheckHeroWalkSlowed();
+					CheckHeroWalkEndsAtCast();
+					CheckHeroWalkKeepsWalkOnUnknownRequest();
+					CheckHeroWalkFreezesOnPursuit();
+					CheckHeroWalkKeepsWalkingAllowsMovement();
+					CheckHeroWalkRefusedRequestKeepsWalk();
+					CheckHeroWalkBasicAtDeadTargetStops();
+					CheckHeroWalkCancelKeepsWalk();
+					CheckHeroWalkStopFlagEnds();
+					CheckHeroWalkStaleMove();
+					CheckHeroWalkOnMesh();
+					CheckHeroWalkOffMeshHolds();
+					LoadHeroWalkVolumeHelpers();
+					CheckHeroWalkEntersTriggerOnce();
+					CheckHeroWalkReanchorAtVolumeEdge();
+					CheckHeroWalkPicksUpOrb();
+					CheckHeroWalkPursuesAfterReply8(false);
+					CheckHeroWalkPursuesAfterReply8(true);
+					CheckHeroPursuitStopsAtBareRange();
+					CheckHeroWalkResumesAfterKnockback();
+					CheckHeroWalkResumesAfterShortHop();
+					CheckHeroWalkArrivedStaysAfterKnockback();
+					CheckHeroWalkArrivedStaysAfterShortPull();
+					CheckHeroWalkArrivedStaysWithStampInAir();
+					CheckHeroWalkTouchFollows(true);
+					CheckHeroWalkTouchFollows(false);
+					CheckHeroVelocityIsTheWalks();
+				}
+				CheckHeroMeshMoves(true);
+				CheckHeroMeshMoves(false);
+				CheckHeroMoveReplan(true);
+				CheckHeroMoveReplan(false);
+				CheckHeroEnforceSnapsImpossible(true);
+				CheckHeroEnforceSnapsImpossible(false);
+				CheckHeroChargeSurvivesAccept(false);
+				CheckHeroChargeSurvivesAccept(true);
+				CheckHeroWalkExitCircle(false);
+				CheckHeroWalkExitCircle(true);
+				CheckHeroDriftTraced(false);
+				CheckHeroDriftTraced(true);
+
+				{
+					ScopedConfig walk(Game::ConfigKey::CONFIG_HERO_WALK, "true");
+					ResetCheckClient();
+					mReportSuffix = "+herowalk";
+					CheckStaleCommandResendsStamp();
+					ResetCheckClient();
+					CheckMoveKeepsChaseForRetry();
+					ResetCheckClient();
+					CheckRetryUsesChasedAbility();
+					ResetCheckClient();
+					CheckStopNotEchoedToOwner();
+					ResetCheckClient();
+					CheckHeroScriptStopNoTeleport();
+					mReportSuffix.clear();
+					ResetCheckClient();
+				}
+				// Nothing of a check's walk may outlive the key.
+				Wait(100);
+			}
+
+			void ResetCheckClient() {
+				if (const auto client = mGame.GetServer().GetClient(uint8_t { 0 })) {
+					client->GetRequestSyncs() = Game::RequestSyncs {};
+					client->SetBusyWindow(std::nullopt);
+					client->SetPendingBasicAttack(std::nullopt);
+					client->SetPendingBasicAttack(std::nullopt, true);
+				}
+			}
+
+			static RakNet::ActionCommandData HeroMove(const Game::ObjectPtr& hero, const glm::vec3& goal) {
+				auto move = HeroCommand(hero, nullptr, RakNet::ActionCommand::Movement, 0, 0);
+				move.movement.goalPosition = goal;
+				move.movement.goalFlags = 0x001;
+				return move;
+			}
+
+			static float Across(const glm::vec3& a, const glm::vec3& b) {
+				return glm::length(glm::vec2(a.x - b.x, a.y - b.y));
+			}
+
+			// Where the server has the hero at this moment (the walk read at the real time, not the last tick).
+			static glm::vec3 HeroNow(const Game::ObjectPtr& hero) {
+				return hero->GetLocomotionData()->PositionNow();
+			}
+
+			// A walk's distance against its speed times the real time it had, within max(0.5 m, 15 %) and
+			// at most `cap`: the checks run on the real clock while three builds share the machine.
+			static bool WalkedAsTimed(float walked, float speed, uint64_t elapsedMs, float cap, float* expectedOut = nullptr) {
+				const float expected = std::min(cap, speed * static_cast<float>(elapsedMs) / 1000.f);
+				if (expectedOut) {
+					*expectedOut = expected;
+				}
+				return std::abs(walked - expected) <= std::max(0.5f, 0.15f * expected);
+			}
+
+			// A player's move walks the hero on the server from the command's stamp at its speed, and nothing
+			// of that walk goes to the hero's own client: no ObjectPlayerMove 0x91, LocomotionDataUpdate 0x94
+			// or unreliable partial goal 0x95, and no ObjectUpdate with the position (field 0xdf6b213b is
+			// dropped by the owner, 0x538e40, so the server must not depend on it either).
+			void CheckHeroWalkFollowsMove() {
+				constexpr const char* name = "hero-walk-follows-move";
+				const glm::vec3 base(-1000.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const float speed = rig.hero->GetWalkSpeed();
+				const auto goal = base + glm::vec3(0.f, 8.f, 0.f);
+				const auto start = utils::get_milliseconds();
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				// What the move itself sends to other players' clients (this check's hero is no deck's, so the
+				// offline client counts as one) is not the walk's: only what goes out while it walks.
+				rig.sent->clear();
+				RunHero(300, [] { return false; });
+				const auto elapsed = utils::get_milliseconds() - start;
+				const float walked = Across(HeroNow(rig.hero), base);
+				float expected = 0;
+				const bool timed = WalkedAsTimed(walked, speed, elapsed, 8.f, &expected);
+				const bool walking = rig.hero->GetLocomotionData()->IsPlayerWalk();
+				RunHero(2500, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+				const bool arrived = Across(rig.hero->GetPosition(), goal) < 0.05f && !rig.hero->GetLocomotionData()->IsWalking() &&
+					rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived();
+				const auto sent = CountFor(rig, RakNet::PacketID::ObjectPlayerMove, rig.hero->GetId()) +
+					CountFor(rig, RakNet::PacketID::LocomotionDataUpdate, rig.hero->GetId()) +
+					CountFor(rig, RakNet::PacketID::LocomotionDataUnreliableUpdate, rig.hero->GetId()) +
+					CountFor(rig, RakNet::PacketID::ObjectTeleport, rig.hero->GetId());
+				const bool noPosition = !HeroPositionSent(rig);
+				Report(name, timed && walking && arrived && sent == 0 && noPosition,
+					std::format("speed={:.2f} elapsed={} walked={:.2f} expected={:.2f} walking={} arrived={} sent={} positionSent={}", speed, elapsed,
+						walked, expected, walking, arrived, sent, !noPosition));
+				StopHero(rig);
+			}
+
+			// Whether an ObjectUpdate for the rig's hero carried its position (field id 0xdf6b213b).
+			bool HeroPositionSent(const HeroRig& rig) const {
+				constexpr uint32_t positionField = 0xdf6b213b;
+				const std::array<uint8_t, 4> field { static_cast<uint8_t>(positionField), static_cast<uint8_t>(positionField >> 8),
+					static_cast<uint8_t>(positionField >> 16), static_cast<uint8_t>(positionField >> 24) };
+				return rig.Find(static_cast<uint8_t>(RakNet::PacketID::ObjectUpdate), [&](const SentPacket& packet) {
+					return packet.bytes.size() >= 8 && Field<uint32_t>(packet.bytes, 0) == rig.hero->GetId() &&
+						std::search(packet.bytes.begin() + 4, packet.bytes.end(), field.begin(), field.end()) != packet.bytes.end();
+				}).has_value();
+			}
+
+			// Immobilized (a root, a stun) holds the walk where it is (0x9ea1a0 freezes the mover's translation),
+			// and the client keeps the command: when it ends the walk goes on and arrives.
+			void CheckHeroWalkHoldsWhenRooted() {
+				constexpr const char* name = "hero-walk-holds-when-rooted";
+				const glm::vec3 base(-1040.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto goal = base + glm::vec3(0.f, 8.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(200, [] { return false; });
+				rig.hero->SetAttributeValue(Game::AttributeType::Immobilized, 1.f);
+				const auto rootedAt = HeroNow(rig.hero);
+				RunHero(500, [] { return false; });
+				const float drifted = Across(HeroNow(rig.hero), rootedAt);
+				const bool kept = rig.hero->GetLocomotionData()->GetHeroWalk().IsActive();
+				rig.hero->SetAttributeValue(Game::AttributeType::Immobilized, 0.f);
+				RunHero(2500, [&] { return Across(rig.hero->GetPosition(), goal) < 0.05f; });
+				const bool arrived = Across(rig.hero->GetPosition(), goal) < 0.05f;
+				Report(name, drifted < 0.05f && kept && arrived && Across(rootedAt, base) > 0.3f,
+					std::format("rootedAfter={:.2f} movedWhileRooted={:.3f} kept={} arrived={}", Across(rootedAt, base), drifted, kept, arrived));
+				StopHero(rig);
+			}
+
+			// A slow on the hero mid-walk (NomadSnipe_SlowDebuff's MovementSpeedBuff -0.7 in 1-1): the walk goes
+			// on at 30 % (the speed is read every tick, 0x9e6640). Missed, the server ran 30 m ahead of the client.
+			void CheckHeroWalkSlowed() {
+				constexpr const char* name = "hero-walk-slowed";
+				const glm::vec3 base(-1080.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const float speed = rig.hero->GetWalkSpeed();
+				const auto goal = base + glm::vec3(0.f, 14.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(150, [] { return false; });
+				rig.hero->SetAttributeValue(Game::AttributeType::MovementSpeedBuff, -0.7f);
+				const float slowed = rig.hero->GetWalkSpeed();
+				const auto from = HeroNow(rig.hero);
+				const auto start = utils::get_milliseconds();
+				RunHero(800, [] { return false; });
+				const auto elapsed = utils::get_milliseconds() - start;
+				const float walked = Across(HeroNow(rig.hero), from);
+				float expected = 0;
+				const bool timed = WalkedAsTimed(walked, slowed, elapsed, 14.f, &expected);
+				rig.hero->SetAttributeValue(Game::AttributeType::MovementSpeedBuff, 0.f);
+				Report(name, timed && std::abs(slowed - 0.3f * speed) < 0.01f && walked < 0.5f * speed * static_cast<float>(elapsed) / 1000.f,
+					std::format("speed={:.2f} slowed={:.2f} elapsed={} walked={:.2f} expected={:.2f}", speed, slowed, elapsed, walked, expected));
+				StopHero(rig);
+			}
+
+			// A request the client predicts in range stops its hero where it was sent from (0x4d5a90 result 1 ->
+			// 0xa14d70): accepted, the hero stands on the request's stamp and walks no further.
+			void CheckHeroWalkEndsAtCast() {
+				constexpr const char* name = "hero-walk-ends-at-cast";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-1120.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy || !mLua.GetAbility(basicId)) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, base + glm::vec3(0.f, 10.f, 0.f)), 0);
+				RunHero(150, [] { return false; });
+				const auto request = HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 201, 0);
+				mGame.DriveActionCommand(rig.hero, request, basicId);
+				const bool accepted = rig.Reply(1, 201).has_value();
+				RunHero(500, [] { return false; });
+				const float off = Across(rig.hero->GetPosition(), request.data.position);
+				const bool still = !rig.hero->GetLocomotionData()->IsPlayerWalk() && !rig.hero->GetLocomotionData()->GetHeroWalk().IsActive();
+				RunHero(1500, [&] { return rig.Reply(4, 201).has_value(); });
+				Report(name, accepted && off < 0.01f && still && Across(request.data.position, base) > 0.3f,
+					std::format("accepted={} off={:.3f} still={} stampFromBase={:.2f}", accepted, off, still, Across(request.data.position, base)));
+				StopHero(rig);
+			}
+
+			// The client's prediction, not the server's answer, decides the walk: a request for a slot with no
+			// ability (index 6 here, which the hero does not have) fails the client's own check at once (0x4e54d0:
+			// no definition, -0x2700), so its hero walks on, while the server refuses it.
+			void CheckHeroWalkKeepsWalkOnUnknownRequest() {
+				constexpr const char* name = "hero-walk-keeps-walk-on-unknown-request";
+				const glm::vec3 base(-1160.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto goal = base + glm::vec3(0.f, 10.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(150, [] { return false; });
+				const auto request = HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 202, 0, 6);
+				mGame.DriveActionCommand(rig.hero, request, 0);
+				const bool refused = rig.Reply(2, 202).has_value() && !rig.Reply(1, 202);
+				RunHero(2500, [&] { return Across(rig.hero->GetPosition(), goal) < 0.05f; });
+				const float left = Across(rig.hero->GetPosition(), goal);
+				Report(name, refused && left < 0.05f && Across(request.data.position, goal) > 1.f,
+					std::format("refused={} left={:.3f}", refused, left));
+				StopHero(rig);
+			}
+
+			// A request out of range: the client turns its hero toward the target at once (0x4d5a90 result 3),
+			// which the server does not follow yet, so the walk ends at the request's stamp rather than going on
+			// to the old goal the client has given up: today's frozen stamp.
+			// Pinned to HERO_PURSUIT_WALK off: it is the behaviour without the pursuit walk (S1 to S3, and the
+			// key's off setting). A touch (type 11) of an object with no interactable ability is no request the
+			// client predicts at all (0x4e5b90 case 11 returns when 0x9d8a40 gives none): its walk goes on.
+			void CheckHeroWalkFreezesOnPursuit() {
+				constexpr const char* name = "hero-walk-freezes-on-pursuit";
+				ScopedConfig noPursuit(Game::ConfigKey::CONFIG_HERO_PURSUIT_WALK, "false");
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-1200.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy || !mLua.GetAbility(basicId)) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				rig.enemy->SetPosition(base + glm::vec3(14.f, 0.f, 0.f));
+				RunHero(60, [] { return false; });
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, base + glm::vec3(0.f, 10.f, 0.f)), 0);
+				RunHero(150, [] { return false; });
+				const auto request = HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, 203, 0);
+				mGame.DriveActionCommand(rig.hero, request, basicId);
+				const bool pursued = rig.Reply(8, 203).has_value();
+				float worst = 0;
+				RunHero(1000, [&] {
+					worst = std::max(worst, Across(HeroNow(rig.hero), request.data.position));
+					return false;
+				});
+
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, base + glm::vec3(0.f, -10.f, 0.f)), 0);
+				RunHero(150, [] { return false; });
+				auto touch = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::UseInteractableObject, 204, 0);
+				touch.value = rig.enemy->GetId();
+				mGame.DriveActionCommand(rig.hero, touch, 0);
+				float touchWorst = 0;
+				RunHero(1000, [&] {
+					touchWorst = std::max(touchWorst, Across(HeroNow(rig.hero), touch.data.position));
+					return false;
+				});
+				Report(name, pursued && worst < 0.1f && touchWorst > 1.f && Across(request.data.position, base) > 0.3f,
+					std::format("pursued={} worst={:.3f} touchWalkedOn={:.3f}", pursued, worst, touchWorst));
+				mGame.ForgetChase(rig.hero->GetId());
+				StopHero(rig);
+			}
+
+			// An ability that lets its caster walk (allowsMovement 1, nAllowsMovement.Always: PlasmaSentinelActive)
+			// predicted in range leaves the walk going (0x4d5a90 result 1 skips 0xa14d70 for +0x5c == 1), but only
+			// with a zero target point: its faceTargetOnCreate (default true) at a point that is not zero turns
+			// the hero to it first (0xa15610), which stops it. Asked of HeroWalker directly: casting it here
+			// would leave its pets for the later checks. The hero gets mana so that the client's mana check
+			// (0x4e54d0, -0x270d) passes.
+			void CheckHeroWalkKeepsWalkingAllowsMovement() {
+				constexpr const char* name = "hero-walk-keeps-walking-allowsmovement";
+				const auto activeId = utils::hash_id("PlasmaSentinelActive");
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-1240.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				const auto active = mLua.GetAbility(activeId);
+				const auto basic = mLua.GetAbility(basicId);
+				if (!rig.hero || !active || !basic) {
+					Report(name, false, std::format("hero={} ability={}", rig.hero != nullptr, active != nullptr));
+					StopHero(rig);
+					return;
+				}
+				rig.hero->SetAttributeValue(Game::AttributeType::MaxMana, 10000.f);
+				rig.hero->SetMana(10000.f);
+				const auto goal = base + glm::vec3(0.f, 10.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(150, [] { return false; });
+				auto stamp = rig.hero->GetPosition();
+				mGame.GetHeroWalker().OnRequest(rig.hero, activeId, 1, 0, glm::vec3(0.f), false, false, stamp);
+				const bool kept = rig.hero->GetLocomotionData()->GetHeroWalk().IsActive() && rig.hero->GetLocomotionData()->IsPlayerWalk();
+				RunHero(300, [] { return false; });
+				const bool walkedOn = Across(rig.hero->GetPosition(), stamp) > 1.f;
+				// The same at a point that is not zero: it faces it, and stops.
+				stamp = rig.hero->GetPosition();
+				mGame.GetHeroWalker().OnRequest(rig.hero, activeId, 1, 0, stamp + glm::vec3(1.f, 0.f, 0.f), false, false, stamp);
+				const bool faced = !rig.hero->GetLocomotionData()->GetHeroWalk().IsActive();
+				// The basic (allowsMovement 0) in range ends a walk too.
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(100, [] { return false; });
+				const auto at = rig.hero->GetPosition();
+				mGame.GetHeroWalker().OnRequest(rig.hero, basicId, 1, 0, at, false, false, at);
+				const bool ended = !rig.hero->GetLocomotionData()->GetHeroWalk().IsActive();
+				Report(name, active->AllowsMovement() == 1 && active->FaceTargetOnCreate() && basic->AllowsMovement() != 1 && kept && walkedOn &&
+					faced && ended,
+					std::format("allowsMovement={} face={} basic={} kept={} walkedOn={} facedStops={} basicEnds={}", active->AllowsMovement(),
+						active->FaceTargetOnCreate(), basic->AllowsMovement(), kept, walkedOn, faced, ended));
+				StopHero(rig);
+			}
+
+			// A request the client's own check refuses or finds out of range without shouldPursue leaves its
+			// walk alone: 0x4d5a90 touches the mover only on results 1 and 3 of 0x4e54d0. Three of them, each
+			// asked of HeroWalker during one walk: the basic while it cools down (-9999), the active without the
+			// mana for it (-0x270d), and a ground point out of range for an ability without shouldPursue (-9996). The walk must still
+			// reach its goal. Then the same basic, ready and in range, ends it (the control).
+			void CheckHeroWalkRefusedRequestKeepsWalk() {
+				constexpr const char* name = "hero-walk-refused-request-keeps-walk";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const auto activeId = utils::hash_id("PlasmaSentinelActive");
+				const glm::vec3 base(-2120.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				const auto basic = mLua.GetAbility(basicId);
+				const auto active = mLua.GetAbility(activeId);
+				if (!rig.hero || !basic || !active) {
+					Report(name, false, std::format("hero={} basic={} active={}", rig.hero != nullptr, basic != nullptr, active != nullptr));
+					StopHero(rig);
+					return;
+				}
+				auto& walker = mGame.GetHeroWalker();
+				const auto& locomotion = *rig.hero->GetLocomotionData();
+				const auto walking = [&] { return locomotion.GetHeroWalk().IsActive() && locomotion.IsPlayerWalk(); };
+				rig.hero->SetAttributeValue(Game::AttributeType::MaxMana, 10000.f);
+				rig.hero->SetMana(10000.f);
+				const auto goal = base + glm::vec3(0.f, 12.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(100, [] { return false; });
+
+				// Cooling down.
+				rig.hero->GetCooldowns().Start(basicId, mGame.GetTime(), 60000);
+				auto at = rig.hero->GetPosition();
+				walker.OnRequest(rig.hero, basicId, 1, 0, at, false, false, at);
+				const bool keptCooling = walking();
+				rig.hero->GetCooldowns().Clear(basicId, mGame.GetTime());
+
+				// No mana for the active (its cost is above 0 at rank 1, checked below).
+				const float cost = Game::CastPayment(*rig.hero, *active, activeId, 1).GetCost().mana;
+				rig.hero->SetMana(0.f);
+				RunHero(50, [] { return false; });
+				at = rig.hero->GetPosition();
+				walker.OnRequest(rig.hero, activeId, 1, 0, glm::vec3(0.f), false, false, at);
+				const bool keptMana = walking();
+				rig.hero->SetMana(10000.f);
+
+				// Out of range, no shouldPursue: FieldMedicBasic (a projectile, range 35) at a point 500 m away.
+				const auto rangedId = utils::hash_id("FieldMedicBasic");
+				const auto ranged = mLua.GetAbility(rangedId);
+				const float range = ranged ? ranged->GetRange(1) : 0.f;
+				RunHero(50, [] { return false; });
+				at = rig.hero->GetPosition();
+				walker.OnRequest(rig.hero, rangedId, 1, 0, at + glm::vec3(500.f, 0.f, 0.f), false, false, at);
+				const bool keptRange = ranged && range > 0 && !ranged->ShouldPursue() && walking();
+
+				RunHero(3000, [&] { return Across(rig.hero->GetPosition(), goal) < 0.05f; });
+				const bool arrived = Across(rig.hero->GetPosition(), goal) < 0.05f;
+
+				// The control: ready and in range, the basic stops a new walk.
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, base), 0);
+				RunHero(100, [] { return false; });
+				at = rig.hero->GetPosition();
+				walker.OnRequest(rig.hero, basicId, 1, 0, at, false, false, at);
+				const bool controlEnds = !locomotion.GetHeroWalk().IsActive();
+				Report(name, keptCooling && cost > 0 && keptMana && keptRange && arrived && controlEnds,
+					std::format("cooling={} mana={} (cost={:.0f}) range={} (range={:.1f} pursue={}) arrived={} controlEnds={}", keptCooling, keptMana,
+						cost, keptRange, range, ranged && ranged->ShouldPursue(), arrived, controlEnds));
+				StopHero(rig);
+			}
+
+			// The client's request check 0x4e54d0 has no test of the target's health: the -0x2705 refusal of a
+			// basic at a gone or dead target is in the native cast check 0x9e0660, which the client's prediction
+			// does not run. So a basic at a corpse or a missing id in reach is a result 1 on the client: it stops
+			// the hero, as at a living enemy (the control).
+			void CheckHeroWalkBasicAtDeadTargetStops() {
+				constexpr const char* name = "hero-walk-basic-at-dead-target-stops";
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(-2280.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				const auto basic = mLua.GetAbility(basicId);
+				auto corpse = Spawn();
+				if (!rig.hero || !rig.enemy || !basic || !corpse) {
+					Report(name, false, std::format("hero={} basic={} corpse={}", rig.hero != nullptr, basic != nullptr, corpse != nullptr));
+					StopHero(rig);
+					return;
+				}
+				const bool isBasic = utils::enum_wrapper { basic->GetDescriptors() }.test(Game::Descriptors::IsBasic);
+				auto& walker = mGame.GetHeroWalker();
+				const auto& locomotion = *rig.hero->GetLocomotionData();
+				const auto walking = [&] { return locomotion.GetHeroWalk().IsActive() && locomotion.IsPlayerWalk(); };
+				const auto goal = base + glm::vec3(0.f, 12.f, 0.f);
+				const auto walkAgain = [&] {
+					mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+					RunHero(100, [] { return false; });
+					return walking();
+				};
+				corpse->SetTeam(2);
+				corpse->SetHealth(0.f);
+				// Beside the hero, in reach of the basic.
+				const bool walkedDead = walkAgain();
+				auto at = rig.hero->GetPosition();
+				corpse->SetPosition(at + glm::vec3(1.5f, 0.f, 0.f));
+				walker.OnRequest(rig.hero, basicId, 1, corpse->GetId(), corpse->GetPosition(), false, false, at);
+				const bool stopsDead = !locomotion.GetHeroWalk().IsActive();
+				// A target id the server has no object for, the point in reach.
+				const bool walkedGone = walkAgain();
+				at = rig.hero->GetPosition();
+				walker.OnRequest(rig.hero, basicId, 1, 0x7ffffff0u, at + glm::vec3(1.f, 0.f, 0.f), false, false, at);
+				const bool stopsGone = !locomotion.GetHeroWalk().IsActive();
+				// The control: the living enemy beside the hero.
+				const bool walkedLive = walkAgain();
+				at = rig.hero->GetPosition();
+				rig.enemy->SetPosition(at + glm::vec3(1.5f, 0.f, 0.f));
+				walker.OnRequest(rig.hero, basicId, 1, rig.enemy->GetId(), rig.enemy->GetPosition(), false, false, at);
+				const bool stopsLive = !locomotion.GetHeroWalk().IsActive();
+				const bool walked = walkedDead && walkedGone && walkedLive;
+				Report(name, isBasic && walked && stopsDead && stopsGone && stopsLive,
+					std::format("basic={} walked={} dead={} gone={} live={}", isBasic, walked, stopsDead, stopsGone, stopsLive));
+				corpse->MarkForDeletion();
+				StopHero(rig);
+			}
+
+			// Type 10 leaves the walk alone: 0x4e5b90 has no case 10, and 0x4dfb20 touches neither the mover nor
+			// the pursuit slot. Its stamp places the hero, and the walk goes on from there.
+			void CheckHeroWalkCancelKeepsWalk() {
+				constexpr const char* name = "hero-walk-cancel-keeps-walk";
+				const glm::vec3 base(-1280.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto goal = base + glm::vec3(0.f, 10.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(150, [] { return false; });
+				auto cancel = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0);
+				mGame.DriveActionCommand(rig.hero, cancel, 0);
+				const bool kept = rig.hero->GetLocomotionData()->IsPlayerWalk();
+				RunHero(2500, [&] { return Across(rig.hero->GetPosition(), goal) < 0.05f; });
+				const bool arrived = Across(rig.hero->GetPosition(), goal) < 0.05f;
+				Report(name, kept && arrived, std::format("kept={} arrived={}", kept, arrived));
+				StopHero(rig);
+			}
+
+			// A type 3 with the stop flag (0x020) in the middle of a walk: MoveObject puts the hero on its goal and
+			// ends the tracked walk, and the walk the hero's state still had (Rebase re-planned it from the stamp)
+			// ends too, so the hero stays there. Before, the state's next re-plan (250 ms) walked it on toward the
+			// old goal while the client had stopped.
+			void CheckHeroWalkStopFlagEnds() {
+				constexpr const char* name = "hero-walk-stop-flag-ends";
+				const glm::vec3 base(-2400.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, base + glm::vec3(0.f, 10.f, 0.f)), 0);
+				RunHero(300, [] { return false; });
+				const bool walking = rig.hero->GetLocomotionData()->GetHeroWalk().IsActive();
+				auto stop = HeroMove(rig.hero, rig.hero->GetPosition());
+				stop.movement.goalFlags = 0x020;
+				const auto at = stop.movement.goalPosition;
+				mGame.DriveActionCommand(rig.hero, stop, 0);
+				RunHero(700, [] { return false; });
+				const float moved = Across(rig.hero->GetPosition(), at);
+				const auto& locomotion = *rig.hero->GetLocomotionData();
+				const bool ended = !locomotion.GetHeroWalk().IsActive() && !locomotion.IsWalking();
+				Report(name, walking && ended && moved < 0.05f, std::format("walking={} ended={} movedAfterStop={:.2f}", walking, ended, moved));
+				StopHero(rig);
+			}
+
+			// A move whose stamp is older than a teleport's (the client built it before it saw the teleport).
+			// Far from where the teleport put the hero, it was built before it and the teleport stopped the hero
+			// there on its client: no walk. Within 3 m (INFERRED) it was built after, from there: the walk starts
+			// from the server's position.
+			void CheckHeroWalkStaleMove() {
+				constexpr const char* name = "hero-walk-stale-move";
+				const glm::vec3 base(-1320.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto oldStamp = rig.hero->GetInputSyncStamp();
+				const auto to = base + glm::vec3(6.f, 0.f, 0.f);
+				sol::protected_function teleport = mState["nLocomotion"]["TeleportObject"];
+				teleport(rig.hero->GetId(), to.x, to.y, to.z);
+				RunHero(60, [] { return false; });
+
+				auto before = HeroMove(rig.hero, base + glm::vec3(0.f, 10.f, 0.f));
+				before.data.inputSyncStamp = oldStamp;
+				before.data.position = base;
+				mGame.DriveActionCommand(rig.hero, before, 0);
+				RunHero(300, [] { return false; });
+				const float stayed = Across(rig.hero->GetPosition(), to);
+
+				auto after = HeroMove(rig.hero, to + glm::vec3(0.f, 10.f, 0.f));
+				after.data.inputSyncStamp = oldStamp;
+				after.data.position = to + glm::vec3(1.f, 0.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, after, 0);
+				RunHero(300, [] { return false; });
+				const auto at = rig.hero->GetPosition();
+				// From the server's position (to), not from the stamp beside it.
+				const bool fromServer = std::abs(at.x - to.x) < 0.05f && at.y - to.y > 1.f;
+				Report(name, stayed < 0.01f && fromServer,
+					std::format("farStayed={:.3f} near={:.2f},{:.2f} from={:.2f},{:.2f}", stayed, at.x - to.x, at.y - to.y, 0.f, 0.f));
+				StopHero(rig);
+			}
+
+			// On zelems_1's mesh a hero's walk goes around what stands in the way, on the layer for its footprint,
+			// at the stamp's height against the mesh (the mesh lies about 0.4 above the ground the stamps give).
+			void CheckHeroWalkOnMesh() {
+				constexpr const char* name = "hero-walk-on-mesh";
+				const auto mesh = Game::Level::LoadNavMesh("zelems_1");
+				const glm::vec3 park(-1360.f, 640.f, 0.f);
+				auto rig = StartHero(park);
+				if (!mesh || !rig.hero) {
+					Report(name, false, mesh ? "no hero" : "no zelems_1 navmesh");
+					StopHero(rig);
+					return;
+				}
+				const uint32_t layer = mesh->LayerForRadius(rig.hero->GetFootprintRadius());
+				const std::pair<glm::vec3, glm::vec3> walks[] = {
+					{ { -174.9f, 70.6f, 0 }, { -167.4f, 73.7f, 0 } },
+					{ { -184.5f, -59.3f, 0 }, { -164.6f, -66.7f, 0 } },
+					{ { -160.5f, -84.0f, 0 }, { -151.5f, -85.9f, 0 } },
+					{ { -189.5f, -50.5f, 0 }, { -175.5f, -66.7f, 0 } },
+				};
+				glm::vec3 from {}, to {};
+				float bestRatio = 1.05f;
+				for (const auto& [start, goal] : walks) {
+					const auto path = mesh->FindPath(start, goal, layer);
+					const float straight = Across(goal, start);
+					if (path.size() < 3 || straight <= 0 || mesh->WalkLine(start, goal, layer).reachedEnd) {
+						continue;
+					}
+					const float ratio = Game::NavMesh::PathLength(path) / straight;
+					if (ratio > bestRatio) {
+						bestRatio = ratio;
+						from = path.front();
+						to = path.back();
+					}
+				}
+				if (bestRatio <= 1.05f) {
+					Report(name, false, std::format("no walk on layer {} goes around anything", layer));
+					StopHero(rig);
+					return;
+				}
+				// Stamps lie 0.4 below the mesh.
+				constexpr float below = 0.4f;
+				from.z -= below;
+				mGame.SetNavMesh(mesh);
+				rig.hero->SetPosition(from);
+				RunHero(60, [] { return false; });
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, to), 0);
+				float worstOff = 0;
+				float worstHeight = 0;
+				size_t samples = 0;
+				RunHero(4000, [&] {
+					const auto at = rig.hero->GetPosition();
+					if (const auto spot = mesh->Locate(at, layer, 5.f)) {
+						worstOff = std::max(worstOff, spot->distance);
+						worstHeight = std::max(worstHeight, std::abs((spot->position.z - at.z) - below));
+					} else {
+						worstOff = 99.f;
+					}
+					++samples;
+					return Across(at, to) < 0.05f;
+				});
+				mGame.SetNavMesh(nullptr);
+				const bool arrived = Across(rig.hero->GetPosition(), to) < 0.05f;
+				Report(name, arrived && worstOff < 0.2f && worstHeight < 0.1f && samples > 5,
+					std::format("layer={} ratio={:.2f} samples={} worstOff={:.3f} worstHeight={:.3f} arrived={}", layer, bestRatio, samples, worstOff,
+						worstHeight, arrived));
+				rig.hero->SetPosition(park);
+				StopHero(rig);
+			}
+
+			// A hero the mesh cannot place (a stamp far off every island, on a level with a mesh) is not walked
+			// in a straight line toward its click, as an NPC would be: it stays at its stamp (HWALK end=nomesh),
+			// as before HERO_WALK, until the next command.
+			void CheckHeroWalkOffMeshHolds() {
+				constexpr const char* name = "hero-walk-off-mesh-holds";
+				const auto mesh = Game::Level::LoadNavMesh("zelems_1");
+				const glm::vec3 park(-2360.f, 640.f, 0.f);
+				auto rig = StartHero(park);
+				if (!mesh || !rig.hero) {
+					Report(name, false, mesh ? "no hero" : "no zelems_1 navmesh");
+					StopHero(rig);
+					return;
+				}
+				const uint32_t layer = mesh->LayerForRadius(rig.hero->GetFootprintRadius());
+				const bool offMesh = !mesh->Locate(park, layer, 10.f).has_value();
+				mGame.SetNavMesh(mesh);
+				RunHero(60, [] { return false; });
+				const auto stamp = rig.hero->GetPosition();
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, park + glm::vec3(0.f, 10.f, 0.f)), 0);
+				RunHero(500, [] { return false; });
+				const float moved = Across(rig.hero->GetPosition(), stamp);
+				const auto& locomotion = *rig.hero->GetLocomotionData();
+				const bool held = moved < 0.05f && !locomotion.GetHeroWalk().IsActive() && !locomotion.IsWalking();
+				// Without a loaded mesh (a level whose navmesh failed to load) it is held too, as base4 held it,
+				// unless HERO_WALK_WITHOUT_MESH (the control: then the same click walks straight, route=nomesh).
+				mGame.SetNavMesh(nullptr);
+				float movedNoMeshHeld = 0;
+				{
+					ScopedConfig straight(Game::ConfigKey::CONFIG_HERO_WALK_WITHOUT_MESH, "false");
+					mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, park + glm::vec3(0.f, 10.f, 0.f)), 0);
+					RunHero(500, [] { return false; });
+					movedNoMeshHeld = Across(rig.hero->GetPosition(), stamp);
+				}
+				const bool heldNoMesh = movedNoMeshHeld < 0.05f && !locomotion.GetHeroWalk().IsActive() && !locomotion.IsWalking();
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, park + glm::vec3(0.f, 10.f, 0.f)), 0);
+				RunHero(500, [] { return false; });
+				const float movedNoMesh = Across(rig.hero->GetPosition(), stamp);
+				Report(name, offMesh && held && heldNoMesh && movedNoMesh > 1.f,
+					std::format("offMesh={} moved={:.2f} held={} heldWithoutMesh={} movedWithoutMeshKey={:.2f}", offMesh, moved, held, heldNoMesh,
+						movedNoMesh));
+				rig.hero->SetPosition(park);
+				StopHero(rig);
+			}
+
+			// A charge the server gives the hero (MoveToObject, a server walk) is the server's: a request the
+			// player sends during it, and its stamp, leave it going, with HERO_WALK on and off, and the charge's
+			// WaitForNearGoal still ends at the target.
+			void CheckHeroChargeSurvivesAccept(bool heroWalk) {
+				const char* name = heroWalk ? "hero-charge-survives-accept+herowalk" : "hero-charge-survives-accept";
+				ScopedConfig walk(Game::ConfigKey::CONFIG_HERO_WALK, heroWalk ? "true" : "false");
+				ResetCheckClient();
+				const glm::vec3 base(heroWalk ? -1440.f : -1400.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !rig.enemy) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				rig.enemy->SetPosition(base + glm::vec3(12.f, 0.f, 0.f));
+				RunHero(60, [] { return false; });
+				sol::protected_function moveTo = mState["nLocomotion"]["MoveToObject"];
+				moveTo(rig.hero->GetId(), rig.enemy->GetId(), 0.f);
+				const bool charging = rig.hero->GetLocomotionData()->IsServerWalk();
+				RunHero(200, [] { return false; });
+				// A cancel's stamp (Rebase) and a request the client predicts (OnRequest).
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0), 0);
+				mGame.GetHeroWalker().OnRequest(rig.hero, utils::hash_id("EnergySentinelBasic"), 1, rig.enemy->GetId(), rig.enemy->GetPosition(), false,
+					false, rig.hero->GetPosition());
+				const bool still = rig.hero->GetLocomotionData()->IsServerWalk();
+				RunHero(3000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+				const float gap = Across(rig.hero->GetPosition(), rig.enemy->GetPosition());
+				const float reach = rig.hero->GetFootprintRadius() + 2.f * rig.enemy->GetFootprintRadius() + 0.5f;
+				Report(name, charging && still && gap <= reach + 0.1f && gap > 0.5f,
+					std::format("charging={} stillCharging={} gap={:.2f} reach={:.2f}", charging, still, gap, reach));
+				StopHero(rig);
+			}
+
+			// Every command of a player's own hero gets a DRIFT line: its type, its held flag, the drift across
+			// the ground between the server's position and the stamp, and a flag; one after a teleport is
+			// excused (the stamp was raised). The judging changes nothing of the hero. With HERO_WALK off the
+			// drift is the frozen stamp's error, with it on the walk's.
+			void CheckHeroDriftTraced(bool heroWalk) {
+				const char* name = heroWalk ? "hero-drift-traced+herowalk" : "hero-drift-traced";
+				ScopedConfig walk(Game::ConfigKey::CONFIG_HERO_WALK, heroWalk ? "true" : "false");
+				ResetCheckClient();
+				const glm::vec3 base(heroWalk ? -1640.f : -1600.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				auto lines = std::make_shared<std::vector<std::string>>();
+				mLua.SetTraceObserver([lines](const std::string& line) {
+					if (line.starts_with("DRIFT ") || line.starts_with("HPOS ") || line.starts_with("HNAV ") || line.starts_with("HWALK ")) {
+						lines->push_back(line);
+					}
+				});
+				const float speed = rig.hero->GetWalkSpeed();
+				auto move = HeroMove(rig.hero, base + glm::vec3(0.f, 10.f, 0.f));
+				move.movement.unk2 = 1;
+				const auto start = utils::get_milliseconds();
+				mGame.DriveActionCommand(rig.hero, move, 0);
+				RunHero(400, [] { return false; });
+				// Where the client has its hero by now: walked from the stamp at its speed.
+				const float walked = std::min(10.f, speed * static_cast<float>(utils::get_milliseconds() - start) / 1000.f);
+				auto cancel = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0);
+				cancel.data.position = base + glm::vec3(0.f, walked, 0.f);
+				mGame.DriveActionCommand(rig.hero, cancel, 0);
+				RunHero(60, [] { return false; });
+				const auto to = base + glm::vec3(6.f, 0.f, 0.f);
+				sol::protected_function teleport = mState["nLocomotion"]["TeleportObject"];
+				teleport(rig.hero->GetId(), to.x, to.y, to.z);
+				RunHero(60, [] { return false; });
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::StopMovement, 0, 0), 0);
+
+				// The judging alone moves nothing.
+				const auto before = rig.hero->GetPosition();
+				mGame.GetHeroPositionCheck().Judge(rig.hero, 3, 0, before + glm::vec3(5.f, 0.f, 0.f), false);
+				const bool unmoved = rig.hero->GetPosition() == before;
+				mLua.SetTraceObserver(nullptr);
+
+				const auto prefix = std::format("DRIFT object={} ", rig.hero->GetId());
+				std::vector<std::string> drifts;
+				size_t hpos = 0;
+				size_t hnav = 0;
+				for (const auto& line : *lines) {
+					if (line.starts_with(prefix)) {
+						drifts.push_back(line);
+					}
+					hpos += line.starts_with(std::format("HPOS object={} ", rig.hero->GetId()));
+					hnav += line.starts_with(std::format("HNAV object={} ", rig.hero->GetId()));
+				}
+				const auto value = [](const std::string& line, const std::string& key) {
+					const auto at = line.find(" " + key + "=");
+					if (at == std::string::npos) {
+						return std::string();
+					}
+					const auto from = at + key.size() + 2;
+					return line.substr(from, line.find(' ', from) - from);
+				};
+				bool shape = drifts.size() == 4;
+				float cancelDrift = -1;
+				if (shape) {
+					shape = value(drifts[0], "type") == "3" && value(drifts[0], "held") == "1" && value(drifts[1], "type") == "10" &&
+						value(drifts[1], "held") == "0" && value(drifts[2], "type") == "4" && value(drifts[2], "flag") == "excused" &&
+						value(drifts[1], "flag") == "ok";
+					cancelDrift = std::stof("0" + value(drifts[1], "drift"));
+				}
+				// The walk follows the client; the frozen stamp is as far behind as the client walked.
+				const bool measured = heroWalk ? cancelDrift >= 0 && cancelDrift < 0.6f && hpos >= 1 && hnav >= 1 : cancelDrift > 1.f && hpos == 0;
+				Report(name, shape && unmoved && measured,
+					std::format("lines={} shape={} cancelDrift={:.2f} walked={:.2f} hpos={} hnav={} unmoved={}", drifts.size(), shape, cancelDrift, walked,
+						hpos, hnav, unmoved));
+				for (size_t i = 0; i < drifts.size() && i < 4; ++i) {
+					mReport << "  " << drifts[i] << "\n";
+				}
+				StopHero(rig);
+			}
+
+			// The evening play test of 2026-11-28: the exit's circle never took the hero, which stood on it while
+			// the server had it 11 m away at its last command's stamp. With HERO_WALK on one click toward the exit
+			// is enough: the server walks the hero into BeamOut's 6 m circle and its next test (every 1 s) puts
+			// BeamOutModifier on it. With the key off the hero stays at its stamp, outside: today's bug.
+			void CheckHeroWalkExitCircle(bool heroWalk) {
+				const char* name = heroWalk ? "hero-walk-exit-circle" : "hero-walk-exit-circle-off-stays-out";
+				ScopedConfig walk(Game::ConfigKey::CONFIG_HERO_WALK, heroWalk ? "true" : "false");
+				ScopedConfig circleKey(Game::ConfigKey::CONFIG_EXIT_CIRCLE, "true");
+				ResetCheckClient();
+				const auto player = mGame.GetPlayerByIndex(0);
+				if (!player) {
+					Report(name, false, "no player");
+					return;
+				}
+				Game::Character character;
+				character.SetNoun(utils::hash_id("PC_TE_Tank2.Noun"));
+				character.SetMaxHealth(200.f);
+				character.SetHealth(200.f);
+				player->SetCharacter(std::move(character), 0);
+				player->SwapCharacter(0);
+				const auto hero = player->GetDeployedCharacterObject();
+				const glm::vec3 exitAt(heroWalk ? -1480.f : -1560.f, 700.f, 0.f);
+				auto exit = mGame.GetObjectManager().Create(utils::hash_id("LevelExitPoint.Noun"));
+				if (!hero || !exit || !hero->HasLocomotionData()) {
+					Report(name, false, std::format("hero={} exit={}", hero != nullptr, exit != nullptr));
+					if (exit) {
+						exit->MarkForDeletion();
+					}
+					player->SetCharacter(Game::Character(), 0);
+					player->SwapCharacter(0);
+					return;
+				}
+				exit->SetPosition(exitAt);
+				hero->SetPosition(exitAt + glm::vec3(12.f, 0.f, 0.f));
+				hero->SetVisible(true);
+				hero->SetInSquadReserve(false);
+				hero->SetTeam(1);
+				Wait(100);
+				sol::protected_function request = mState["ModifierCheckRequestAbility"];
+				request("BeamOut", exit->GetId(), exit->GetId());
+				Wait(100);
+				const auto beamOutId = utils::hash_id("BeamOutModifier");
+				mGame.DriveActionCommand(hero, HeroMove(hero, exitAt + glm::vec3(1.6f, 0.f, 0.f)), 0);
+				const auto start = utils::get_milliseconds();
+				int64_t tookMs = -1;
+				for (int waited = 0; waited < 3500; waited += 20) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					mGame.Update();
+					if (Manager().FindFirst(hero->GetId(), beamOutId)) {
+						tookMs = static_cast<int64_t>(utils::get_milliseconds() - start);
+						break;
+					}
+				}
+				const float left = Across(hero->GetPosition(), exitAt);
+				if (heroWalk) {
+					Report(name, tookMs >= 0, std::format("beamedOutAfterMs={} distanceLeft={:.2f}", tookMs, left));
+				} else {
+					Report(name, tookMs < 0 && left > 11.f, std::format("beamedOutAfterMs={} distanceLeft={:.2f}", tookMs, left));
+				}
+
+				for (const auto& entry : mLua.GetRunningCasts().Of(exit->GetId())) {
+					mLua.EndCast(entry.thread);
+				}
+				Wait(100);
+				for (const auto& object : mGame.GetObjectManager().GetActiveObjects()) {
+					const auto& noun = object->GetNoun();
+					if (noun && noun->GetId() == utils::hash_id("BeamOutCircleEffect.Noun") && Across(object->GetPosition(), exitAt) < 1.f) {
+						object->MarkForDeletion();
+					}
+				}
+				mGame.GetModifiers().EndAll(hero->GetId());
+				exit->MarkForDeletion();
+				hero->MarkForDeletion();
+				player->SetCharacter(Game::Character(), 0);
+				player->SwapCharacter(0);
+				Wait(100);
+			}
+
+			// A request out of range, answered "pursue" (reply 8): the client pursued at once itself (result 3,
+			// 0xa149c0 to both footprints plus 0.9 x the range), which the reply 8 leaves going, and sends the retry
+			// on arrival; the server walks it the same way (HERO_PURSUIT_WALK), toward the target and not the old
+			// move goal, and the retry casts at once. moving: the target walks away at 4 m/s meanwhile; the gap still
+			// closes.
+			void CheckHeroWalkPursuesAfterReply8(bool moving) {
+				const char* name = moving ? "hero-walk-pursues-moving-target" : "hero-walk-pursues-after-reply-8";
+				ScopedConfig pursuit(Game::ConfigKey::CONFIG_HERO_PURSUIT_WALK, "true");
+				ResetCheckClient();
+				const auto basicId = utils::hash_id("EnergySentinelBasic");
+				const glm::vec3 base(moving ? -1720.f : -1680.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				const auto basic = mLua.GetAbility(basicId);
+				if (!rig.hero || !rig.enemy || !basic) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				rig.enemy->SetPosition(base + glm::vec3(14.f, 0.f, 0.f));
+				RunHero(60, [] { return false; });
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, base + glm::vec3(0.f, 10.f, 0.f)), 0);
+				RunHero(150, [] { return false; });
+				const auto request = HeroCommand(rig.hero, rig.enemy, RakNet::ActionCommand::UseCharacterAbility, moving ? 206 : 205, 1);
+				mGame.DriveActionCommand(rig.hero, request, basicId);
+				const bool pursued = rig.Reply(8, request.data.unk[0]).has_value();
+				// Out of reach for the client too, so it pursued itself (result 3, 0.9 x range) and the reply 8 left
+				// that pursuit as it was (its in-range slot +4 was empty: 0x4d64d0 case 8).
+				const float stop = rig.hero->GetFootprintRadius() + rig.enemy->GetFootprintRadius() + 0.9f * basic->GetRange(1);
+				// Toward the target: after 200 ms the hero is nearer the enemy and has not gone on up the old move.
+				const float gapBefore = Across(request.data.position, rig.enemy->GetPosition());
+				RunHero(200, [] { return false; });
+				const bool turned = Across(rig.hero->GetPosition(), rig.enemy->GetPosition()) < gapBefore - 1.f &&
+					rig.hero->GetPosition().y <= request.data.position.y + 0.05f;
+				const auto start = utils::get_milliseconds();
+				RunHero(4000, [&] {
+					if (moving && utils::get_milliseconds() - start < 1500) {
+						rig.enemy->SetPosition(rig.enemy->GetPosition() + glm::vec3(0.04f, 0.f, 0.f));
+					}
+					return utils::get_milliseconds() - start > 1600 && !rig.hero->GetLocomotionData()->IsWalking();
+				});
+				const float gap = Across(rig.hero->GetPosition(), rig.enemy->GetPosition());
+				// In reach: at the stop distance, or nearer when the enemy walked up too (AI_MOBS on).
+				const bool reached = gap <= stop + 0.3f && (gap >= stop - 0.1f || Game::Config::GetBool(Game::ConfigKey::CONFIG_AI_MOBS));
+				// The retry on arrival, from where the server has the hero: cast at once, and the follow ends. The
+				// client predicts the retry with target 0, against its point only (0x4d5f50 -> 0x4d5a90 ->
+				// 0x9de710: the distance less the hero's footprint): in range there it stops (result 1); out of it
+				// by more than the enemy's footprint less a tenth of the range, it pursues the point (result 3,
+				// 0xa148c0, footprint + range) and the reply 1 leaves that walk going (0x4d64d0 case 1). Either way
+				// the walk ends within footprint + range of the point.
+				const auto retry = RetryCommand(rig.hero, rig.enemy, request.data.unk[0], 0);
+				mGame.DriveActionCommand(rig.hero, retry, basicId);
+				const bool cast = rig.Reply(1, request.data.unk[0]).has_value();
+				const auto& walk = rig.hero->GetLocomotionData()->GetHeroWalk();
+				const bool followEnded = walk.GetKind() != Game::HeroWalkState::Kind::Follow;
+				RunHero(1500, [&] { return rig.Reply(4, request.data.unk[0]).has_value() && !rig.hero->GetLocomotionData()->IsWalking(); });
+				const float toPoint = Across(rig.hero->GetPosition(), retry.ability.targetPosition);
+				const float pointStop = rig.hero->GetFootprintRadius() + basic->GetRange(1);
+				const bool ended = followEnded && !rig.hero->GetLocomotionData()->IsWalking() && toPoint <= pointStop + 0.1f;
+				Report(name, pursued && turned && reached && cast && ended,
+					std::format("pursued={} turned={} gap={:.2f} stop={:.2f} cast={} ended={} toPoint={:.2f} pointStop={:.2f}", pursued, turned, gap,
+						stop, cast, ended, toPoint, pointStop));
+				mGame.ForgetChase(rig.hero->GetId());
+				StopHero(rig);
+			}
+
+			// 0x4d5a90 keeps 0x9dddc0(rank) in the slot and pursues to 0.9 x it (0xa149c0), and 0x4d64d0's reply 8
+			// re-aims at it: the bare ranked range. RangeIncrease (attribute 67) grows only the in-range test
+			// (0x9de710), so a hero with RangeIncrease 1 still stops its pursuit at footprints + 0.9 x range. A
+			// reply 8 re-aims only when the client's in-range slot (+4) holds a result 1 not yet answered: then at
+			// footprints + range; after a result 3, or once a type 1 or 2 cleared the slot, it changes nothing.
+			void CheckHeroPursuitStopsAtBareRange() {
+				constexpr const char* name = "hero-pursuit-stops-at-bare-range";
+				ScopedConfig pursuit(Game::ConfigKey::CONFIG_HERO_PURSUIT_WALK, "true");
+				// A hero basic that is not melee, pursues and has a range: there RangeIncrease grows the in-range
+				// test and not the pursuit's stop, which is what this check is about.
+				uint32_t basicId = 0;
+				std::string basicName = "none";
+				for (const char* candidate : { "LightningRogueBasic", "PlasmaSentinelBasic", "MissileTempestBasic", "FireRavagerBasic",
+						 "TimeRavagerBasic", "LightningTempest_Basic", "VoodooTempestBasic", "LightspeedTempestBasic", "BinarySentinelBasic",
+						 "SupportHealerBasic", "FieldMedicBasic", "ShadowRavagerBasic", "SoulRavagerBasic" }) {
+					const auto ability = mLua.GetAbility(utils::hash_id(candidate));
+					if (!ability) {
+						continue;
+					}
+					const auto descriptors = utils::enum_wrapper { ability->GetDescriptors() };
+					if (descriptors.test(Game::Descriptors::IsBasic) && !descriptors.test(Game::Descriptors::IsMelee) && ability->ShouldPursue() &&
+						ability->GetRange(1) > 0.f) {
+						basicId = utils::hash_id(candidate);
+						basicName = candidate;
+						break;
+					}
+				}
+				const glm::vec3 base(-2320.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				const auto basic = mLua.GetAbility(basicId);
+				if (!rig.hero || !rig.enemy || !basic) {
+					Report(name, false, std::format("hero={} basic={}", rig.hero != nullptr, basicName));
+					StopHero(rig);
+					return;
+				}
+				const float before = rig.hero->GetAttributeValue(Game::AttributeType::RangeIncrease);
+				rig.hero->SetAttributeValue(Game::AttributeType::RangeIncrease, 1.f);
+				const float range = basic->GetRange(1);
+				const float footprints = rig.hero->GetFootprintRadius() + rig.enemy->GetFootprintRadius();
+				// Out of reach even at twice the range.
+				rig.enemy->SetPosition(base + glm::vec3(footprints + 2.f * range + 4.f, 0.f, 0.f));
+				auto& walker = mGame.GetHeroWalker();
+				const auto& walk = rig.hero->GetLocomotionData()->GetHeroWalk();
+				walker.OnRequest(rig.hero, basicId, 1, rig.enemy->GetId(), rig.enemy->GetPosition(), false, false, rig.hero->GetPosition(), false,
+					uint8_t { 71 });
+				const bool follows = walk.GetKind() == Game::HeroWalkState::Kind::Follow;
+				const float stop = walk.GetStop();
+				const bool predicted = follows && std::abs(stop - (footprints + 0.9f * range)) < 0.01f;
+				// The client predicted result 3 itself, so its in-range slot (+4) is empty and the reply 8 changes
+				// nothing (0x4d64d0 case 8): the pursuit stays at footprints + 0.9 x range.
+				walker.OnPursuit(rig.hero, basicId, 1, rig.enemy->GetId(), uint8_t { 71 });
+				const float stop8 = walk.GetStop();
+				const bool kept = walk.GetKind() == Game::HeroWalkState::Kind::Follow && std::abs(stop8 - stop) < 0.001f;
+				mGame.GetHeroWalker().End(rig.hero, "check");
+				// In reach only through RangeIncrease: the client predicts result 1 (its in-range test has the
+				// multiplier), stops, and keeps the sync in +4. A reply 8 then re-aims at footprints + the bare range.
+				rig.enemy->SetPosition(rig.hero->GetPosition() + glm::vec3(footprints + range + 0.5f, 0.f, 0.f));
+				walker.OnRequest(rig.hero, basicId, 1, rig.enemy->GetId(), rig.enemy->GetPosition(), false, false, rig.hero->GetPosition(), false,
+					uint8_t { 72 });
+				const bool stopped = walk.GetKind() != Game::HeroWalkState::Kind::Follow;
+				walker.OnPursuit(rig.hero, basicId, 1, rig.enemy->GetId(), uint8_t { 72 });
+				const float stopSlot = walk.GetStop();
+				const bool reaimed = walk.GetKind() == Game::HeroWalkState::Kind::Follow && std::abs(stopSlot - (footprints + range)) < 0.01f;
+				mGame.GetHeroWalker().End(rig.hero, "check");
+				// The same, but the type 2 for it came first (case 2 with its sync clears +4): no re-aim.
+				walker.OnRequest(rig.hero, basicId, 1, rig.enemy->GetId(), rig.enemy->GetPosition(), false, false, rig.hero->GetPosition(), false,
+					uint8_t { 73 });
+				walker.OnAnswer(rig.hero->GetId(), 73, false);
+				walker.OnPursuit(rig.hero, basicId, 1, rig.enemy->GetId(), uint8_t { 73 });
+				const bool clearedByAnswer = walk.GetKind() != Game::HeroWalkState::Kind::Follow;
+				Report(name, range > 0.f && predicted && kept && stopped && reaimed && clearedByAnswer,
+					std::format("basic={} range={:.2f} follows={} stop={:.2f} want={:.2f} reply8={:.2f} kept={} inRangeStopped={} reaimed={:.2f} want={:.2f} "
+						"clearedByAnswer={}", basicName, range, follows, stop, footprints + 0.9f * range, stop8, kept, stopped, stopSlot, footprints + range,
+						clearedByAnswer));
+				rig.hero->SetAttributeValue(Game::AttributeType::RangeIncrease, before);
+				mGame.ForgetChase(rig.hero->GetId());
+				StopHero(rig);
+			}
+
+			// The wall walk of walker-goes-around-wall on zelems_1, for a hero's footprint: from, to and the layer.
+			std::optional<std::tuple<glm::vec3, glm::vec3, uint32_t>> HeroWallWalk(const Game::NavMesh& mesh, float footprint) const {
+				const uint32_t layer = mesh.LayerForRadius(footprint);
+				const std::pair<glm::vec3, glm::vec3> walks[] = {
+					{ { -174.9f, 70.6f, 0 }, { -167.4f, 73.7f, 0 } },
+					{ { -184.5f, -59.3f, 0 }, { -164.6f, -66.7f, 0 } },
+					{ { -160.5f, -84.0f, 0 }, { -151.5f, -85.9f, 0 } },
+					{ { -189.5f, -50.5f, 0 }, { -175.5f, -66.7f, 0 } },
+				};
+				float bestRatio = 1.05f;
+				std::optional<std::tuple<glm::vec3, glm::vec3, uint32_t>> best;
+				for (const auto& [start, goal] : walks) {
+					const auto path = mesh.FindPath(start, goal, layer);
+					const float straight = Across(goal, start);
+					if (path.size() < 3 || straight <= 0 || mesh.WalkLine(start, goal, layer).reachedEnd) {
+						continue;
+					}
+					const float ratio = Game::NavMesh::PathLength(path) / straight;
+					if (ratio > bestRatio) {
+						bestRatio = ratio;
+						best = std::make_tuple(path.front(), path.back(), layer);
+					}
+				}
+				return best;
+			}
+
+			// HERO_MESH_MOVES: a walk the server gives a hero (a charge's MoveToObject) goes around the wall on the
+			// hero's layer, not through it, and ends at its target; one toward a spot off the mesh ends at the
+			// closest spot it can reach, so its WaitForNearGoal ends; a slide into a wall comes down with mesh
+			// within 3 m (0xa15240). With the key off the charge goes straight through (today's line).
+			void CheckHeroMeshMoves(bool meshMoves) {
+				const char* chargeName = meshMoves ? "hero-charge-goes-around-wall" : "hero-charge-goes-around-wall-off-goes-straight";
+				ScopedConfig moves(Game::ConfigKey::CONFIG_HERO_MESH_MOVES, meshMoves ? "true" : "false");
+				ResetCheckClient();
+				const auto mesh = Game::Level::LoadNavMesh("zelems_1");
+				const glm::vec3 park(meshMoves ? -1760.f : -1800.f, 640.f, 0.f);
+				auto rig = StartHero(park);
+				const auto wall = mesh && rig.hero ? HeroWallWalk(*mesh, rig.hero->GetFootprintRadius()) : std::nullopt;
+				if (!mesh || !rig.hero || !rig.enemy || !wall) {
+					Report(chargeName, false, std::format("mesh={} hero={} wall={}", mesh != nullptr, rig.hero != nullptr, wall.has_value()));
+					StopHero(rig);
+					return;
+				}
+				const auto [from, to, layer] = *wall;
+				mGame.SetNavMesh(mesh);
+				rig.hero->SetPosition(from);
+				rig.enemy->SetPosition(to);
+				// Held where it stands with AI_MOBS on too: a charge keeps after a target that walks (HERO_MOVE_REPLAN).
+				rig.enemy->SetAttributeValue(Game::AttributeType::Immobilized, 1.f);
+				RunHero(60, [] { return false; });
+				sol::protected_function moveTo = mState["nLocomotion"]["MoveToObject"];
+				moveTo(rig.hero->GetId(), rig.enemy->GetId(), 0.f);
+				float worstOff = 0;
+				float offLine = 0;
+				RunHero(5000, [&] {
+					const auto at = rig.hero->GetPosition();
+					const auto spot = mesh->Locate(at, layer, 5.f);
+					worstOff = std::max(worstOff, spot ? spot->distance : 99.f);
+					// How far off the straight line from the start to the target.
+					const glm::vec2 line = glm::normalize(glm::vec2(to - from));
+					const glm::vec2 offset(at - from);
+					offLine = std::max(offLine, std::abs(offset.x * line.y - offset.y * line.x));
+					return !rig.hero->GetLocomotionData()->IsWalking();
+				});
+				const float gap = Across(rig.hero->GetPosition(), to);
+				const float reach = rig.hero->GetFootprintRadius() + 2.f * rig.enemy->GetFootprintRadius() + 0.5f;
+				const bool ended = !rig.hero->GetLocomotionData()->IsWalking();
+				if (meshMoves) {
+					Report(chargeName, ended && gap <= reach + 0.1f && worstOff < 0.2f && offLine > 1.f,
+						std::format("layer={} ended={} gap={:.2f} reach={:.2f} worstOff={:.3f} offLine={:.2f}", layer, ended, gap, reach, worstOff, offLine));
+				} else {
+					Report(chargeName, ended && offLine < 0.1f && worstOff > 0.2f,
+						std::format("layer={} ended={} gap={:.2f} worstOff={:.3f} offLine={:.2f}", layer, ended, gap, worstOff, offLine));
+				}
+
+				if (meshMoves) {
+					// Toward a spot in the wall: where the straight line leaves the mesh, 1.5 m on.
+					const auto leaves = mesh->WalkLine(from, to, layer);
+					const glm::vec3 heading = glm::normalize(glm::vec3(glm::vec2(to - from), 0.f));
+					const auto inWall = leaves.point + heading * 1.5f;
+					rig.hero->GetLocomotionData()->Stop();
+					rig.hero->SetPosition(from);
+					RunHero(60, [] { return false; });
+					sol::protected_function moveToPoint = mState["nLocomotion"]["MoveToPointExact"];
+					moveToPoint(rig.hero->GetId(), inWall.x, inWall.y, inWall.z);
+					const auto start = utils::get_milliseconds();
+					RunHero(6000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+					const auto took = utils::get_milliseconds() - start;
+					const auto spot = mesh->Locate(rig.hero->GetPosition(), layer, 5.f);
+					const bool onMesh = spot && spot->distance < 0.2f;
+					const bool inWallOff = !mesh->Locate(inWall, layer, 0.05f).has_value();
+					Report("hero-charge-unreachable-ends", !rig.hero->GetLocomotionData()->IsWalking() && took < 5000 && onMesh && inWallOff,
+						std::format("tookMs={} onMesh={} targetOffMesh={}", took, onMesh, inWallOff));
+
+					// A slide toward a point with no mesh within 3 m of it: stepped back toward the hero until mesh is
+					// within 3 m, it comes down on that spot of the mesh itself (0xa15240), not up to 3 m off it.
+					rig.hero->GetLocomotionData()->Stop();
+					rig.hero->SetPosition(from);
+					RunHero(60, [] { return false; });
+					std::optional<glm::vec3> deep;
+					for (int angle = 0; angle < 24 && !deep; ++angle) {
+						const float turn = static_cast<float>(angle) * std::numbers::pi_v<float> / 12.f;
+						const glm::vec3 way(std::cos(turn), std::sin(turn), 0.f);
+						for (float reach = 6.f; reach <= 40.f; reach += 1.f) {
+							const auto point = from + way * reach;
+							if (!mesh->Locate(point, layer, Game::landingReach + 0.5f)) {
+								deep = point;
+								break;
+							}
+						}
+					}
+					if (!deep) {
+						Report("hero-slide-lands-on-mesh", false, "no point far from the mesh near the start");
+					} else {
+						sol::protected_function slide = mState["nLocomotion"]["SlideToPoint"];
+						slide(rig.hero->GetId(), deep->x, deep->y, deep->z, 20.f);
+						const bool slid = rig.hero->GetLocomotionData()->IsJumping();
+						RunHero(3000, [&] { return !rig.hero->GetLocomotionData()->IsJumping(); });
+						RunHero(60, [] { return false; });
+						const auto landed = rig.hero->GetPosition();
+						const auto spot = mesh->Locate(landed, layer, Game::landingReach + 0.05f);
+						const float off = spot ? spot->distance : 99.f;
+						Report("hero-slide-lands-on-mesh", slid && off < 0.05f && Across(landed, *deep) > Game::landingReach,
+							std::format("slid={} landed={:.2f},{:.2f} offMesh={:.3f} short={:.2f}", slid, landed.x, landed.y, off, Across(landed, *deep)));
+					}
+				}
+				mGame.SetNavMesh(nullptr);
+				rig.hero->GetLocomotionData()->Stop();
+				rig.hero->SetPosition(park);
+				StopHero(rig);
+			}
+
+			// HERO_MOVE_REPLAN: a walk the server gives a hero goes on as the client's mover walks it (0x9ea1a0,
+			// 0x9e8700). A charge (MoveToObject) after a target that steps 6 m aside ends at its stop distance from
+			// where the target went; a target that is gone stops it; a knockback in the middle does not end it; a
+			// point walk 30-40 m on the mesh is clamped to 15 m and still arrives. Off: the charge ends where the
+			// target stood (or at the landing), the point walk is one plan.
+			void CheckHeroMoveReplan(bool replan) {
+				ScopedConfig moves(Game::ConfigKey::CONFIG_HERO_MOVE_REPLAN, replan ? "true" : "false");
+				ResetCheckClient();
+				const glm::vec3 base(replan ? -2200.f : -2240.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				const char* chargeName = replan ? "hero-charge-follows-moving-target" : "hero-charge-replan-off-ends-where-target-stood";
+				if (!rig.hero || !rig.enemy) {
+					Report(chargeName, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				sol::protected_function moveTo = mState["nLocomotion"]["MoveToObject"];
+				rig.enemy->SetPosition(base + glm::vec3(10.f, 0.f, 0.f));
+				// Only the check moves it, with AI_MOBS on too.
+				rig.enemy->SetAttributeValue(Game::AttributeType::Immobilized, 1.f);
+				RunHero(60, [] { return false; });
+				moveTo(rig.hero->GetId(), rig.enemy->GetId(), 0.f);
+				const float stop = rig.hero->GetFootprintRadius() + 2.f * rig.enemy->GetFootprintRadius();
+				RunHero(200, [] { return false; });
+				const auto aside = base + glm::vec3(10.f, 6.f, 0.f);
+				rig.enemy->SetPosition(aside);
+				RunHero(5000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+				const bool ended = !rig.hero->GetLocomotionData()->IsWalking();
+				const float gap = Across(rig.hero->GetPosition(), aside);
+				const float fromOld = Across(rig.hero->GetPosition(), base + glm::vec3(10.f, 0.f, 0.f));
+				if (replan) {
+					Report(chargeName, ended && std::abs(gap - stop) < 0.3f, std::format("ended={} gap={:.2f} stop={:.2f}", ended, gap, stop));
+				} else {
+					Report(chargeName, ended && gap > 3.f && std::abs(fromOld - stop) < 0.3f,
+						std::format("ended={} gap={:.2f} fromOld={:.2f} stop={:.2f}", ended, gap, fromOld, stop));
+				}
+
+				if (replan) {
+					// A target that is gone: the client's mover stops the walk where the hero is.
+					rig.hero->GetLocomotionData()->Stop();
+					rig.hero->SetPosition(base);
+					auto gone = Spawn();
+					if (gone) {
+						gone->SetTeam(2);
+						gone->SetPosition(base + glm::vec3(0.f, 12.f, 0.f));
+						gone->SetAttributeValue(Game::AttributeType::Immobilized, 1.f);
+						RunHero(60, [] { return false; });
+						moveTo(rig.hero->GetId(), gone->GetId(), 0.f);
+						RunHero(200, [] { return false; });
+						gone->MarkForDeletion();
+						const auto marked = rig.hero->GetPosition();
+						RunHero(400, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+						const bool stopped = !rig.hero->GetLocomotionData()->IsWalking();
+						RunHero(300, [] { return false; });
+						const float went = Across(rig.hero->GetPosition(), marked);
+						const float walked = Across(rig.hero->GetPosition(), base);
+						Report("hero-charge-stops-when-target-gone", stopped && walked < 8.f && went < 4.f,
+							std::format("stopped={} walked={:.2f} afterGone={:.2f}", stopped, walked, went));
+					} else {
+						Report("hero-charge-stops-when-target-gone", false, "no target");
+					}
+				}
+
+				// A knockback in the middle of a charge: the client's command stays through the jump (ObjectJump
+				// 0x5390f0 leaves it) and its mover walks on from the landing. Off: the charge ends at the landing.
+				{
+					const char* knockName = replan ? "hero-charge-resumes-after-knockback" : "hero-charge-replan-off-ends-at-knockback";
+					rig.hero->GetLocomotionData()->Stop();
+					rig.hero->SetPosition(base);
+					const auto target = base + glm::vec3(12.f, 0.f, 0.f);
+					rig.enemy->SetPosition(target);
+					RunHero(60, [] { return false; });
+					moveTo(rig.hero->GetId(), rig.enemy->GetId(), 0.f);
+					RunHero(150, [] { return false; });
+					sol::protected_function jump = mState["nLocomotion"]["JumpInDirection"];
+					jump(rig.hero->GetId(), 0, 1, 0, 3, 16, 1, 0, 0, 0.5f, 1, 2);
+					const bool jumped = rig.hero->GetLocomotionData()->IsJumping();
+					RunHero(1500, [&] { return !rig.hero->GetLocomotionData()->IsJumping(); });
+					const auto landed = rig.hero->GetPosition();
+					RunHero(60, [] { return false; });
+					RunHero(3000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+					const float gap = Across(rig.hero->GetPosition(), target);
+					const float fromLanding = Across(rig.hero->GetPosition(), landed);
+					const bool good = replan ? jumped && std::abs(gap - stop) < 0.3f : jumped && fromLanding < 0.3f && gap > stop + 2.f;
+					Report(knockName, good, std::format("jumped={} landedY={:.2f} gap={:.2f} stop={:.2f} fromLanding={:.2f}", jumped, landed.y - base.y, gap,
+						stop, fromLanding));
+				}
+
+				// A point walk on zelems_1 along an open straight line of 30-40 m.
+				const char* pointName = replan ? "hero-server-point-walk-windowed" : "hero-server-point-walk-replan-off-whole";
+				const auto mesh = Game::Level::LoadNavMesh("zelems_1");
+				std::optional<std::pair<glm::vec3, glm::vec3>> line;
+				if (mesh) {
+					const uint32_t layer = mesh->LayerForRadius(rig.hero->GetFootprintRadius());
+					const glm::vec3 starts[] = { { -184.5f, -59.3f, 0 }, { -174.9f, 70.6f, 0 }, { -160.5f, -84.0f, 0 } };
+					for (const auto& start : starts) {
+						const auto spot = mesh->Locate(start, layer, 2.f);
+						if (!spot) {
+							continue;
+						}
+						for (int angle = 0; angle < 24 && !line; ++angle) {
+							const float turn = static_cast<float>(angle) * std::numbers::pi_v<float> / 12.f;
+							for (float reach = 40.f; reach >= 30.f && !line; reach -= 2.f) {
+								const auto goal = spot->position + glm::vec3(std::cos(turn), std::sin(turn), 0.f) * reach;
+								if (mesh->WalkLine(spot->position, goal, layer).reachedEnd && mesh->Locate(goal, layer, 0.05f)) {
+									line = std::pair { spot->position, goal };
+								}
+							}
+						}
+						if (line) {
+							break;
+						}
+					}
+				}
+				if (!mesh || !line) {
+					Report(pointName, false, std::format("mesh={} line={}", mesh != nullptr, line.has_value()));
+				} else {
+					const auto [from, to] = *line;
+					mGame.SetNavMesh(mesh);
+					rig.hero->GetLocomotionData()->Stop();
+					rig.hero->SetPosition(from);
+					rig.enemy->SetPosition(base);
+					RunHero(60, [] { return false; });
+					sol::protected_function moveToPoint = mState["nLocomotion"]["MoveToPointExact"];
+					moveToPoint(rig.hero->GetId(), to.x, to.y, to.z);
+					const auto& path = rig.hero->GetLocomotionData()->GetWalkPath();
+					const float firstEnd = path.empty() ? 0.f : Across(path.back(), from);
+					const float whole = Across(to, from);
+					const auto start = utils::get_milliseconds();
+					RunHero(9000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+					const auto took = utils::get_milliseconds() - start;
+					const float left = Across(rig.hero->GetPosition(), to);
+					const bool ended = !rig.hero->GetLocomotionData()->IsWalking();
+					const bool firstOk = replan ? firstEnd <= Game::heroGoalWindow + 0.05f : std::abs(firstEnd - whole) < 0.1f;
+					Report(pointName, ended && left < 0.1f && firstOk,
+						std::format("whole={:.2f} firstPlanEnd={:.2f} left={:.2f} tookMs={}", whole, firstEnd, left, took));
+					mGame.SetNavMesh(nullptr);
+				}
+				rig.hero->GetLocomotionData()->Stop();
+				rig.hero->SetPosition(base);
+				StopHero(rig);
+			}
+
+			// A knockback (JumpInDirection) on a hero that walks: the client's walk command stays through the jump
+			// (ObjectJump 0x5390f0 leaves it), so it walks on to the same goal after it lands.
+			void CheckHeroWalkResumesAfterKnockback() {
+				constexpr const char* name = "hero-walk-resumes-after-knockback";
+				const glm::vec3 base(-1840.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto goal = base + glm::vec3(0.f, 12.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(200, [] { return false; });
+				sol::protected_function jump = mState["nLocomotion"]["JumpInDirection"];
+				jump(rig.hero->GetId(), 1, 0, 0, 4, 16, 1, 0, 0, 0.5f, 1, 2);
+				const bool jumped = rig.hero->GetLocomotionData()->IsJumping();
+				RunHero(1500, [&] { return !rig.hero->GetLocomotionData()->IsJumping(); });
+				const auto landed = rig.hero->GetPosition();
+				RunHero(3000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+				const bool arrived = Across(rig.hero->GetPosition(), goal) < 0.05f;
+
+				// A move sent while the hero flies walks from where it comes down, not from the point in the air.
+				const auto second = rig.hero->GetPosition();
+				jump(rig.hero->GetId(), 1, 0, 0, 4, 8, 1, 0, 0, 0.5f, 1, 2);
+				RunHero(100, [] { return false; });
+				const auto lands = second + glm::vec3(4.f, 0.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, lands + glm::vec3(0.f, 6.f, 0.f)), 0);
+				float worst = 0;
+				bool flew = rig.hero->GetLocomotionData()->IsJumping();
+				RunHero(1500, [&] {
+					if (!rig.hero->GetLocomotionData()->IsJumping()) {
+						return true;
+					}
+					return false;
+				});
+				// Just after the landing: on the landing spot or walking on from it, never back toward the start.
+				RunHero(60, [] { return false; });
+				const auto after = rig.hero->GetPosition();
+				worst = std::abs(after.x - lands.x);
+				Report(name, jumped && landed.x > base.x + 3.f && arrived && flew && worst < 0.1f,
+					std::format("jumped={} landedX={:.2f} arrived={} moveInAir={} offLandingX={:.2f}", jumped, landed.x - base.x, arrived, flew, worst));
+				StopHero(rig);
+			}
+
+			// A knockback on a hero that had already arrived: its client's mover does not plan again, so the hero
+			// stays where it came down. A later stamp there that keeps a walk (a Cancel) must not walk it back
+			// toward the old goal (the arrived walk's end moves to the landing).
+			void CheckHeroWalkArrivedStaysAfterKnockback() {
+				constexpr const char* name = "hero-walk-arrived-stays-after-knockback";
+				const glm::vec3 base(-2520.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto goal = base + glm::vec3(0.f, 6.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(3000, [&] { return rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived(); });
+				const bool arrived = rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived() && Across(rig.hero->GetPosition(), goal) < 0.05f;
+				sol::protected_function jump = mState["nLocomotion"]["JumpInDirection"];
+				// 4 m along +X, as hero-walk-resumes-after-knockback throws it.
+				jump(rig.hero->GetId(), 1, 0, 0, 4, 16, 1, 0, 0, 0.5f, 1, 2);
+				const bool jumped = rig.hero->GetLocomotionData()->IsJumping();
+				RunHero(1500, [&] { return !rig.hero->GetLocomotionData()->IsJumping(); });
+				// A tick on the ground after the landing, then a Cancel stamped there.
+				RunHero(100, [] { return false; });
+				const auto landed = rig.hero->GetPosition();
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0), 0);
+				RunHero(800, [] { return false; });
+				const float moved = Across(rig.hero->GetPosition(), landed);
+				const bool stillArrived = rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived();
+				Report(name, arrived && jumped && Across(landed, goal) > 3.f && moved < 0.05f,
+					std::format("arrived={} jumped={} landedFromGoal={:.2f} movedAfterCancel={:.2f} stillArrived={}", arrived, jumped,
+						Across(landed, goal), moved, stillArrived));
+				StopHero(rig);
+			}
+
+			// The same with a pull short enough to start and land between two ticks (1 m at 25 m/s: 40 ms, a
+			// tick is 50 ms), which the walker never sees in the air: the jump count tells it.
+			void CheckHeroWalkArrivedStaysAfterShortPull() {
+				constexpr const char* name = "hero-walk-arrived-stays-after-short-pull";
+				const glm::vec3 base(-2560.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto goal = base + glm::vec3(0.f, 6.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(3000, [&] { return rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived(); });
+				const bool arrived = rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived() && Across(rig.hero->GetPosition(), goal) < 0.05f;
+				const auto jumpsBefore = rig.hero->GetLocomotionData()->GetJumpCount();
+				sol::protected_function jump = mState["nLocomotion"]["JumpInDirection"];
+				jump(rig.hero->GetId(), 1, 0, 0, 1, 25, 1, 0, 0, 0.2f, 0.4f, 1);
+				RunHero(100, [] { return false; });
+				const bool jumped = rig.hero->GetLocomotionData()->GetJumpCount() == jumpsBefore + 1 && !rig.hero->GetLocomotionData()->IsJumping();
+				const auto landed = rig.hero->GetPosition();
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0), 0);
+				RunHero(800, [] { return false; });
+				const float moved = Across(rig.hero->GetPosition(), landed);
+				Report(name, arrived && jumped && Across(landed, goal) > 0.6f && moved < 0.05f,
+					std::format("arrived={} jumped={} landedFromGoal={:.2f} movedAfterCancel={:.2f}", arrived, jumped, Across(landed, goal), moved));
+				StopHero(rig);
+			}
+
+			// An arrived hero knocked back gets a stamp while still in the air (a Cancel): the walk does not
+			// resume, and after the landing a stamp there leaves the hero at the landing.
+			void CheckHeroWalkArrivedStaysWithStampInAir() {
+				constexpr const char* name = "hero-walk-arrived-stays-with-stamp-in-air";
+				const glm::vec3 base(-2600.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto goal = base + glm::vec3(0.f, 6.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(3000, [&] { return rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived(); });
+				const bool arrived = rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived() && Across(rig.hero->GetPosition(), goal) < 0.05f;
+				sol::protected_function jump = mState["nLocomotion"]["JumpInDirection"];
+				// 4 m along +X at 16 a second: 250 ms in the air.
+				jump(rig.hero->GetId(), 1, 0, 0, 4, 16, 1, 0, 0, 0.5f, 1, 2);
+				RunHero(100, [] { return false; });
+				const bool inAir = rig.hero->GetLocomotionData()->IsJumping();
+				const bool farFromGoal = Across(rig.hero->GetPosition(), goal) > 0.5f;
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0), 0);
+				const bool stillArrived = rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived();
+				RunHero(1500, [&] { return !rig.hero->GetLocomotionData()->IsJumping(); });
+				RunHero(100, [] { return false; });
+				const auto landed = rig.hero->GetPosition();
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0), 0);
+				RunHero(800, [] { return false; });
+				const float moved = Across(rig.hero->GetPosition(), landed);
+				Report(name, arrived && inAir && farFromGoal && stillArrived && Across(landed, goal) > 3.f && moved < 0.05f,
+					std::format("arrived={} inAir={} stampFarFromGoal={} arrivedAfterAirStamp={} landedFromGoal={:.2f} movedAfter={:.2f}", arrived, inAir,
+						farFromGoal, stillArrived, Across(landed, goal), moved));
+				StopHero(rig);
+			}
+
+			// A hop that lands before the walk's next 250 ms plan was due: the jump ended the tracked walk, and the
+			// first tick on the ground must plan again, not read the walk as arrived and leave the hero at the
+			// landing while its client walks on.
+			void CheckHeroWalkResumesAfterShortHop() {
+				constexpr const char* name = "hero-walk-resumes-after-short-hop";
+				const glm::vec3 base(-2000.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto goal = base + glm::vec3(0.f, 8.f, 0.f);
+				const auto moved = utils::get_milliseconds();
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(20, [] { return false; });
+				sol::protected_function jump = mState["nLocomotion"]["JumpInDirection"];
+				// 1 m at 16 m/s: about 60 ms in the air.
+				jump(rig.hero->GetId(), 1, 0, 0, 1, 16, 1, 0, 0, 0.2f, 0.4f, 1);
+				const bool jumped = rig.hero->GetLocomotionData()->IsJumping();
+				RunHero(1000, [&] { return !rig.hero->GetLocomotionData()->IsJumping(); });
+				const auto landedMs = utils::get_milliseconds() - moved;
+				const auto landed = rig.hero->GetPosition();
+				RunHero(3000, [&] { return Across(rig.hero->GetPosition(), goal) < 0.05f; });
+				const float left = Across(rig.hero->GetPosition(), goal);
+				const bool arrivedState = rig.hero->GetLocomotionData()->GetHeroWalk().IsArrived();
+				Report(name, jumped && landedMs < 250 && landed.x > base.x + 0.5f && left < 0.05f,
+					std::format("jumped={} landedMs={} landedX={:.2f} left={:.2f} arrived={}", jumped, landedMs, landed.x - base.x, left, arrivedState));
+				StopHero(rig);
+			}
+
+			// A pickup or a touch (types 9, 11) out of reach: the client walks its hero after the target
+			// (0x4d5a90 result 3 -> 0xa149c0, stop both footprints + 0.9 x range), and the server's immediate
+			// type 1 stops nothing (0x4d64d0 case 1), so with HERO_PURSUIT_WALK the server walks it there too,
+			// from standing. Off: the hero stays at the stamp, as before. In reach: nothing walks.
+			void CheckHeroWalkTouchFollows(bool pursuitWalk) {
+				const char* name = pursuitWalk ? "hero-walk-touch-follows-out-of-reach" : "hero-walk-touch-off-stays";
+				ScopedConfig pursuit(Game::ConfigKey::CONFIG_HERO_PURSUIT_WALK, pursuitWalk ? "true" : "false");
+				ResetCheckClient();
+				const glm::vec3 base(pursuitWalk ? -2040.f : -2080.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				const auto pickupId = utils::hash_id("PickUpCrystal");
+				const auto pickup = mLua.GetAbility(pickupId);
+				if (!rig.hero || !rig.enemy || !pickup) {
+					Report(name, false, std::format("hero={} pickup={}", rig.hero != nullptr, pickup != nullptr));
+					StopHero(rig);
+					return;
+				}
+				const float range = pickup->GetRange(1);
+				const bool pursues = pickup->ShouldPursue();
+				const float stop = rig.hero->GetFootprintRadius() + rig.enemy->GetFootprintRadius() + 0.9f * range;
+				// In reach first: nothing starts.
+				rig.enemy->SetPosition(base + glm::vec3(rig.hero->GetFootprintRadius() + rig.enemy->GetFootprintRadius() + 0.5f * range, 0.f, 0.f));
+				RunHero(30, [] { return false; });
+				auto stamp = rig.hero->GetPosition();
+				mGame.GetHeroWalker().OnRequest(rig.hero, pickupId, 1, rig.enemy->GetId(), rig.enemy->GetPosition(), true, false, stamp);
+				const bool inReachStill = !rig.hero->GetLocomotionData()->GetHeroWalk().IsActive();
+
+				rig.enemy->SetPosition(base + glm::vec3(12.f, 0.f, 0.f));
+				RunHero(30, [] { return false; });
+				stamp = rig.hero->GetPosition();
+				mGame.GetHeroWalker().OnRequest(rig.hero, pickupId, 1, rig.enemy->GetId(), rig.enemy->GetPosition(), true, false, stamp);
+				const bool follows = rig.hero->GetLocomotionData()->GetHeroWalk().GetKind() == Game::HeroWalkState::Kind::Follow;
+				const auto start = utils::get_milliseconds();
+				RunHero(3000, [&] { return utils::get_milliseconds() - start > 300 && !rig.hero->GetLocomotionData()->IsWalking(); });
+				const float gap = Across(rig.hero->GetPosition(), rig.enemy->GetPosition());
+				const float moved = Across(rig.hero->GetPosition(), stamp);
+				bool good = pursues && range > 0 && inReachStill;
+				if (pursuitWalk) {
+					good = good && follows && gap <= stop + 0.3f && (gap >= stop - 0.1f || Game::Config::GetBool(Game::ConfigKey::CONFIG_AI_MOBS));
+				} else {
+					good = good && !follows && moved < 0.01f;
+				}
+				Report(name, good, std::format("range={:.2f} pursues={} inReachStill={} follows={} gap={:.2f} stop={:.2f} moved={:.2f}", range, pursues,
+					inReachStill, follows, gap, stop, moved));
+				mGame.GetHeroWalker().End(rig.hero, "check");
+				StopHero(rig);
+			}
+
+			// HERO_POSITION_ENFORCE on: a stamp 30 m from the last one 100 ms later is refused, the hero kept where
+			// the server has it and its client snapped there with ObjectTeleport. Off (the default): only the
+			// DRIFT line's flag=fast, and the hero is put on the stamp as always.
+			void CheckHeroEnforceSnapsImpossible(bool enforce) {
+				const char* name = enforce ? "hero-enforce-snaps-impossible" : "hero-enforce-off-only-logs";
+				ScopedConfig key(Game::ConfigKey::CONFIG_HERO_POSITION_ENFORCE, enforce ? "true" : "false");
+				ResetCheckClient();
+				const glm::vec3 base(enforce ? -1880.f : -1920.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				auto lines = std::make_shared<std::vector<std::string>>();
+				mLua.SetTraceObserver([lines](const std::string& line) {
+					if (line.starts_with("DRIFT ") || line.starts_with("ENFORCE ")) {
+						lines->push_back(line);
+					}
+				});
+				mGame.DriveActionCommand(rig.hero, HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::StopMovement, 0, 0), 0);
+				RunHero(100, [] { return false; });
+				rig.sent->clear();
+				auto jump = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::StopMovement, 0, 0);
+				jump.data.position = base + glm::vec3(30.f, 0.f, 0.f);
+				const auto stampBefore = rig.hero->GetInputSyncStamp();
+				mGame.DriveActionCommand(rig.hero, jump, 0);
+				RunHero(100, [] { return false; });
+				mLua.SetTraceObserver(nullptr);
+				const auto teleports = CountFor(rig, RakNet::PacketID::ObjectTeleport, rig.hero->GetId());
+				const float atStamp = Across(rig.hero->GetPosition(), jump.data.position);
+				const float atBase = Across(rig.hero->GetPosition(), base);
+				const bool fast = std::ranges::any_of(*lines, [&](const std::string& line) {
+					return line.starts_with(std::format("DRIFT object={} ", rig.hero->GetId())) && line.find(" flag=fast") != std::string::npos;
+				});
+				const bool raised = rig.hero->GetInputSyncStamp() != stampBefore;
+				if (enforce) {
+					Report(name, fast && teleports >= 1 && atBase < 0.01f && raised,
+						std::format("fast={} teleports={} offBase={:.2f} stampRaised={}", fast, teleports, atBase, raised));
+				} else {
+					Report(name, fast && teleports == 0 && atStamp < 0.01f && !raised,
+						std::format("fast={} teleports={} offStamp={:.2f} stampRaised={}", fast, teleports, atStamp, raised));
+				}
+				StopHero(rig);
+			}
+
+			// HERO_VELOCITY: nGameObject.GetLinearVelocity of a walking hero is its walk's heading times its speed
+			// (TargetUtils' leadTarget aims ahead with it); a standing hero, or the key off, gives 0, 0, 0.
+			void CheckHeroVelocityIsTheWalks() {
+				constexpr const char* name = "hero-velocity-is-the-walks";
+				const glm::vec3 base(-1960.f, 640.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				sol::protected_function velocityOf = mState["nGameObject"]["GetLinearVelocity"];
+				const auto read = [&] {
+					sol::protected_function_result result = velocityOf(rig.hero->GetId());
+					return result.valid() ? glm::vec3(result.get<float>(0), result.get<float>(1), result.get<float>(2)) : glm::vec3(-99.f);
+				};
+				const auto standing = read();
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, base + glm::vec3(0.f, 10.f, 0.f)), 0);
+				RunHero(200, [] { return false; });
+				const auto walking = read();
+				glm::vec3 off(-99.f);
+				{
+					ScopedConfig key(Game::ConfigKey::CONFIG_HERO_VELOCITY, "false");
+					off = read();
+				}
+				const float speed = rig.hero->GetWalkSpeed();
+				const bool good = glm::length(standing) < 0.001f && std::abs(walking.y - speed) < 0.01f && std::abs(walking.x) < 0.01f &&
+					glm::length(off) < 0.001f;
+				Report(name, good, std::format("standing={:.2f} walking={:.2f},{:.2f} speed={:.2f} keyOff={:.2f}", glm::length(standing), walking.x,
+					walking.y, speed, glm::length(off)));
+				StopHero(rig);
+			}
+
+			// The Lua side of the trigger volume checks: what enters and leaves, in order, and a pad that
+			// teleports what enters it (as a security pad's onEnter does).
+			void LoadHeroWalkVolumeHelpers() {
+				mState.script(R"lua(
+					HeroWalkVolume = { enters = 0, exits = 0, pads = 0, order = "", padX = 0, padY = 0, padZ = 0, watch = 0 }
+					function HeroWalkVolumeEnter(volume, object)
+						if object == HeroWalkVolume.watch then
+							HeroWalkVolume.enters = HeroWalkVolume.enters + 1
+							HeroWalkVolume.order = HeroWalkVolume.order .. "E"
+						end
+					end
+					function HeroWalkVolumeExit(volume, object)
+						if object == HeroWalkVolume.watch then
+							HeroWalkVolume.exits = HeroWalkVolume.exits + 1
+							HeroWalkVolume.order = HeroWalkVolume.order .. "X"
+						end
+					end
+					function HeroWalkPadEnter(volume, object)
+						if object == HeroWalkVolume.watch then
+							HeroWalkVolume.pads = HeroWalkVolume.pads + 1
+							nLocomotion.TeleportObject(object, HeroWalkVolume.padX, HeroWalkVolume.padY, HeroWalkVolume.padZ)
+						end
+					end
+				)lua");
+			}
+
+			void ResetHeroWalkVolume(uint32_t watch) {
+				sol::table volume = mState["HeroWalkVolume"];
+				volume["enters"] = 0;
+				volume["exits"] = 0;
+				volume["pads"] = 0;
+				volume["order"] = "";
+				volume["watch"] = watch;
+			}
+
+			// A hero the server walks goes into a script trigger volume (a pad's 2 m sphere) on its own, with no
+			// second command, and out again: one enter, one exit. Before HERO_WALK it stayed at its stamp and
+			// never got there (the first security pad of the evening play test fired only because the player
+			// happened to click again).
+			void CheckHeroWalkEntersTriggerOnce() {
+				constexpr const char* name = "hero-walk-enters-trigger-once";
+				auto* volumes = mGame.GetTriggerVolumes();
+				const glm::vec3 base(-1000.f, 720.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !volumes) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				ResetHeroWalkVolume(rig.hero->GetId());
+				const auto volume = volumes->Add(Game::TriggerArea::Sphere(base + glm::vec3(0.f, 5.f, 0.f), 2.f),
+					{ mState["HeroWalkVolumeEnter"], mState["HeroWalkVolumeExit"], {} });
+				const auto goal = base + glm::vec3(0.f, 11.f, 0.f);
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+				RunHero(3000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+				RunHero(100, [] { return false; });
+				sol::table seen = mState["HeroWalkVolume"];
+				const int enters = seen["enters"];
+				const int exits = seen["exits"];
+				const std::string order = seen["order"];
+				volumes->Remove(volume);
+				const bool arrived = Across(rig.hero->GetPosition(), goal) < 0.05f;
+				Report(name, enters == 1 && exits == 1 && order == "EX" && arrived,
+					std::format("enters={} exits={} order={} arrived={}", enters, exits, order, arrived));
+				StopHero(rig);
+			}
+
+			// A stamp just behind the server's walk, right after the server's hero went into a volume, steps the
+			// hero back across its edge: the client is authoritative for its own hero, so the server takes it
+			// (docs/sync.md: no hysteresis). The order of enters and exits is recorded; the hero must end inside,
+			// with at most two enters. A pad, which teleports what enters it, fires once whatever the stamps do.
+			void CheckHeroWalkReanchorAtVolumeEdge() {
+				constexpr const char* name = "hero-walk-reanchor-at-volume-edge";
+				auto* volumes = mGame.GetTriggerVolumes();
+				const glm::vec3 base(-1040.f, 720.f, 0.f);
+				auto rig = StartHero(base);
+				if (!rig.hero || !volumes) {
+					Report(name, false, "no hero");
+					StopHero(rig);
+					return;
+				}
+				const auto centre = base + glm::vec3(0.f, 6.f, 0.f);
+				ResetHeroWalkVolume(rig.hero->GetId());
+				auto volume = volumes->Add(Game::TriggerArea::Sphere(centre, 2.f), { mState["HeroWalkVolumeEnter"], mState["HeroWalkVolumeExit"], {} });
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, centre), 0);
+				sol::table seen = mState["HeroWalkVolume"];
+				RunHero(2000, [&] { return seen.get<int>("enters") >= 1; });
+				// The client's stamp, 0.3 m behind where the server has the hero.
+				auto cancel = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0);
+				cancel.data.position = rig.hero->GetPosition() - glm::vec3(0.f, 0.3f, 0.f);
+				mGame.DriveActionCommand(rig.hero, cancel, 0);
+				RunHero(2000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+				RunHero(100, [] { return false; });
+				const int enters = seen["enters"];
+				const std::string order = seen["order"];
+				const bool inside = Across(rig.hero->GetPosition(), centre) < 0.05f;
+				volumes->Remove(volume);
+
+				// The pad: walked in, then a stamp 0.3 m behind as above. Its teleport raises the stamp, so the
+				// late command is stale and moves nothing.
+				const auto padAt = base + glm::vec3(4.f, 14.f, 0.f);
+				const auto away = base + glm::vec3(20.f, 14.f, 0.f);
+				rig.hero->GetLocomotionData()->Stop();
+				rig.hero->SetPosition(padAt - glm::vec3(0.f, 6.f, 0.f));
+				RunHero(60, [] { return false; });
+				ResetHeroWalkVolume(rig.hero->GetId());
+				seen["padX"] = away.x;
+				seen["padY"] = away.y;
+				seen["padZ"] = away.z;
+				const auto stampBefore = rig.hero->GetInputSyncStamp();
+				volume = volumes->Add(Game::TriggerArea::Sphere(padAt, 2.f), { mState["HeroWalkPadEnter"], {}, {} });
+				mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, padAt), 0);
+				auto late = HeroCommand(rig.hero, nullptr, RakNet::ActionCommand::Cancel, 0, 0);
+				RunHero(2000, [&] { return seen.get<int>("pads") >= 1; });
+				late.data.position = padAt - glm::vec3(0.f, 2.3f, 0.f);
+				late.data.inputSyncStamp = stampBefore;
+				mGame.DriveActionCommand(rig.hero, late, 0);
+				RunHero(500, [] { return false; });
+				const int pads = seen["pads"];
+				const bool atAway = Across(rig.hero->GetPosition(), away) < 0.05f;
+				volumes->Remove(volume);
+				Report(name, inside && enters >= 1 && enters <= 2 && pads == 1 && atAway,
+					std::format("order={} enters={} inside={} padFired={} padTeleported={}", order, enters, inside, pads, atAway));
+				StopHero(rig);
+			}
+
+			// A health orb on the way is picked up as the server walks the hero through it, with no second
+			// command (Instance::UpdateOrbs reads where the hero is).
+			void CheckHeroWalkPicksUpOrb() {
+				constexpr const char* name = "hero-walk-picks-up-orb";
+				const auto player = mGame.GetPlayerByIndex(0);
+				if (!player) {
+					Report(name, false, "no player");
+					return;
+				}
+				ResetCheckClient();
+				Game::Character character;
+				character.SetNoun(utils::hash_id("PC_TE_Tank2.Noun"));
+				character.SetMaxHealth(200.f);
+				character.SetHealth(100.f);
+				character.SetMaxMana(200.f);
+				character.SetMana(200.f);
+				player->SetCharacter(std::move(character), 0);
+				player->SwapCharacter(0);
+				const auto hero = player->GetDeployedCharacterObject();
+				const glm::vec3 base(-1080.f, 720.f, 0.f);
+				if (!hero || !hero->HasLocomotionData()) {
+					Report(name, false, "no hero");
+					player->SetCharacter(Game::Character(), 0);
+					player->SwapCharacter(0);
+					return;
+				}
+				hero->SetPosition(base);
+				hero->SetVisible(true);
+				hero->SetInSquadReserve(false);
+				hero->SetHealth(100.f);
+				mGame.SetOrbDropsForCheck(true);
+				auto orb = mGame.GetObjectManager().Create(utils::hash_id("HealthOrb.Noun"));
+				if (orb) {
+					orb->SetPosition(base + glm::vec3(0.f, 6.f, 0.f));
+				}
+				Wait(150);
+				const float before = hero->GetHealth();
+				mGame.DriveActionCommand(hero, HeroMove(hero, base + glm::vec3(0.f, 12.f, 0.f)), 0);
+				for (int waited = 0; waited < 3000 && hero->GetLocomotionData()->IsWalking(); waited += 20) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					mGame.Update();
+				}
+				Wait(100);
+				const float after = hero->GetHealth();
+				const bool taken = orb && (orb->IsMarkedForDeletion() || !mGame.GetObjectManager().Get(orb->GetId()));
+				mGame.SetOrbDropsForCheck(false);
+				Report(name, orb && taken && after > before + 1.f, std::format("orb={} taken={} health={:.1f}->{:.1f}", orb != nullptr, taken, before, after));
+				if (orb && !taken) {
+					orb->MarkForDeletion();
+				}
+				mGame.GetModifiers().EndAll(hero->GetId());
+				hero->MarkForDeletion();
+				player->SetCharacter(Game::Character(), 0);
+				player->SwapCharacter(0);
+				Wait(60);
+			}
+
+			// After CheckHordeRunsItsWaves, whose markerset made 1-1's Horde_1 doors: with door 775498973 closed,
+			// a hero inside the arena that clicks 10 m beyond it stops a footprint short of the door (the client's
+			// physics stops it; the door is not in the navmesh, INFERRED shape) and stays outside gate
+			// 2142959329's box, which would teleport it back to the arena's middle. A hero outside that clicks
+			// into the arena stops pressed against the door with its centre inside that gate's box, which is how
+			// the client's gate takes it in. Both on zelems_1's mesh.
+			void RunHeroWalkLevelChecks() {
+				ScopedConfig walk(Game::ConfigKey::CONFIG_HERO_WALK, "true");
+				ResetCheckClient();
+				auto* encounters = mGame.GetEncounters();
+				const auto mesh = Game::Level::LoadNavMesh("zelems_1");
+				const auto doorIt = encounters ? encounters->GetDoors().find(775498973) : std::map<uint32_t, uint32_t>::const_iterator {};
+				const auto door = encounters && doorIt != encounters->GetDoors().end() ? mGame.GetObjectManager().Get(doorIt->second) : nullptr;
+				if (!mesh || !door) {
+					Report("hero-walk-stops-at-closed-door", false, std::format("mesh={} door={}", mesh != nullptr, door != nullptr));
+					Report("hero-walk-gate-takes-outsider", false, std::format("mesh={} door={}", mesh != nullptr, door != nullptr));
+					return;
+				}
+				// Gate 2142959329: 15 x 1 at (611.03, -2.36), turned -99.9 degrees (zelems_1_Ai_Horde_1.Markerset).
+				const Game::GroundBox gate { { 611.03003f, -2.35968f, 10.66767f }, { 7.5f, 0.5f }, glm::radians(-99.9f) };
+				const glm::vec3 doorAt = door->GetPosition();
+				const bool wasClosed = door->HasCollision();
+				door->SetHasCollision(true);
+				const auto boxes = encounters->GetClosedDoorBoxes();
+				// Out of the arena, across the ground: from the arena's middle toward the gate.
+				const glm::vec2 out2 = glm::normalize(glm::vec2(gate.centre - doorAt));
+				const glm::vec3 out(out2.x, out2.y, 0.f);
+				mGame.SetNavMesh(mesh);
+
+				// Not StartHero: its trace observer would replace the encounter checks' own.
+				struct { Game::ObjectPtr hero; } rig;
+				rig.hero = mGame.GetObjectManager().Create(utils::hash_id("PC_TE_Tank2.Noun"));
+				if (rig.hero && rig.hero->HasLocomotionData()) {
+					rig.hero->SetTeam(1);
+					rig.hero->SetPlayerIndex(0);
+					rig.hero->SetAttributeValue(Game::AttributeType::MaxHealth, mobHealth);
+					rig.hero->SetHealth(mobHealth);
+				} else {
+					rig.hero = nullptr;
+				}
+				std::string details = "no hero";
+				bool good = false;
+				bool outsiderGood = false;
+				std::string outsiderDetails = "no hero";
+				if (rig.hero) {
+					const float footprint = rig.hero->GetFootprintRadius();
+					rig.hero->SetPosition(glm::vec3(595.16f, 2.27f, 10.02f) - glm::vec3(0.f, 0.f, 0.4f));
+					RunHero(60, [] { return false; });
+					const auto goal = doorAt + out * 10.f;
+					mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, goal), 0);
+					RunHero(4000, [&] { return !rig.hero->GetLocomotionData()->IsWalking() && Across(rig.hero->GetPosition(), doorAt) < 6.f; });
+					RunHero(300, [] { return false; });
+					const auto at = rig.hero->GetPosition();
+					const bool beforeDoor = glm::dot(glm::vec2(at - doorAt), out2) < 0.f;
+					const bool againstDoor = !boxes.empty() && Game::IsNearBox(boxes.front(), at, footprint + 0.15f) &&
+						!Game::IsNearBox(boxes.front(), at, footprint - 0.15f);
+					const bool outOfGate = !Game::IsNearBox(gate, at, 0.f);
+					good = boxes.size() == 1 && beforeDoor && againstDoor && outOfGate;
+					details = std::format("boxes={} box={:.2f}x{:.2f}@{:.1f}deg at={:.2f},{:.2f} beforeDoor={} againstDoor={} outOfGate={} footprint={:.2f}",
+						boxes.size(), boxes.empty() ? 0.f : boxes.front().halfExtents.x, boxes.empty() ? 0.f : boxes.front().halfExtents.y,
+						boxes.empty() ? 0.f : glm::degrees(boxes.front().yaw), at.x, at.y, beforeDoor, againstDoor, outOfGate, footprint);
+
+					// From outside, toward the arena's middle.
+					rig.hero->GetLocomotionData()->Stop();
+					rig.hero->SetPosition(doorAt + out * 6.f - glm::vec3(0.f, 0.f, 0.f));
+					RunHero(60, [] { return false; });
+					mGame.DriveActionCommand(rig.hero, HeroMove(rig.hero, glm::vec3(595.16f, 2.27f, 10.02f)), 0);
+					RunHero(3000, [&] { return !rig.hero->GetLocomotionData()->IsWalking(); });
+					RunHero(300, [] { return false; });
+					const auto outside = rig.hero->GetPosition();
+					const bool stillOut = glm::dot(glm::vec2(outside - doorAt), out2) > 0.f;
+					const bool inGate = Game::IsNearBox(gate, outside, 0.f);
+					outsiderGood = stillOut && inGate;
+					outsiderDetails = std::format("at={:.2f},{:.2f} stillOut={} centreInGateBox={}", outside.x, outside.y, stillOut, inGate);
+				}
+				// NPC_DOOR_CUT: a mob inside sent past the door (a fear's MoveToPointExact) stops short of it too.
+				bool npcGood = false;
+				std::string npcDetails = "no mob";
+				if (auto mob = Spawn()) {
+					mob->SetPosition(glm::vec3(595.16f, 2.27f, 10.02f));
+					Wait(60);
+					const auto goal = doorAt + out * 10.f;
+					sol::protected_function moveToPoint = mState["nLocomotion"]["MoveToPointExact"];
+					moveToPoint(mob->GetId(), goal.x, goal.y, goal.z);
+					for (int waited = 0; waited < 8000 && mob->GetLocomotionData()->IsWalking(); waited += 20) {
+						std::this_thread::sleep_for(std::chrono::milliseconds(20));
+						mGame.Update();
+					}
+					const auto at = mob->GetPosition();
+					const bool beforeDoor = glm::dot(glm::vec2(at - doorAt), out2) < 0.f;
+					// With AI_MOBS on its brain may take it elsewhere first; it must still not get past the door.
+					npcGood = beforeDoor && !mob->GetLocomotionData()->IsWalking() && !boxes.empty() &&
+						(Game::IsNearBox(boxes.front(), at, mob->GetFootprintRadius() + 0.15f) || Game::Config::GetBool(Game::ConfigKey::CONFIG_AI_MOBS));
+					npcDetails = std::format("at={:.2f},{:.2f} beforeDoor={} walking={}", at.x, at.y, beforeDoor, mob->GetLocomotionData()->IsWalking());
+					mob->MarkForDeletion();
+				}
+				mGame.SetNavMesh(nullptr);
+				door->SetHasCollision(wasClosed);
+				Report("npc-walk-stops-at-closed-door", npcGood, npcDetails);
+				Report("hero-walk-stops-at-closed-door", good, details);
+				Report("hero-walk-gate-takes-outsider", outsiderGood, outsiderDetails);
+				if (rig.hero) {
+					rig.hero->SetPlayerIndex(0xFF);
+					rig.hero->MarkForDeletion();
+				}
+				Wait(60);
 			}
 
 			// The level's one-shot state goes reliably (RakNet::StateReliability), as the level checks send it:
@@ -6418,15 +9774,14 @@ namespace {
 			// dwell, first player in, once only. A player hero who stays in it starts nTutorial_RandomUnlock,
 			// which on an unbeaten level waits 2 + 4 s and unlocks the next ability: 3 -> 4, which opens HUD
 			// ability 2 (index 3). The count goes to the client as LabsPlayer field 21 in the next update.
-			// Staying in fires nothing more. The job gives the trigger no answer, so 0xa15fb0 does not mark
-			// it fired: walking out and back in fires it again, and it unlocks once more (4 -> 5, the
-			// deployed hero's own squad ability). With ABILITY_UNLOCKS false the level starts with all nine,
+			// Staying in fires nothing more, and neither does walking out and back in: a started job spends
+			// its once-only zone (LevelEncounters::CallLua), so the count stays 4. With ABILITY_UNLOCKS false the level starts with all nine,
 			// and the job's unlock keeps them.
 			void CheckUnlockZoneUnlocksAbilityTwo() {
 				constexpr const char* markersetName = "zelems_1_design_spawners.Markerset";
 				constexpr uint32_t zoneMarker = 164537526;
 				const glm::vec3 zoneAt(648.42102f, -10.61770f, 14.52107f);
-				constexpr const char* names[] = { "unlock-zone-unlocks-ability-two", "unlock-zone-fires-again-on-reentry",
+				constexpr const char* names[] = { "unlock-zone-unlocks-ability-two", "unlock-zone-fires-once-only",
 					"ability-unlocks-off-keeps-all" };
 
 				auto* encounters = mGame.GetEncounters();
@@ -6497,10 +9852,10 @@ namespace {
 				RunEncounters(9000, nullptr, [&] { return player->GetUnlockedAbilityCount() != 4; });
 				RunEncounters(100);
 				const size_t firedAgain = fires() - firesBefore;
-				const bool squadOpen = player->IsAbilityUnlocked(6 + deck) && !player->IsAbilityUnlocked(6 + (deck + 1) % 3);
-				Report(names[1], firedAgain == 2 && player->GetUnlockedAbilityCount() == 5 && squadOpen && sent(5) &&
-					!encounters->GetTriggers().HasFired(zone),
-					std::format("fires={} count={} ownSquadOpen={} sentField21={} markedFired={}", firedAgain, player->GetUnlockedAbilityCount(),
+				const bool squadOpen = player->IsAbilityUnlocked(6 + deck);
+				Report(names[1], firedAgain == 1 && player->GetUnlockedAbilityCount() == 4 && !squadOpen && !sent(5) &&
+					encounters->GetTriggers().HasFired(zone),
+					std::format("fires={} count={} ownSquadOpen={} sentFive={} markedFired={}", firedAgain, player->GetUnlockedAbilityCount(),
 						squadOpen, sent(5), encounters->GetTriggers().HasFired(zone)));
 
 				// With the level's encounters off no zone exists, so everything from the start too.
@@ -6516,6 +9871,7 @@ namespace {
 				player->ResetAbilityUnlocks();
 				const int32_t offStart = player->GetUnlockedAbilityCount();
 				const size_t unlocksBefore = Traced("UNLOCK player=0 count=9->9");
+				encounters->RearmTrigger(zone);
 				hero->SetPosition(zoneAt + glm::vec3(40.f, 0.f, 0.f));
 				RunEncounters(300);
 				hero->SetPosition(zoneAt + glm::vec3(3.f, 0.f, 0.f));
@@ -6635,7 +9991,8 @@ namespace {
 				const bool sentNine = std::ranges::any_of(*sentCounts, [](const auto& entry) { return entry.first == 9; }) &&
 					std::ranges::all_of(*sentCounts, [](const auto& entry) { return entry.second; });
 
-				// Beaten: 9 from the start, and walking out and back in runs the job, which unlocks nothing.
+				// Beaten: 9 from the start, and the job (run again here, on a re-armed zone) unlocks nothing.
+				encounters->RearmTrigger(zone);
 				player->SetChainProgression(2);
 				player->ResetAbilityUnlocks();
 				const int32_t beatenStart = player->GetUnlockedAbilityCount();
@@ -6983,6 +10340,8 @@ namespace {
 			std::ostream& mReport;
 			sol::state_view mState;
 			std::shared_ptr<std::vector<std::string>> mPackets;
+			// Appended to every Report name while a pass of checks runs again under another setting (RunHeroWalkChecks).
+			std::string mReportSuffix;
 
 			// The encounter checks' director and what LevelEncounters traced, with when.
 			Game::DirectorPool mEncounterPool;

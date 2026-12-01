@@ -54,6 +54,16 @@ namespace RakNet {
 		uint32_t abilityId = 0;
 	};
 
+	// A hero's touch of an obelisk that came from out of its ability's range. It waits until the hero has
+	// walked there (Server::UpdatePendingInteraction).
+	struct PendingInteraction {
+		ActionCommandData command {};
+		uint32_t targetId = 0;
+		uint32_t predictedId = 0;
+		// Server time (ms) at which it is answered wherever the hero is.
+		uint64_t answerAt = 0;
+	};
+
 	class Client {
 		public:
 			Client(Server& server, const SystemAddress& systemAddress);
@@ -106,6 +116,7 @@ namespace RakNet {
 
 			std::optional<PendingBasicAttack> mPendingBasicAttack;
 			std::optional<PendingBasicAttack> mPendingSquadRequest;
+			std::optional<PendingInteraction> mPendingInteraction;
 			std::optional<Game::HeroAction::BusyWindow> mBusyWindow;
 			Game::RequestSyncs mRequestSyncs;
 

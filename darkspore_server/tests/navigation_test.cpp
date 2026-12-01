@@ -284,6 +284,18 @@ TEST_CASE("the nLocomotion queries answer on the mesh, and as before without one
 		CHECK(Game::BallRollPosition(&mesh, 0, agent, { 3, 1, 0 }) == glm::vec3(3, 1, 0));
 		CHECK(Game::BallRollPosition(nullptr, 0, agent, { 13, 7, 0 }) == glm::vec3(13, 7, 0));
 	}
+	SUBCASE("distance to obstacle") {
+		// The same wall the ball roll stops at (x 4), from the agent, along +x.
+		const float blocked = Game::DistanceToObstacle(&mesh, 0, agent, { 1, 0, 0 });
+		CHECK(blocked == doctest::Approx(glm::distance(agent, Game::BallRollPosition(&mesh, 0, agent, { 13, agent.y, agent.z }))));
+		CHECK(blocked < 20.f);
+		// A direction of any length is the same cast.
+		CHECK(Game::DistanceToObstacle(&mesh, 0, agent, { 5, 0, 0 }) == doctest::Approx(blocked));
+		// Nothing to cast along, a mesh that is not there, an agent off it.
+		CHECK(Game::DistanceToObstacle(&mesh, 0, agent, { 0, 0, 0 }) == 0.f);
+		CHECK(Game::DistanceToObstacle(nullptr, 0, agent, { 1, 0, 0 }) == Game::obstacleReach);
+		CHECK(Game::DistanceToObstacle(&mesh, 0, { -500, -500, 0 }, { 1, 0, 0 }) == Game::obstacleReach);
+	}
 	SUBCASE("walking distance") {
 		const float around = Game::WalkingDistance(&mesh, 0, agent, { 13, 7, 0 });
 		CHECK(around > 14.f);
@@ -515,4 +527,29 @@ TEST_CASE("a horde spawner off the mesh puts a try on it only when the mesh is n
 	CHECK(next == 2);
 	CHECK(OnMesh(mesh, placed, 1));
 	CHECK(placed.x < 5.f);
+}
+
+TEST_CASE("a jump comes down on the mesh: stepped back until mesh is within 3 m, then on that spot of the mesh (0xa15240)") {
+	const auto mesh = WallMesh();
+	// The field ends at x 14: 6 m beyond, stepped back 0.2 at a time to the first point 3 m from it, which
+	// lands on the mesh's own spot closest to it, on the edge.
+	const auto landed = Game::LandOnMesh(&mesh, 0, { 1, 7, 0 }, { 20, 7, 0 });
+	REQUIRE(landed.has_value());
+	CHECK(landed->x == doctest::Approx(14.f).epsilon(0.01));
+	CHECK(landed->y == doctest::Approx(7.f));
+	const auto spot = mesh.Locate(*landed, 0, 0.5f);
+	REQUIRE(spot.has_value());
+	CHECK(spot->distance < 0.01f);
+	// On the mesh already: kept.
+	CHECK(Game::LandOnMesh(&mesh, 0, { 1, 7, 0 }, { 2, 2, 0 }) == glm::vec3(2, 2, 0));
+	// No mesh: the target.
+	CHECK(Game::LandOnMesh(nullptr, 0, { 1, 7, 0 }, { 20, 7, 0 }) == glm::vec3(20, 7, 0));
+	// No mesh anywhere along the way: no landing, so no jump.
+	CHECK_FALSE(Game::LandOnMesh(&mesh, 0, { 60, 60, 0 }, { 80, 60, 0 }).has_value());
+	// The last 0.2 m before the start is never tried: from 2.9 m off the field's edge to 3.1 m beyond, the
+	// nearest point tried is 3.2 m off it, so nothing, although the start has mesh within 3 m.
+	CHECK_FALSE(Game::LandOnMesh(&mesh, 0, { 16.9f, 7, 0 }, { 20, 7, 0 }).has_value());
+	CHECK(Game::LandOnMesh(&mesh, 0, { 16.5f, 7, 0 }, { 20, 7, 0 }).has_value());
+	// A huge distance ends after landingMaxSteps steps instead of stalling.
+	CHECK_FALSE(Game::LandOnMesh(&mesh, 0, { 1e7f, 60, 0 }, { 2e7f, 60, 0 }).has_value());
 }

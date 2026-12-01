@@ -2,8 +2,10 @@
 // Include
 #include "part.h"
 
+#include "game/lootroll.h"
 #include "utils/functions.h"
 
+#include <algorithm>
 #include <map>
 
 // Part names
@@ -18,6 +20,31 @@ namespace SporeNet {
 		using namespace std::literals;
 
 		return ""sv;
+	}
+
+	StoredPartRarity StoredRarity(uint32_t clientRarity) {
+		return static_cast<StoredPartRarity>(std::min<uint32_t>(clientRarity, 6) + 1);
+	}
+
+	uint32_t ClientRarity(StoredPartRarity stored) {
+		const auto value = static_cast<uint32_t>(stored);
+		return value == 0 ? 0 : value - 1;
+	}
+
+	Part Part::FromLoot(const Game::LootItem& item, uint64_t nowSeconds, uint32_t cost) {
+		Part part(static_cast<uint16_t>(item.rigblock));
+		part.SetSuffix(static_cast<uint16_t>(item.suffix));
+		part.SetPrefix(static_cast<uint16_t>(item.prefix), false);
+		part.SetPrefix(static_cast<uint16_t>(item.prefixSecondary), true);
+		part.SetLevel(static_cast<uint16_t>(std::clamp<int32_t>(item.itemLevel, 1, 0xffff)));
+		part.SetRarity(StoredRarity(item.rarity));
+		part.SetMarketStatus(1);
+		part.SetUsage(1);
+		part.SetStatus(0);
+		part.SetIsFlair(false);
+		part.SetCreationDate(nowSeconds);
+		part.SetCost(cost);
+		return part;
 	}
 
 	Part::Part(uint32_t rigblock) {
@@ -55,7 +82,7 @@ namespace SporeNet {
 		mEquippedToCreatureId = utils::xml_get_text_node<uint32_t>(node, "creature_id");
 		mLevel = utils::xml_get_text_node<uint16_t>(node, "level");
 		mMarketStatus = utils::xml_get_text_node<uint8_t>(node, "market_status");
-		mRarity = utils::xml_get_text_node<PartRarity>(node, "rarity");
+		mRarity = utils::xml_get_text_node<StoredPartRarity>(node, "rarity");
 		mStatus = utils::xml_get_text_node<uint8_t>(node, "status");
 		mUsage = utils::xml_get_text_node<uint8_t>(node, "usage");
 		mTimestamp = utils::xml_get_text_node<uint64_t>(node, "creation_date");
@@ -124,7 +151,7 @@ namespace SporeNet {
 		mCost = utils::json::GetUint(object, "cost");
 		mLevel = utils::json::GetUint16(object, "level");
 		mMarketStatus = utils::json::GetUint8(object, "market_status");
-		mRarity = static_cast<SporeNet::PartRarity>(utils::json::GetUint8(object, "rarity"));
+		mRarity = static_cast<SporeNet::StoredPartRarity>(utils::json::GetUint8(object, "rarity"));
 		mUsage = utils::json::GetUint8(object, "usage");
 
 		// stats = utils::json::GetString(object, "stats");
@@ -205,7 +232,7 @@ namespace SporeNet {
 		return mLevel;
 	}
 
-	PartRarity Part::GetRarity() const {
+	StoredPartRarity Part::GetRarity() const {
 		return mRarity;
 	}
 
@@ -264,7 +291,7 @@ namespace SporeNet {
 		mLevel = level;
 	}
 
-	void Part::SetRarity(PartRarity rarity) {
+	void Part::SetRarity(StoredPartRarity rarity) {
 		mRarity = rarity;
 	}
 
@@ -295,6 +322,20 @@ namespace SporeNet {
 
 	void Parts::AddPart(Part part) {
 		mItems.push_back(part);
+	}
+
+	size_t Parts::SetStatuses(const std::vector<uint32_t>& ids, const std::vector<uint8_t>& statuses) {
+		size_t set = 0;
+		const size_t count = std::min(ids.size(), statuses.size());
+		for (size_t i = 0; i < count; ++i) {
+			const auto id = ids[i];
+			if (id == 0 || id > mItems.size()) {
+				continue;
+			}
+			mItems[id - 1].SetStatus(statuses[i]);
+			++set;
+		}
+		return set;
 	}
 
 	void Parts::Read(const pugi::xml_node& node) {

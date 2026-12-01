@@ -68,10 +68,35 @@ namespace Game {
 	// point itself without a mesh, or when the agent is off it.
 	glm::vec3 BallRollPosition(const NavMesh* mesh, uint32_t layer, const glm::vec3& agent, const glm::vec3& point);
 
+	// nLocomotion.DistanceToObstacle (0xa0a6e0 -> 0x9e8f70 -> 0x9e7b70 with a reach of 1000): how far the
+	// straight line from the agent along a direction gets on its layer before the mesh ends, and the
+	// reach when nothing stops it. Charges and hops shorten themselves to it (ability_noct_ghost_charge,
+	// ability_noct_hopper_jump, ability_nocturnaspecialdrift_charge, ability_circle_target). The reach
+	// without a mesh, or when the agent is off it, as BallRollPosition gives the asked point then. 0 for
+	// a direction of no length. INFERRED: that the three numbers are a direction of any length (the
+	// scripts pass unit vectors, from GetObjectDirection and nVector.normalize).
+	constexpr float obstacleReach = 1000.f;
+	float DistanceToObstacle(const NavMesh* mesh, uint32_t layer, const glm::vec3& agent, const glm::vec3& direction);
+
 	// nLocomotion.WalkingDistance (0xa0a970 -> 0x9e69b0, at most 150): the length of the walk on the
 	// mesh, -1 when there is none or it is longer. The straight distance without a mesh.
 	constexpr float walkingDistanceLimit = 150.f;
 	float WalkingDistance(const NavMesh* mesh, uint32_t layer, const glm::vec3& agent, const glm::vec3& point);
+
+	// Where a jump or slide toward `target` comes down (the native jump start 0xa15240, which SlideToPoint
+	// (0xa09bb0 -> 0xa15b50) and JumpInDirection (0xa09c50) go through): the point is tested at the target,
+	// then stepped back toward `start` by landingStep at a time, and the first one with mesh of the layer
+	// within landingReach lands on the closest spot of the mesh to it (0x9e8d50's output point). The flight
+	// itself is straight and may cross walls. Nothing when no step finds mesh: 0xa15240 then starts no
+	// jump. The target without a mesh at all. The height is kept from the stepped point's line.
+	// Not modelled: JumpInDirection's call passes its last argument 1 (0xa09d53), which also sweeps the
+	// landing with 0.8 x the footprint along the facing (0x9e6780) before it is stored, and may move it
+	// further; SlideToPoint passes 0. A jump that starts while the object is still in the air also takes
+	// its start from the mesh (+0x1e0). Neither is known to matter for heroes on 1-1.
+	constexpr float landingStep = 0.2f;
+	constexpr float landingReach = 3.f;
+	constexpr int landingMaxSteps = 1000;
+	std::optional<glm::vec3> LandOnMesh(const NavMesh* mesh, uint32_t layer, const glm::vec3& start, const glm::vec3& target);
 
 	// Where the director puts a spawned creature (SpawnCreature 0x9fe7d0 -> 0x9fb180): up to 8 tries of
 	// the point moved by unit() * scatter along +x and along +y (0x9fe816 passes 10), each put on the

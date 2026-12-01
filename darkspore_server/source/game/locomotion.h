@@ -4,6 +4,8 @@
 
 // Include
 #include "predefined.h"
+#include "homingflight.h"
+#include "herowalk.h"
 #include "jumparc.h"
 #include "lobarc.h"
 #include "projectilepasslist.h"
@@ -71,6 +73,14 @@ namespace Game {
 		None = 0,
 		NearGoal,
 
+	};
+
+	// Who a tracked walk belongs to. A server walk is one the server gives (an NPC's every walk, a hero's
+	// charge or fear): the server is authoritative for it. A player walk is a player's hero walking where
+	// its client walks it (HeroWalker, HERO_WALK): only simulated, re-anchored on every command's stamp.
+	enum class WalkOrigin : uint8_t {
+		Server,
+		Player,
 	};
 
 	// GoalFlags
@@ -244,7 +254,7 @@ namespace Game {
 			void StartTrackedWalk(const glm::vec3& from, const glm::vec3& to);
 			// The same along a path of corners (PlanWalk): path[0] where the walker is, the last point
 			// where it stops. goal and stop are what it was planned toward, for IsWalkingTo.
-			void StartTrackedWalk(std::vector<glm::vec3> path, const glm::vec3& goal, float stop);
+			void StartTrackedWalk(std::vector<glm::vec3> path, const glm::vec3& goal, float stop, WalkOrigin origin = WalkOrigin::Server);
 			// A tracked walk toward this goal and stop distance is under way, so planning it again would
 			// find the same corners.
 			bool IsWalkingTo(const glm::vec3& goal, float stop) const;
@@ -264,6 +274,21 @@ namespace Game {
 			bool IsWalking() const;
 			// A tracked walk is under way: one the server walks (an NPC's, a hero's charge), not a player's.
 			bool IsWalkingTracked() const;
+			// A tracked walk the server gives (IsWalkingTracked and not a player walk): an NPC's, a hero's charge.
+			bool IsServerWalk() const;
+			// A player's hero walking where its client walks it (HeroWalker).
+			bool IsPlayerWalk() const;
+			// The velocity of a tracked walk now: its heading across the ground times the speed it moves at
+			// (0 while held); zero with no tracked walk or in a jump.
+			glm::vec3 GetWalkVelocity() const;
+			// Where a tracked walk has the object at this moment, without moving anything (the walk timer
+			// read at the real time now): for judging a command's stamp between two updates. The position
+			// itself when no tracked walk is under way or a jump flies.
+			glm::vec3 PositionNow() const;
+			// What the player's client walks its hero toward (HeroWalker). Cleared by Stop (and so by
+			// TeleportAndFace) and by a server walk.
+			HeroWalkState& GetHeroWalk();
+			const HeroWalkState& GetHeroWalk() const;
 			// Where the walk ends (or ended).
 			const glm::vec3& GetWalkEnd() const;
 			// The partial goal the retail server streamed for its walkers (0x9e9770): the point 0.75 s at
@@ -279,6 +304,9 @@ namespace Game {
 			glm::vec3 GetWalkStart() const;
 			// Whether a jump or slide came down since the last call.
 			bool TakeLanding();
+			// How many jumps or slides this object started: one that flew and landed between two looks of a
+			// watcher (shorter than a tick) still counts.
+			uint32_t GetJumpCount() const;
 
 			// What the clients were last told about this walker (NPCs only, see Instance::MoveObject).
 			WalkSends& GetSends();
@@ -305,7 +333,7 @@ namespace Game {
 			// Moves the walk on by the real time since it last moved (fallbackSeconds the first time).
 			void AdvanceWalk(float fallbackSeconds);
 			std::vector<SweepHit> SweepCreatures(const glm::vec3& from, const glm::vec3& to);
-			void SteerToTarget();
+			void SteerToTarget(float deltaTime);
 			void FlyLob(float deltaTime);
 
 			void Projectile(float value);
@@ -347,6 +375,8 @@ namespace Game {
 			bool mHasCollided = false;
 
 			glm::vec3 mFlightStart {};
+			// A homing shot's periods (homingflight.h).
+			HomingState mHoming;
 
 			std::optional<LobArc> mLobArc;
 			float mLobSeconds = 0;
@@ -363,8 +393,11 @@ namespace Game {
 			float mWalkStop = 0;
 			bool mPositionTraceEnded = true;
 			bool mWalkTracked = false;
+			WalkOrigin mWalkOrigin = WalkOrigin::Server;
+			HeroWalkState mHeroWalk;
 			bool mTeleport = false;
 			bool mLanded = false;
+			uint32_t mJumpCount = 0;
 
 			std::deque<SweepHit> mPendingHits;
 			std::unordered_set<uint32_t> mHitIds;

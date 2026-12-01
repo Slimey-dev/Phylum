@@ -31,7 +31,8 @@ namespace Game::AbilityUnlocks {
 	// In 1-1 (index 1) and 1-2 (index 2, zelems_3) it is what the player earned, at least 5 in 1-2:
 	// so each tutorial unlock opens the button its client script blinks, and a player past a level
 	// starts with what its scripts give. Every other level, the Cryos tutorial (index 0) included,
-	// starts at All, since the server never raises an account's progress.
+	// starts at All: past 1-2 the MapRoom needs progress 2 (Earned is All there), and a Continue from
+	// 1-1 and 1-2 comes through their unlocks (SAVE_PROGRESSION raises the progress at the Cash Out).
 	int32_t AtLevelStart(uint32_t levelIndex, uint32_t chainProgression);
 
 	// The count a player starts a level with: AtLevelStart, or All when unlocks are off

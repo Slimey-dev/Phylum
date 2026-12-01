@@ -107,7 +107,7 @@ namespace RakNet {
 		Movement = 3,
 		StopMovement = 4,
 		SwitchCharacter = 5,
-		// 6 = unknown
+		Overdrive = 6,
 		UseCharacterAbility = 7,
 		UseSquadAbility = 8,
 		CatalystPickup = 9,
@@ -754,7 +754,12 @@ namespace RakNet {
 			void SetLevelByIndex(uint32_t index);
 			void SetLevelInstance(uint32_t index);
 
+			// GamePrepareForStart's variant seed: the one SetMarkersetSeed gave for the current level, else
+			// FNV-1 of "<level>_ai_1.Markerset" (Game::LevelVariantSeed's first attempt).
 			uint32_t GetMarkerSet() const;
+			// The variant seed for the level at this chain index (HORDE_EVERY_LEVEL); it holds only while
+			// that level is the current one, so a level change cannot carry another level's seed.
+			void SetMarkersetSeed(uint32_t index, uint32_t seed);
 			uint32_t GetMinorDifficulty() const;
 			uint32_t GetMajorDifficulty() const;
 
@@ -772,6 +777,39 @@ namespace RakNet {
 			// end-of-level panel from record +0x4d+0x29 (0x440280 -> 0x43e9a0). Without them the old
 			// made-up numbers go out.
 			void SetLevelResults(const std::array<PlanetData, 4>& results);
+			// The end-of-level panel's DNA collected (0x55 + 4p) and XP added (0x65 + 4p) per player.
+			// Without it the old stand-in numbers go out (30 + 30p, 40 + 40p).
+			void SetRewards(const std::array<uint32_t, 4>& dna, const std::array<uint32_t, 4>& xp);
+			void ClearRewards() { mHasRewards = false; }
+
+			// The level after this one, for the vote after a won level (CHAIN_CONTINUE, docs/campaign.md):
+			// its index, id, the six enemy nouns and two preload nouns (leader, agent) it was prepared with,
+			// and the vote's chain cap (byte 0x49, CampaignRun::ChainCap). Cleared at the level change.
+			void SetNextLevel(uint32_t index, uint32_t levelId, const std::array<uint32_t, 6>& enemyNouns,
+				const std::array<uint32_t, 2>& preload, uint32_t chainCap);
+			void ClearNextLevel();
+			uint32_t GetNextIndex() const { return mNextIndex; }
+			uint32_t GetNextLevel() const { return mNextLevel; }
+			uint32_t GetChainCap() const { return mChainCap; }
+			// The two preload-only nouns (vote byte 0x29): the level's leader and its planet agent.
+			uint32_t GetLevelNoun(uint32_t index) const;
+			void SetLevelNounId(uint32_t noun, uint32_t index);
+			// The results rows are the finished level's; the next level starts without them.
+			void ClearLevelResults();
+
+			// true writes the client's layout (game/chainvote.h, CHAIN_CONTINUE on); false the bytes Phylum
+			// always sent (base4), which after a won level carry no next level and cap 0 (forced Cash Out).
+			void SetClientLayout(bool on) { mClientLayout = on; }
+			bool UsesClientLayout() const { return mClientLayout; }
+			// true (PRE_RUN_VOTE_FROM_LEVEL): base4's vote before a run sends the level's own VO at 0x45 (its
+			// ChainLevels unk5, 0 when none, VoiceOverOf); false: vo_ship_flow_reinfect_zelems, as always.
+			// The vote after a won level is not touched.
+			void SetLevelVoiceOver(bool on) { mLevelVoiceOver = on; }
+			// The VO the client may play at the vote for this chain index (0x448fc0: only when 0x45 is not 0
+			// and the player's progress is the index - 1): the entry's unk5 hashed, 0 when it has none.
+			static uint32_t VoiceOverOf(uint32_t index);
+			// The bytes the client layout gives (0x151), for WriteTo and the checks.
+			std::array<uint8_t, 0x151> ClientLayoutBytes() const;
 
 			void WriteTo(RakNet::BitStream& stream) const;
 
@@ -786,6 +824,9 @@ namespace RakNet {
 
 			uint32_t mLevel = 0;
 			uint32_t mLevelIndex = 0;
+			// SetMarkersetSeed's seed and the level index it is for (0 seed: none).
+			uint32_t mMarkersetSeed = 0;
+			uint32_t mMarkersetSeedIndex = 0;
 			uint32_t mStarLevel = 0;
 
 			uint32_t mPlayerAsset = 0;
@@ -794,6 +835,17 @@ namespace RakNet {
 
 			bool mCompletedLevel = false;
 			bool mHasLevelResults = false;
+
+			std::array<uint32_t, 6> mNextEnemyNouns {};
+			std::array<uint32_t, 2> mNextLevelNouns {};
+			uint32_t mNextIndex = 0;
+			uint32_t mNextLevel = 0;
+			uint32_t mChainCap = 0;
+			bool mClientLayout = false;
+			bool mLevelVoiceOver = false;
+			bool mHasRewards = false;
+			std::array<uint32_t, 4> mRewardDna {};
+			std::array<uint32_t, 4> mRewardXp {};
 	};
 
 	// GameStateData

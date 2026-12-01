@@ -233,10 +233,14 @@ namespace Game {
 		if (!isInRegion) {
 			if (mParentNode) {
 				return mParentNode->Insert(object);
-			} else {
-				std::cout << std::format("Object outside of root region. (x: {}, y: {}, z: {})", mRegion.center.x, mRegion.center.y, mRegion.center.z) << std::endl;
-				return false;
 			}
+			// Outside the root's box (+-2500). Six levels reach past it (zelems_3's last horde arena is at
+			// y -2800, zelems_4 goes to y 7200), so the object stays in the root's own list, which every
+			// search tests whatever its box. Dropped, as before, nothing there was found again: no
+			// projectile hit, no area effect, no aggro by range, no orb pickup (play test of 2026-11-29,
+			// level 1-2). The root's box stays as it is, so searches inside it give what they gave.
+			mObjects.push_back(object);
+			return true;
 		}
 
 		const glm::vec3& rMin = mRegion.GetMin();

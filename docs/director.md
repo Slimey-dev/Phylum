@@ -150,14 +150,23 @@ These have no client code behind them. Each constant is named in `director.cpp`.
   `AllocateSections`, with the chain level as the difficulty. The level pool's three minions and three
   specials also go to the chain vote's six enemy slots, which the client preloads; an empty slot is 0,
   not the hash of an empty name (0x449090 skips an id its table 0x9c5ff0 does not hold, but loads the
-  rest unchecked, 0x503e80 -> 0x4f4140). The vote before a run's first level comes before
-  `LoadLevel`, so it carries `ChainVoteData`'s own defaults, which are 1-1's: its usual pool, and in
-  the boss slot (record +0x29) 1-1's captain, ZelemSpecialHaster_Captain. The captain is no marker's
-  noun, so nothing else preloads it. The pool `LoadLevel` picks reaches only the vote at the level's
-  end.
+  rest unchecked, 0x503e80 -> 0x4f4140). The vote before level N is the only preload of level N's
+  enemies and leader, so it is built from level N's own data ([campaign.md](campaign.md)): the level
+  is prepared before its vote (`Instance::PrepareLevel`), and with `CHAIN_CONTINUE` on the boss slot
+  (record +0x29) holds the prepared leader and agent. The leader is prepared on its own leader stream;
+  LevelEncounters keeps its own roll (the draws stay the same) and spawns the prepared leader, tracing
+  "HORDE leader override" when they differ. `FinalEncounterNoun` stays unused. For 1-1 that leader is
+  ZelemSpecialHaster_Captain, which is no marker's noun, so nothing else preloads it.
+- **The next level's pool** is drawn on its own director stream seeded with FNV-1 of the director seed
+  and the index (a Phylum choice, INFERRED), which becomes the instance's at a chain move; the first
+  level keeps `LoadLevel`'s draws on the instance's stream. A first visit is the client's rule
+  (0x9fc445): any player's chain_progression below the index (no player yet, at Blaze CreateGame: a
+  first visit, as before).
 - **The points.** `Instance::ChooseMarkersets` runs once per game. It takes every markerset of
-  group "none" and one of each other group by weight, as 0x9d6340 does but with the server's own roll
-  (the client's seed is not followed yet); the obelisks are those of the chosen "obelisks" markerset.
+  group "none" and one of each other group by weight, as 0x9d6340 does: with `MARKERSET_CLIENT_ROLL` on
+  (the default) by the client's own roll from the seed GamePrepareForStart sends it, so the server's
+  variants are the ones the client draws ([level-objects.md](level-objects.md)); with it off by the
+  server's own roll on the director's stream. The obelisks are those of the chosen "obelisks" markerset.
   Each object made from a marker faces the marker's `rotDegrees`, which is in degrees, as the client's
   field name says (0xf84ae0; `Marker::GetOrientation`). Before, `ObjectManager::Create` took it as
   radians, so obelisks and teleporters faced the wrong way. The order of x and y, which only 5 of the
@@ -201,7 +210,11 @@ death still goes, since RETURN TO SHIP waits for it). Both are there in case the
 With `DIRECTOR_ENCOUNTERS` off no boss dies, so the level can only end with `TEST_EXIT_OPEN` on
 (docs/objectives.md).
 `DIRECTOR_FORCE_MARKERSETS` takes the named markersets instead of the roll for their group, for
-testing: `zelems_1_Ai_Horde_1.Markerset` gives 1-1 its first horde, which 5 runs in 9 do not have.
+testing: with `MARKERSET_CLIENT_ROLL` on 1-1 always has its first horde (Ai_Horde_1); with it off,
+`zelems_1_Ai_Horde_1.Markerset` gives 1-1 that horde, which 5 runs in 9 of the server's roll do not have.
+`zelems_1_Ai_Horde_4.Markerset` (the empty variant) takes the horde, its doors and gates out of 1-1 and
+keeps the client's roll for the rest. A forced markerset changes only the server's own objects: the client
+still draws its own roll, and the destructibles follow that ([level-objects.md](level-objects.md)).
 `ABILITY_UNLOCKS` (true) starts a level with the abilities its tutorial unlocks locked (below,
 "Ability unlocks"); it needs `DIRECTOR_ENCOUNTERS`.
 
@@ -219,6 +232,29 @@ always loads.
   `nTutorial_SoloSupportUnlock.main`. Four arena spawners listen for `boss triggered`.
 - **The 1-1 boss is the level's captain**, `ZelemSpecialHaster_Captain`, "Illust the Accelerator"
   (mNPCType 7, npcRank 3, challenge 75, affixes Swift and Aura Swift), not ZelemBoss, which is 2-4's.
+
+### The levels after 1-1
+
+Every campaign level's horde markersets use what 1-1's do: the same trigger callback
+(`HordeTrigger_OnEnterPlayer`), the same listener callbacks (`CloseDoor`, `OpenDoor`,
+`ActivateHordeGateTeleporter`, `DeactivateHordeGateTeleporter`, `HordeSpawner_Register`), the same gate
+callback and the same door noun (`TestDoor_design_blockin_horde_open`, the cage), surveyed for all 24 levels
+by `notes6/hordes/survey.py`. What differs is the count (1 to 5 doors, 1 to 5 gates, 2 to 4 spawners), the
+trigger's shape and activation (some need every player inside) and the number of waves.
+
+With the variant seed Phylum always sent, 11 of the 23 levels after 1-1 drew their empty horde variant on
+every run and so had no horde. `HORDE_EVERY_LEVEL` (true by default) picks each level's first seed that
+draws one ([level-objects.md](level-objects.md), "Every level has its horde"). The levels suite runs each
+level's horde end to end (`campaign-level-NN-<level>-horde-runs`): the hero put in the trigger, the doors
+closed and the gates on, every spawner registered, "Horde incoming!", every wave spawned and killed by the
+check, "Horde defeated!", the doors open and the gates off, with no script error and no missing callback.
+
+Running them showed two functions some horde creatures' scripts call that the server lacked (each a new gap in
+the suite's gap file): `nGameObject.IsSameSpecies` (client 0xa03d10: the two objects' noun records compared;
+the Zelem packfly's and Scaldron copter's passives, the rooted heal) and `nGameObject.GetAssetNameWithType`
+(0xa080d0: the noun's name with its type, "ZelemBasicPackfly.Noun"; modifier_resurrect, the DefeatSameType
+objective). Both are in `scriptapi.cpp`, checked by `is-same-species-compares-nouns`. Which creatures a horde
+brings is random, so the suite finds such gaps only when the roll brings their creature.
 
 ### Ported from the client
 
@@ -331,14 +367,18 @@ what the server sends. The code is `abilityunlocks.h` (pure, unit-tested) and `P
   uses `ChainVoteData::IsCompleted`.
 - **The start (INFERRED, `AbilityUnlocks::StartCount`).** In 1-1 and 1-2 (zelems_3) a player starts
   with what their progress has earned: 3 at chain progression 0, 5 once 1-1 is beaten (1 or more), 9
-  once 1-2 is (2 or more); in 1-2 at least 5. Every other level, the Cryos tutorial too, starts at 9,
-  since the server never raises an account's progress. The native server's values are not in the
+  once 1-2 is (2 or more); in 1-2 at least 5. Every other level, the Cryos tutorial too, starts at 9:
+  a level past 1-2 is reached by the MapRoom only at progress 2 or more (where Earned is 9 anyway) or by
+  Continue from 1-1 and 1-2, whose zones already gave 9. The native server's values are not in the
   client. With this table each tutorial unlock opens the button its client script blinks, a beaten
   level starts with what its scripts would have given, and a new account (registered at progress 24)
   has everything everywhere. `Player::ResetAbilityUnlocks` sets it when the player is made; the chain
-  level is set before that (CreateGame, then the client connects). Since the server never raises
-  chain_progression, an account at 0 replays both tutorials on every run: 1-1 from 3, and 1-2 from 5,
-  where only the deployed hero's own squad ability is open until its zone, partway through.
+  level is set before that (CreateGame, then the client connects). The account's chain_progression is
+  raised at a won level's Cash Out (`SAVE_PROGRESSION`, docs/loot.md), read when the player is made:
+  an account at 0 plays 1-1 from 3; after its first won 1-1 (1) a 1-1 replay starts at 5 and its
+  tutorial jobs, which test HasBeatenThisLevel, unlock nothing; 1-2 starts at 5, where only the deployed
+  hero's own squad ability is open until its zone, partway through; after a won 1-2 (2) both start at 9.
+  With `SAVE_PROGRESSION` off an account at 0 replays both tutorials on every run, as before.
 - **The zones.** A plain `triggerComponent` marker (SharedComponentData +0x20) is a level trigger in
   `LevelEncounters`, built as a spawnTrigger's, traced as `ZONE marker=...`. 1-1's
   `TriggerZone.Noun-3` (20 m at 648, -11, 15, 2 s, first player in) runs `nTutorial_RandomUnlock`: 6 s
@@ -355,9 +395,12 @@ what the server sends. The code is `abilityunlocks.h` (pure, unit-tested) and `P
   does nothing), IntroAbilitySecond (`UnlockNextAbility`, 9 stays 9) and IntroSecondCreatureUnlock,
   which calls the unbound `nPlayer.UnlockSecondCreature` on every entry (not once only).
 - **Once only.** The client's fire (0xa15fb0) marks a once-only trigger spent only when a native
-  callback or an event took the fire, or its Lua answered true. The tutorial jobs answer nothing, so
-  their zone fires again each time a player walks out and back in, and unlocks again on an unbeaten
-  level. Staying in it fires once. The server does the same.
+  callback or an event took the fire, or its Lua answered true. The tutorial jobs answer nothing, and
+  until 2026-11-30 the server did the same, so their zone fired again each time a player walked out and
+  back in. In that day's play test, swapping heroes inside 1-1's zone (each swap is a new object
+  entering) ran the job three times in ten seconds: 3, 4, 5, 9, every squad ability half a level early.
+  Now a zone whose Lua job was started is spent (`LevelEncounters::CallLua` answers true). INFERRED that
+  the native server did not unlock again on a re-entry either.
 - **A locked index.** The client never asks for one (0x4df1f0 returns -0x2704 first). One that comes,
   before the first update for example, gets a type-2 reject before it is held or paid for, traced as
   `cause=locked`, for a hero's own ability and a squad ability alike. `Object::CanUseAbility` gives
@@ -474,9 +517,8 @@ mBossId always reaches the client after the object it names (0x538d50 maps an un
 
 ## Not built yet
 
-- **The client's own scheduler parts:** its spawn records (0x9fb420) and its seeded markerset choice
-  (0x9d6340, so the server and client pick the same variants; the client may show another horde's
-  scenery than the one the server runs).
+- **The client's own scheduler parts:** its spawn records (0x9fb420). Its seeded markerset choice
+  (0x9d6340) is followed now (`MARKERSET_CLIENT_ROLL`, [level-objects.md](level-objects.md)).
 - **The repeat-visit pool** (0x9fc150), which mixes in the planet and element configs, and the element
   configs in the horde group's asset lists.
 - **Survivor hordes** (DirectorTrigger_SpawnSurvivorHorde, 0x9faeb0): none in 1-1.
@@ -488,8 +530,8 @@ mBossId always reaches the client after the object it names (0x538d50 maps an un
   spawner with no mesh, while the director's wander and spike spawns go through
   `DirectorSpawner::Place` (ScatterSpawn on the mesh; PLAN stage 2).
 - Ability unlocks, what is left: the native start counts (the table is INFERRED); the account's
-  chain_progression is never raised when a level ends, so an account at 0 gets 1-1's tutorial unlocks
-  on every run; a trigger's triggerIfNotBeaten (0xa15fb0, record +0x3d) is not read, and no unlock
+  chain_progression is raised only at the Cash Out's commit (`SAVE_PROGRESSION`), so the in-game copy
+  (LabsPlayer field 17) keeps the run's starting value until the next game; a trigger's triggerIfNotBeaten (0xa15fb0, record +0x3d) is not read, and no unlock
   zone sets it; the Cryos tutorial starts at 9, so its two unlocks change nothing; UnlockOverdrive,
   UnlockCrystals and the second creature (fields 19, 20, 22) are not built.
 - A late joiner gets no ObjectCreate for the doors, nor for anything else already created

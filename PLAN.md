@@ -30,11 +30,13 @@ Multiplayer, PvP and public hosting are out of scope.
 | Abilities passing the self-check | 349 of 476; hero sweep 112 of 115 (the 3 left are the Verdanth boss, which the sweep cannot set up; 2026-11-08) |
 | Basic attacks in play | Working |
 | Client crash while loading a level | Believed fixed (hero matrix), being tested by hand |
-| Client crash on the vote screen | Believed fixed (hero matrix), being tested by hand |
+| Client crash on the vote screen | Not seen since the hero matrix fix: two play tests went through a real LevelComplete, the vote and Cash Out (base4's vote bytes). The vote after a win in the client's own layout (`CHAIN_CONTINUE`, off by default) is new and not yet play-tested |
 | Linux (Arch, Proton) | Working: builds, `scripts/linux/install.sh` and `play.sh`, windowed only |
-| Level 1-1 | Loads; teleporters work; the AI director spawns its enemies, its hordes and its boss fight (`docs/director.md`); played to its end with the boss horde and captain (2026-11-28) |
+| Level 1-1 | Loads; teleporters work; the AI director spawns its enemies, its hordes and its boss fight (`docs/director.md`); played to its end with the boss horde and captain (2026-11-28); the server picks its variant markersets as the client does, so every run has Smart_Objects_2, Obelisk_2, AI_SpikeB2c and Ai_Horde_1, and its 25 machines stand beside the island plates (round 5, `MARKERSET_CLIENT_ROLL`, `LEVEL_DESTRUCTIBLES`; they cannot break yet; not play-tested, `docs/level-objects.md`) |
 | Enemy AI | v1 brain ported from the client, behind `AI_MOBS` (`docs/ai.md`); not yet play-tested |
-| Server and client agreeing on positions | NPCs are walked on the server along the level's navmesh and streamed as retail did (stage 2a, `docs/sync.md`); play test pending; hero actions follow the client's prediction (steps, busy window, held requests, releases), play test pending |
+| Server and client agreeing on positions | NPCs are walked on the server along the level's navmesh and streamed as retail did; each player's hero is walked on the server between its commands as its client walks it (`HERO_WALK`, on), with pursuits, server moves on the mesh and closed horde doors cutting walks (stage 2a, `docs/sync.md`); hero actions follow the client's prediction (steps, busy window, held requests, releases); all play test pending |
+| Campaign flow | The game's 72-level chain table; Continue at the vote plays the next chain level in the same game (`CHAIN_CONTINUE`, off by default; checked 1-1 -> 1-2 -> 1-3 -> 1-4 in the harness; 1-1 -> 1-2 played on the real client in run 2 of 2026-11-29, 1-2 not finished then); every level 1-24, the tutorial and 25/48/72 load and start in the harness; the between-levels vote cashes out at its countdown; new accounts start at 1-1; a won level's Cash Out raises the account's chain_progression, so the MapRoom offers the next level (`SAVE_PROGRESSION`, on; not play-tested); a level started from the MapRoom has its own vote before the run (`PRE_RUN_VOTE_FROM_LEVEL`, on); a quit after a Continue keeps the levels won (`SAVE_PROGRESSION_AT_LEAVE`, on); a game its last player left goes, so a second mission in one server run is a fresh game (`GAME_REMOVE_WHEN_EMPTY`, on; round 5) (`docs/campaign.md`). Turn on with `CHAIN_CONTINUE` true |
+| Loot and rewards | The cash-out comes from the game's loot rules (one item per planet completed, DNA collected from kills, XP earned) and is saved to the account at Cash Out with the run's highest won level as chain_progression, after a never-overwritten `.pre-loot` copy (`LOOT_REWARDS`, `SAVE_REWARDS`, `SAVE_PROGRESSION`, on); in-level DNA, item and crystal drops behind `LOOT_DROPS` (off); not play-tested (`docs/loot.md`) |
 | Objectives and the level's end | The game's objective scripts run, with the client's packets; once 1-1's boss fight ends RETURN TO SHIP is the way out (the exit circle only with `EXIT_CIRCLE`), then LevelComplete and the vote; a dead squad gets Game Over (`docs/objectives.md`); RETURN TO SHIP play-tested on 2026-11-28; the level end with the exit circle off is new and not yet play-tested |
 
 ## Stage 1: Combat foundation
@@ -106,7 +108,8 @@ Make one level, 1-1, play properly.
         steps onto the mesh first)
   - [x] The boss, and the boss arena's horde spawners (1-1: its captain with the last wave, after the
         tutorial job's ActivateHordeSpawn); the fight's end ends the level (`Instance::OnBossDefeated`)
-  - [ ] Play-test a horde (`DIRECTOR_FORCE_MARKERSETS` = `zelems_1_Ai_Horde_1.Markerset`) and the boss arena:
+  - [ ] Play-test a horde (with `MARKERSET_CLIENT_ROLL` on every 1-1 run has Ai_Horde_1; with it off
+        `DIRECTOR_FORCE_MARKERSETS` = `zelems_1_Ai_Horde_1.Markerset`) and the boss arena:
         the doors' turn and look, the banners, waves, the gate's slide back, RETURN TO SHIP 2 s after the
         last kill, then the beam-out and the vote (the boss arena was played on 2026-11-28); then the INFERRED pacing (one group per wave,
         budget 55, banners on the first and last wave)
@@ -119,8 +122,27 @@ Make one level, 1-1, play properly.
         `ZelemBoss.Noun` back in `ChainVoteData`'s constructor
   - [ ] Captains and elites: captains are built (CaptainCreate, `MakeElite` gives the class's affixes);
         the elite rolls (`EliteNPCGlobals`) and EliteCreate remain
-  - [ ] Pick markerset variants with the client's seed (0x9d6340), so server and client agree, including obelisks
-        (the obelisks now follow the server's pick)
+  - [x] Pick markerset variants with the client's seed (0x9d6340, `MARKERSET_CLIENT_ROLL`, default on,
+        docs/level-objects.md): the server makes the client's roll from GamePrepareForStart's seed and mask,
+        so obelisks, spikes, hordes and the machines are those of the variants the client draws. 1-1 always
+        loads AI_SpikeB2c, Obelisk_2, Smart_Objects_2 and Ai_Horde_1 (so 1-1 now always has its first
+        horde). Reproduced from a reading of 0x9d6340 and checked against the client's own assets for every
+        level (notes5/machines/roll_all.txt); not yet seen in game (round 5)
+  - [ ] Play test (docs/level-objects.md, "Play test and rollbacks"): the plate 12.7 m east of the boss pad
+        at (184, 559) (Smart_Objects_2's only) now has a tall glowing machine; so has the design plate 13.6 m
+        east of the pad at (556, -38). An empty plate, or a machine standing alone with no plate, means the
+        roll is wrong: `MARKERSET_CLIENT_ROLL` false gives the old server roll and leaves only the design
+        set's 6 machines (the destructibles follow the client's draw, `Instance::ClientDrawnMarkersets`,
+        never the server's own pick); `LEVEL_DESTRUCTIBLES` false as well removes them all. A client crash or
+        error at level start right after the ObjectCreates means the destructibles (`LEVEL_DESTRUCTIBLES`
+        false). Expected while they cannot break: a far click walks the hero over and swings at nothing,
+        ranged shots pass through, a full health bar that never drops may show (the client's placeholder
+        100, 0x9d8e60), heroes walk through them. After Continue to 1-2 its 39 machines show only that
+        destructibles are made (1-2's Smart_Objects sets have no plates)
+  - [ ] Every 1-1 run now has Ai_Horde_1 (rarely played). A wave member stuck in a prop or off the mesh
+        would keep its doors shut (the next wave waits for every creature, no timeout; the placement item
+        above). Narrow rollback that keeps the roll and the machines: `DIRECTOR_FORCE_MARKERSETS` =
+        `zelems_1_Ai_Horde_4.Markerset` (the empty variant)
   - [x] Tier 2 and 3 enemies: hash-named nouns and classes are found by name
   - [ ] The repeat-visit enemy pool (planet and element configs) and planet agents in spikes
   - [x] `DirectorState` (0x8B) for the horde and boss HUD, one sender for the hordes, the fight and the
@@ -330,8 +352,60 @@ Navmesh:
 - [ ] GetPositionWithinRangeOfObject tries up to 20 points for ground in the client (0xa0dbe0); it
       could keep the first on the mesh. GetClosestSpawnPosition, FindGoodMeleePosition and
       DistanceToObstacle (0xa0a6e0) on the mesh; IsPositionReachableExact (0xa0a4d0) is not decompiled
-- [ ] Server-walked hero moves (charges) along the mesh; hero positions from commands checked against it
-- [ ] Later: gates and barricades as dynamic obstacles, teleporter links between mesh islands
+- [x] Server-walked hero moves (charges, fears) along the mesh, re-planned after a moving target and past
+      the 15 m window, slides and knockbacks landing on the mesh (`HERO_MESH_MOVES`, `HERO_MOVE_REPLAN`);
+      every command's stamp checked against the server's hero (DRIFT, DRIFTSUM; refusal only with
+      `HERO_POSITION_ENFORCE`, off). Overnight 2026-11-28/29, see "Hero positions" below
+- [x] Closed horde doors cut hero walks, server moves on heroes and NPC walks (`game/pathcut.*`,
+      `NPC_DOOR_CUT`; the door's shape, the noun's cSPBoundingBox times its scale, is INFERRED)
+- [ ] Barricades as dynamic obstacles: later levels use PHYS_design_object_block_3x3 (1607 markers in 66
+      sets), rocks, trees and pet cages, which the client routes around and the server's hero and NPC
+      walks do not (list in notes4/positions/research-data/blockers.txt). Make them GroundBoxes like the
+      horde doors before those levels are played, or turn `HERO_WALK` off there. Door cuts ignore height: 1-1's upper floor
+      (z about 33) lies over the Horde_1 north doors (z 10); INFERRED harmless, as its mobs stay idle until
+      the hero gets there after the arena (docs/sync.md). A height test is not built
+- Teleporter links between mesh islands: not built, by decision (a teleport raises the input-sync stamp,
+  so the drift check needs none, and nothing else uses them yet)
+
+Hero positions (positions track, overnight 2026-11-28/29; docs/sync.md "Hero walks now"):
+- [x] The server walks each player's hero between its commands from each command's stamp along the
+      navmesh at the hero's live speed, in the client's 15 m window, re-planned every 250 ms (INFERRED),
+      simulated only (`HERO_WALK`, on). Every current stamp re-anchors the hero. Pads, the exit circle,
+      triggers, orbs, ranges and the AI now see the hero where it is (the evening play test's exit circle
+      had it 11 m off)
+- [x] Requests end, keep or turn a walk into a pursuit as the client's own prediction does (0x4d5a90 on
+      0x4e54d0's result, in the client's check order: cooldown, mana, Silence, range,
+      faceTargetOnCreate, busy); a copy of an accepted sync is predicted again (the gate byte moves only
+      at the type 1, 0x4d64d0 case 1); HREQ traces each decision
+- [x] Pursuits (`HERO_PURSUIT_WALK`, on): result 3 walks to footprints + 0.9 x the bare ranked range
+      (0xa149c0, 0x9dddc0); a reply 8 re-aims only while a result 1 waits in the client's in-range slot
+- [x] Stop flag 0x020, death, swap, teleport, undeploy, beam-out and level start end a walk; a knockback
+      resumes it from the landing; a walk the mesh cannot place or path is held (HWALK end=nomesh), and so
+      is one on a level with no loaded mesh unless `HERO_WALK_WITHOUT_MESH`
+- [x] `HERO_VELOCITY` (on): GetLinearVelocity gives a hero's walk velocity for leadTarget (INFERRED
+      meaning); NPCs more than 0.25 m inside a closed door's box walk out (INFERRED)
+- [x] Log-only traces DRIFT, DRIFTSUM, HPOS, HNAV, HWALK, HLAND, HREQ, HMOVE, HJUMP (docs/sync.md)
+- [ ] Play-test hero walks on 1-1 (checklist in "Overnight work of 2026-11-28/29" below). Fallback for
+      base4 movement: `HERO_WALK`, `HERO_PURSUIT_WALK`, `HERO_MESH_MOVES`, `HERO_MOVE_REPLAN`,
+      `HERO_VELOCITY` and `NPC_DOOR_CUT` all false
+- [ ] HeroWalker itself (Rebase, Walk, OnRequest, Update, UpdateServerMoves, OnPursuit's slot) has no
+      unit test with a stub Instance; the self-checks and key-off proof runs are its regression proof
+- [ ] An arrived walk resumes on a stamp more than 0.5 m short of its end, even when the client's hero
+      stopped elsewhere, which could walk a still hero onto a pad (documented in docs/sync.md Known
+      limits; telling still from slow needs two stamps)
+- [ ] A refusal caused by a cooldown-clock mismatch, and deferred requests never released, keep the
+      server's walk going until the next command (documented)
+- [ ] Not modelled from 0x4e54d0: the rank bounds, -0x270b, -0x2706, -0x2704 and the gate byte itself;
+      from 0xa15240: JumpInDirection's 0.8 x footprint landing sweep (0x9e6780) and a jump started in the
+      air; force emitters' speed factor (0x9bec30); NPC velocity; other clients still get the move's goal
+- [ ] Review minors (round 9): a copy of an accepted sync predicted as result 1 sets the in-range slot
+      after its type 1 already cleared it (client order is the reverse; up to 3 s, rare); case 8 re-aims at
+      the latest predicted request's target and range (+0x3c/+0x40/+0x50), the server at the reply's;
+      OnPursuit gets the command's rank while OnHeroRequest uses Player::GetAbilityRank (both 1 today);
+      the in-range slot is per hero, the client's per player (0x4e4e00, a swap within 3 s); a released NPC
+      skips a door's box for its whole first leg (it could cross a closed door); no self-check fails if
+      the round-8 sync gate came back
+- [ ] Cleanup outside this track: base4's locomotion.cpp holds pasted decompiler labels
 
 Measuring:
 - [x] Trace NPC positions every 250 ms, death, stop and teleport positions with their cause
@@ -371,7 +445,7 @@ each other, and attacks land where they are seen.
         (`OnPlayerStatusUpdate ... new(32, 1)`), whether the client hides the button by itself once the
         hero is gone, and in a group whether one click should take everyone out (here each player
         with a living hero clicks, or stands in the circle)
-- [ ] Objectives the level cannot run yet: DestroyAllDestructables (no destructibles placed),
+- [ ] Objectives the level cannot run yet: DestroyAllDestructables (the destructibles cannot be destroyed yet),
       LootCrystals (`nGameObject.DropObject`), FullClear, affixes
 - [ ] Check in play which objectives and medals the retail HUD showed, and whether the HUD medal moved
       during a level
@@ -384,34 +458,200 @@ Done when: a level can be completed through its boss, with objectives and medals
 
 ## Stage 4: Campaign flow
 
-- [ ] Fix the vote-screen crash (the malformed ObjectivesInit and the per-tick ObjectiveUpdated are gone;
-      test the vote after a real LevelComplete)
-- [ ] Chain voting between levels, and moving to the next level (cash-out now sends 0xAB on request;
-      `Instance::ResetLevelEnd` resets the boss and the level's outcome, but the objectives, the clock,
-      the encounters and BeamOutModifier's hidden heroes must be reset too; the vote's timeout does nothing).
-      Until then, pick Cash Out at the vote: Continue loads a level the same instance cannot run (no
-      director, hordes, exit or objectives, the clock stopped, `LoadLevel` not rerun). The next level's
-      enemies and boss must also reach the vote before it: the vote before a run's first level carries
-      `ChainVoteData`'s 1-1 defaults, since `LoadLevel` runs after it
-- [ ] Support all campaign levels in the level table
-- [ ] Fix new accounts starting at 7-1
-- [ ] Start new accounts properly, including the tutorial if the demo allows
-- [ ] Handle levels beyond world 6, or remove them from the choice
-- [ ] Test every level in worlds 1 to 6
+Campaign track, overnight 2026-11-28/29 ([docs/campaign.md](docs/campaign.md)). `CHAIN_CONTINUE` is off by
+default (decided 2026-11-29, final review): put `<config key="CHAIN_CONTINUE" value="true" />` in
+config.xml to play the chain. Off, the vote after a win is base4's bytes and timing, and the client forces
+Cash Out after a win. If the vote after 1-1 misbehaves with it on, remove the line.
+
+- [x] The level table is the game's 72-entry chain (ChainLevels.ChainLevels.xml, `game/chainlevels.h`):
+      6-1/6-2 and the tutorial name fixed, 25-72 loadable, indices outside 0..72 refused and clamped
+- [x] New accounts start at 1-1 (chain_progression 0; it was 24 = 7-1). The user's account is untouched
+- [x] Levels beyond world 6: 25, 48 and 72 load and start in the per-level check. Continue from 24 to 25
+      is refused by default (`CHAIN_ACROSS_TIERS`, the Warp Drive rule, INFERRED), so a chain run ends at 6-4
+- [x] The vote after a won level has the client's layout (`game/chainvote.h`): the next level's id and
+      index, its own pool, leader and agent, the VO, the cap (`CHAIN_UNLIMITED`: 5), the finished level,
+      and (with `LOOT_REWARDS`) the DNA collected and XP added
+- [x] The vote before a run: base4's layout with the key on too, its nouns from the level's data
+      (identical to base4 for 1-1, whose prepared leader and agent are the old constants)
+- [x] A level started from the MapRoom has its own vote before the run with `CHAIN_CONTINUE` off too
+      (`PRE_RUN_VOTE_FROM_LEVEL`, default true; docs/campaign.md): 0x29 the level's prepared leader and
+      planet agent (the level spawns that leader), 0x45 the level's ChainLevels VO (0 for 1-1 and 1-2).
+      Before, a 1-2 start preloaded 1-1's ZelemSpecialHaster_Captain while its boss fight spawned
+      ZelemSpecialOne_Captain, and sent 2-3's reinfect_zelems VO. For 1-1 only 0x45 changes (reinfect_zelems
+      -> 0, on purpose: it is entry 7's line). Self-checks `campaign-map-room-1-2-pre-run-vote-is-1-2s`,
+      `campaign-1-1-pre-run-vote-as-before-but-its-vo` (round 5)
+- [x] Continue at the vote loads the next chain level in the same game (`Instance::BeginNextLevel`: every
+      level-scoped system torn down and rebuilt, the preparation rerun, the packets in the client's
+      order); checked 1-1 -> 1-2 -> 1-3 -> 1-4, also with AI_MOBS on, and after the real RETURN TO SHIP path
+- [x] The vote's countdown is the server's: between levels it cashes out after `CHAIN_VOTE_SECONDS` (150,
+      at least 10) and resends subtype 1 at 2 s, then every 30 s; before a run one subtype 1 and nothing
+      at 0 unless `CHAIN_DEPLOY_TIMEOUT` (all INFERRED)
+- [x] A refused Continue cashes out (INFERRED); a second Deploy/Continue while loading, or one in the
+      cash-out or Game Over, is ignored
+- [x] The vote-screen crash: closed for base4's layout (two play tests went through a real LevelComplete,
+      the vote, Cash Out and logout)
+- [x] Every level 1-24, the tutorial, 25, 48 and 72 loads and starts in its own instance
+      (`PHYLUM_CHECK_SUITE=levels`: 28 of 28); 5-4's infinity_4_plants is absent from server and client
+- [x] The 1-3 and 2-1 tutorial jobs reach their ActivateHordeSpawn (nPlayer.UnlockCrystals, DropCrystals,
+      UnlockOverdrive bound as INFERRED stubs), so those boss arenas start
+- [x] Lua AddEvent's callbacks stay on the game thread ({generation, id}); a torn-down Lua's task does nothing
+- [ ] Play-test the vote after 1-1, Continue and the chain move in the client (`CHAIN_CONTINUE` true), then
+      decide its default: with the key on the client
+      runs its won > 0 planet-info branch (0x529799..0x529bcd) for the first time
+- [ ] Start new accounts properly, including the tutorial if the demo allows (a new account now starts at
+      1-1 with the tutorial skipped)
+- [ ] Test every level in worlds 1 to 6 in the client (the harness only loads and starts them)
+- [x] The variant-markerset roll follows the client's seed on every level (`MARKERSET_CLIENT_ROLL`); a
+      continued level gets its own seed in its GamePrepareForStart (round 5)
+- [ ] TunnelTeleporter / Teleporter levels (1-3, 3-2, 4-1, 4-2, 4-4, 5-3, 6-2, 6-3, 6-4): INFERRED that the
+      client moves the hero itself; play-test
+- [x] Destructibles stand (`LEVEL_DESTRUCTIBLES`, default on): every DestructibleOrnament marker of the
+      markersets the client loads (its roll; group "none" only with `MARKERSET_CLIENT_ROLL` off) is a
+      networked object at level start, "alive", without collision, AI, passive or damage, not found by
+      area queries (1-1: 25; the levels suite counts each level). Each is sent its ObjectCreate, the
+      attribute block of its NPC class (MaxHealth 0.6 in 1-1, CriticalRating 5), its blackboard and
+      SetObjectGfxState "alive"; no CombatantData (round 5)
+- [ ] Breaking them: combatant data, hero target filters, the death ability (InstrumentDeath2: explosion,
+      knockback, the "dead" prefab), DNA drops, their passives (InstrumentSlowAura), the kill tallies, and
+      DestroyAllDestructables (notes5/machines/breaking.md). Also the nounType-0 DEST_ nouns (cryos ice
+      cracks, citadel vents and plasma pools), left out now; Nocturna trees and roots as working objects
+- [ ] infinity_4 names infinity_4_plants, which neither side has; whether the client's roll takes a draw
+      for it is unknown (the server takes it as "none"), so 5-4's variants may differ from the client's
+- [ ] The vote after a win with `CHAIN_CONTINUE` off still carries base4's after-win bytes (0x00 the minor
+      difficulty, 0x04 the major, 0x08 900000.0f): the client titles it "1-1" with a star level made of
+      0x08's bits, shows "***" for the next planet, and a won 1-2 is also titled 1-1 (notes5/vote; the
+      layout fix was not built in round 5). Judge a win by the `LOOT hand-over` line and the account file
+- [ ] The Scaldron 3-stage boss (6-x cannot end); the planet bosses beyond the 1-1 captain are unplayed
+- [ ] ChainLevels unk2/unk3 (cam_fmv) and unk4 (6-4 epilogue) are not sent (`CHAIN_VOTE_FMV` not built).
+      0x449090 loads 0x3D/0x41/0xDD/0xE1 beside the camera words at 0x44914a..0x44916a; harmless while
+      0x39/0xD9 are 0, but review or zero them when a camera is sent
+- [ ] Parties across a chain move; ReloadLevel 0xBF unused; the tutorial as a game (type 1)
+- [ ] At the tier boundary (24 -> 25 refused, cap 0) the client shows "SHIP ENGINE UPGRADE REQUIRED"
+      (0x0b4c3a74) where the reason is the Warp Drive (0x0af8dee8); moot until 6-4 can be won
+- [ ] After a Continue the Blaze game attributes (SelectedDifficulty) and the HTTP replay API still name
+      the first level (watch list in docs/campaign.md)
+- [ ] Tier 2/3 nouns are found by hash only; balance at higher difficulty is unplayed
+- [x] Cash Out [02] hands the chain's rewards over only from the vote after a won level (ChainVoting,
+      chain completed); a stray or early one still changes the screen as base4 did, with a `LOOT hand-over
+      ... skipped` line (`campaign-stray-cash-out-keeps-the-rewards`); a disconnected client's vote timer
+      and cash-out flag are erased (2026-11-29)
+- [ ] Review minors (round 3): a Cash Out click crossing the timeout's 0xA9 2 still sends the cash-out
+      screen twice (the rewards hand-over is once only); `BeginNextLevel` is not exception-safe
+      between the teardown and the rebuild;
+      `PrepareNextLevel` loads the next level on the game thread (7-22 ms measured; watch `prepare_ms`);
+      two terms of the move contract (oldModifiers, leaderIsPrepared) cannot fail; the case-6 guards
+      apply with `CHAIN_CONTINUE` off too; the `ChainLevels::Tier` boundary of 24 cites only a text
+      (the data's difficulty bands 1-24/25-48/49-72 support it); the comment on 0x0C's 1800000 misses
+      the DebugPing resend
 
 Done when: a full run through all six worlds is possible in one session.
 
 ## Stage 5: Rewards and progression
 
-- [ ] Read `lua/LootRules.lua` and work out the `lootpreferences` tables
-- [ ] Generate items from `lootprefix`, `lootsuffix` and `lootrigblock`
-- [ ] Item drops and pickup
-- [ ] Real cash-out, replacing the fixed 50 DNA (the medal counts and each player's kills and damage now
-      come from the level; DNA, XP, loot chances and healing do not)
-- [ ] Crystals from `crystaltuning`
-- [ ] XP, levels and `unlockstuning`
-- [ ] Save rewards to the account
-- [ ] Finish hero editing and equipment
+Loot track, overnight 2026-11-28/29 ([docs/loot.md](docs/loot.md)). If anything on the ship misbehaves after
+a Cash Out: stop the server, copy `storage/user/a@a.xml.pre-loot` over `a@a.xml`, and set `SAVE_REWARDS`
+false; `LOOT_REWARDS` false gives base4's cash-out bytes exactly.
+
+- [x] Read `lua/LootRules.lua` and work out the `lootpreferences` tables: LootRules.lua runs in a Lua state
+      of its own; the loot records (2408 rigblocks, 328 suffixes, 338 prefixes) come from the client's
+      AssetData_Binary.package (`LOOT_PACKAGE_PATH`), the slot table as 0x9cd1f0 builds it
+- [x] Generate items by the game's rules: the client's loot roll 0x9cd990, item level 0x9cadd0 (checked
+      against DifficultyTuning ItemLevelRange), difficulty split 0x9bcc70; affixes named by the FNV of
+      the asset's full name (0x9c83a0)
+- [x] Real cash-out (`LOOT_REWARDS`, on): one item per planet completed, Special/Rarified/Purified =
+      client rarities 4/5/6 by 0x407540's bands, chances from LootRules.lua for the chain's medal totals
+      (RewardLedger); DNA collected from kills (0x9cabf0) and XP earned (INFERRED rule) on the cash-out and
+      the vote panel (0x55/0x65). The whole roll is INFERRED (the client has none); a fallback is loud
+- [x] Save rewards to the account (`SAVE_REWARDS`, on): handed over once at the cash-out (a click, the
+      between-levels countdown or a refused Continue), committed at exitGame/getAccount/getPartList/logout,
+      saved atomically with a per-run .bak and a never-overwritten `<account>.xml.pre-loot`; earned parts
+      stored at rarity client + 1; updatePartStatus takes 1-based ids
+- [x] Item drops and pickup (`LOOT_DROPS`, off): DNA objects picked up by walking over them, item
+      containers by 0x9ce140/0x9cdf40, picked-up items into the in-level inventory and the account at the
+      Cash Out
+- [x] Crystals from `crystaltuning` (`LOOT_DROPS`), from difficulty 4 (none on 1-1)
+- [x] nGameObject.MarkCantDropLoot as the client has it (0xa03f40, +0x99; 0x9ce8d0): a marked object
+      (resurrected, cloned) gives no death drop, kill DNA or DropStuffForObject drop
+- [ ] Play-test the cash-out item's name (affix words), the Arsenal and hero editor with an earned part
+      (stored rarity 5/6, level 11/16, affixes; an empty prefix is served as FNV("") by getPartList but 0
+      by the cash-out block), and `LOOT_DROPS`
+- [ ] XP levels and `unlockstuning` (the XP award is INFERRED: one ExpectedAvatarLevel span per level).
+      The user's account is level 100 at the XP cap, so every XP figure reads 0 for it; play-testing XP
+      needs a lower-level account
+- [x] One planet count for a chain's rewards: nLootRules[1] and the item roll take the ledger's levels
+      completed, not the panel's planetsCompleted (clamped at 5 while `CHAIN_UNLIMITED` lets a chain go
+      on); INFERRED past 5 (2026-11-29). The vote's "XP added" starts from the same level and XP as the
+      cash-out's XP before (the mailbox's pending Cash Outs included)
+- [ ] The cash-out panel still shows at most 5 planets on a chain past 5 (the vote byte's clamp, INFERRED)
+- [x] Raise and save chain_progression at Cash Out (`SAVE_PROGRESSION`, default true, needs
+      `SAVE_REWARDS` and `LOOT_REWARDS`; docs/loot.md "Chain progression"): the ledger keeps the highest
+      chain index won (RewardLedger::RecordWon), the Cash Out's grant carries it (also with no DNA, XP
+      or part), RewardCommit::Apply sets max(old, it), at most 72, never lower. A lost run keeps the
+      levels it won (INFERRED, the choice that cannot lose progress: a progression-only grant at
+      FailLevel); INFERRED too that the original raised it at the Cash Out and not at LevelComplete.
+      Self-checks `campaign-cash-out-raises-chain-progression` (1-1 gives 1 in the saved file, a replay
+      keeps 1, 1-2 gives 2), `campaign-progression-only-cash-out-raises-it`,
+      `campaign-lost-run-keeps-won-progression`, `campaign-chain-cash-out-records-progression-2`, the
+      account copy (dna, parts, chain_progression); doctests in rewards_test.cpp and
+      rewardledger_test.cpp (round 5)
+- [ ] Play-test the MapRoom way on: win 1-1, Cash Out, see `chain_progression=1` in the LOOT lines
+      and the account file; then, in the same server run (`GAME_REMOVE_WHEN_EMPTY` on; with it off, stop
+      and restart recap_server and log in again before every new mission), pick 1-2 in the MapRoom, check
+      the vote before it (1-2's enemies, no VO) and that zelems_3 loads; a won 1-2's vote still titles it
+      "THREAT 1-1" (base4's after-win values with `CHAIN_CONTINUE` off), so judge it by `LOOT hand-over
+      ... chain_progression=2` and the account file; a 1-1 replay then starts with 5 abilities unlocked.
+      Undo the progression by hand-editing `<chain_progression>` with the server stopped, not by copying
+      `.pre-loot` back (that also takes back every reward and account edit since the first rewarded save)
+- [ ] Decide whether `CHAIN_UNLIMITED` (cap 5) should go back to the account's unlock_fuel_tanks now that
+      the MapRoom is a way on (docs/campaign.md "Deliberate deviations")
+- [x] A quit after a Continue (1-1 won, 1-2 quit from the menu: run 2 of 2026-11-29) lost the levels
+      won: only a Game Over kept them. `SAVE_PROGRESSION_AT_LEAVE` (default true, needs
+      `SAVE_PROGRESSION`): `GameManager::RemovePlayer` (removePlayer, a logout, a new login) first posts,
+      for a player who won a level of the run, got no hand-over and is not at the vote after a win, a
+      grant with only that chain_progression, before the logout's commit (a logout drops the User, so a
+      later grant would be lost); the game's thread copies what a leave would keep every turn, so the
+      Blaze/HTTP thread does not read the ledger. INFERRED that a quit keeps it. Self-check
+      `campaign-quit-after-continue-keeps-won-progression` (proven by two mutant runs; docs/loot.md "A
+      quit keeps them too")
+- [ ] A player who quits at the vote after a win without a Cash Out keeps neither the rewards nor the
+      progression (the ledger stays in the instance; a leave there posts nothing, since the Cash Out the
+      client may have sent just before it, or the countdown's at a left game's close, carries it)
+- [ ] Read, not run: `RefreshProgressionAtLeave` in the served loop and `KeepProgressionAtLeave`'s read
+      of its copy on the Blaze/HTTP thread (the checks have no game thread, so they read the ledger)
+- [ ] First visit at CreateGame ignores the creating user's chain_progression (no player has joined):
+      a 1-1 replay at progress 1 is prepared from firstTimeConfig, the client's rule (0x9fc445) says
+      levelConfig
+- [ ] A joining player reads the account's level, XP, DNA and chain_progression under the reward
+      mailbox's mutex (`RewardMailbox::View`, round 5); the parts list, which the commit also appends to
+      on the HTTP thread, is still read unlocked wherever the game reads it (as in base5)
+- [ ] A defeat after a Continue loses the run's rewards (tip 0x0b21ef7b): FailLevel clears the ledger
+      today, check in play; the levels won before it stay won (`SAVE_PROGRESSION`)
+- [ ] The cash-out tip's "up to four special items" (0x0b4c36ed) is the item rewards; whether the planets
+      term applies to the item level (ItemLevelRange matches planets 1 for d = 1..8)
+- [x] Overdrive (2026-11-30, `OVERDRIVE`, docs/abilities.md "Overdrive"): the meter, the lock until 2-1's
+      tutorial, the HUD button (action command 6), the Overdrive ability and OverdriveModifier, the
+      15 s run. The fill rate and the length are the server's own (INFERRED). Not play-tested; with
+      this account (progression below 5) it is locked until 2-1, so set `OVERDRIVE_UNLOCKED` true to try
+      it in 1-1. Watch: the meter rising with kills, the button lighting at full, `OVERDRIVE start`,
+      free casts while it runs, `OVERDRIVE end` after 15 s.
+- [x] Gate catalysts (2026-11-30, `CATALYST_GATE`, docs/loot.md "The catalyst gate"): locked until 1-3's
+      tutorial, which drops its crystal by the hero; a pickup fills only the account's slots. Not
+      play-tested. Open: whether a fresh account has 1 or 3 slots (ask before touching the account
+      file), and whether to turn `LOOT_DROPS` on so that enemies drop crystals from difficulty 4.
+- [ ] Finish hero editing and equipment (docs/loot.md "Plan: equipping earned parts"; capture an
+      updateCreature with a changed part first)
+- [ ] The boss obelisks' drop by the rule, 0x9ce8d0's deferred drop (+0x2cc), the 2.5 m lob, reliable
+      sends for loot updates, multiplayer LootRoll, the game's PickUpLoot/PickUpCrystal abilities,
+      DNA_Follow, the cash-out bonus (0x84), inventory capacity; how the original counted medals across a chain
+- [ ] Review minors: with `SAVE_REWARDS` false the hand-over still posts to the mailbox, which nothing
+      commits and whose XP the next cash-out panel counts; on the loud fallback the screen (placeholders)
+      and the account change (ledger DNA/XP, no parts) disagree; the vote-panel XP reads the account's XP
+      without the HTTP thread's lock; HandOverRewards clears the ledger before it checks the player's user;
+      rewards live only in memory between the hand-over and the first commit (a "LOOT hand-over" with no
+      "LOOT commit" means they were not saved); the four web-API commit hooks have no test; DNA rounding
+      is double/half-away where the client is float/half-even; INFERRED marks missing on RewardLedger's
+      comments; "planets 1" in RollInLevelItem is the client's 0 (0x9cdf40); the part cost formula is
+      0x9cd3d0's; 0x9bf410 also tests a global byte at 0x14cafe6
 
 Done when: playing earns gear and progress that persist between sessions.
 
@@ -496,9 +736,10 @@ Left, with what to watch in the next play test:
       near (608, -2); `UNLOCK player=0 count=3->4` comes about 8 s after reaching it. In 1-2,
       `UNLOCK player=0 count=5->9` about 6 s after reaching its zone at (687, -1603), by the teleporter at
       (645, -1612), not at the boss
-- [ ] Ability unlocks, follow-up: the native field-21 start values per level and progress; the account's
-      chain_progression is never raised at LevelComplete, so every 1-1 run replays the tutorial unlocks
-      (saving it writes the account, its own item). The play test's missing cast animation is not this:
+- [ ] Ability unlocks, follow-up: the native field-21 start values per level and progress.
+      chain_progression is raised at the Cash Out (`SAVE_PROGRESSION`, round 5): after a won 1-1 a replay
+      starts at 5 and its jobs unlock nothing; the in-game copy (field 17) is not raised during the run.
+      The play test's missing cast animation is not this:
       the client never sends a locked index, and every request in the trace got its reply, cast and
       animation (Lightning Ball once, at 07:30:46). Ask which hero and button showed nothing; look for
       that request's `ACTION` line
@@ -837,7 +1078,7 @@ The "tp", the level exit's beam-out circle:
       `boss-defeat-beams-out-and-completes-the-level`); the two default-path checks are wrong with the
       fix out (tp3-srv0). Doctests in `levelend_test.cpp` (the kept click, the per-update re-check; they
       use API new in this change, so the fail-before proof is the self-check run)
-- [ ] Why the circle "did nothing": not its 6 m radius. Phylum does not walk heroes, so a hero's server
+- [x] (Built overnight 2026-11-28/29 as `HERO_WALK`, stage 2a "Hero positions"; play test pending.) Why the circle "did nothing": not its 6 m radius. Phylum does not walk heroes, so a hero's server
       position is the start of its last move command (server.cpp, `Instance::MoveObject`). The last
       click aimed 1.6 m from the exit centre, and 1.2 s later the server still had the hero 11.4 m away.
       This stale position affects every script that measures distance to heroes (trigger volumes,
@@ -974,6 +1215,617 @@ BossDead override into `Lua::SetExitOpensOnBossDeath`; both are kept. docs/objec
 and the level-end lines above were reworded for `EXIT_CIRCLE` and the nil-until-created private table at
 the merge.
 
+## Overnight work of 2026-11-28/29
+
+Three tracks, each on base4 (69074c570) in its own clone, merged in the order positions, campaign, loot
+(branch round4 of work-1128/merged; patch work-1128/final4.patch). Nothing is play-tested yet. The keys
+below are not in the installed config.xml, so their defaults apply at the next play test.
+
+**Before the first play test:** copy `storage/user/a@a.xml` somewhere outside `storage/` by hand. With
+the defaults the first Cash Out saves the account (`SAVE_REWARDS`); afterwards compare the saved file
+with that copy: only `<dna>`, `<xp>`/`<level>` and one new `<part>` at the end should differ (the
+self-check `account-copy-save-changes-only-the-reward` shows exactly that for a copy of the account,
+through the server's own load and save).
+
+**The campaign's Continue is off by default** (`CHAIN_CONTINUE` false, decided after the final review:
+the vote after a win in the client's own layout has never reached a client, and every 1-1 finish goes
+through it). Play 1-1 once with the defaults, then add `<config key="CHAIN_CONTINUE" value="true" />` for
+the second run; if the vote after 1-1 then misbehaves (a crash, a blank planet, no Cash Out), take the line
+out again. With it on, `CHAIN_VOTE_TIMEOUT` false turns off only the 150 s automatic cash-out.
+
+**If the end of 1-1 must work as before, start here.** Add these lines to config.xml one at a time,
+in this order, if the matching part misbehaves:
+- the cash-out screen (one item and three empty slots, where it only ever had four):
+  `<config key="LOOT_REWARDS" value="false" />` (base4's cash-out bytes exactly);
+- the ship, the Arsenal or the hero editor after a Cash Out: stop the server, copy
+  `storage/user/a@a.xml.pre-loot` over `a@a.xml`, and add `<config key="SAVE_REWARDS" value="false" />`;
+- a horde wave that never ends (an enemy held outside a closed horde door; live.txt has
+  `NAV ... cut=1` lines): `<config key="NPC_DOOR_CUT" value="false" />`;
+- a trigger, a pad or the RETURN TO SHIP circle that does not fire while the hero stands in it: click
+  once inside it; if that fixes it, the server's walk stopped short (compare the HPOS and DRIFT lines),
+  and `<config key="HERO_WALK" value="false" />` is the fallback;
+- a hero teleported, beamed out or starting a horde where the player did not walk:
+  `<config key="HERO_WALK" value="false" />`; for base4 movement also set `HERO_PURSUIT_WALK`,
+  `HERO_MESH_MOVES`, `HERO_MOVE_REPLAN`, `HERO_VELOCITY` and `NPC_DOOR_CUT` false.
+
+Round 5's keys (all default on; see "Round 5 of 2026-11-29" below), in the same way:
+- a crash, freeze or error popup right after a level loads (the new machines):
+  `<config key="LEVEL_DESTRUCTIBLES" value="false" />`;
+- an empty island plate in 1-1, or a machine standing with no plate (the variant roll):
+  `<config key="MARKERSET_CLIENT_ROLL" value="false" />` (the old server roll; only the design set's 6
+  machines stand);
+- 1-1's first horde (now in every run) stuck with its doors shut:
+  `<config key="DIRECTOR_FORCE_MARKERSETS" value="zelems_1_Ai_Horde_4.Markerset" />` (the empty variant;
+  the roll and the machines stay);
+- the vote before a run (a crash at its preload, a wrong leader): `<config key="PRE_RUN_VOTE_FROM_LEVEL"
+  value="false" />`;
+- a client error when a finished game goes (after a Cash Out or a quit), or a second mission that fails:
+  `<config key="GAME_REMOVE_WHEN_EMPTY" value="false" />` and restart recap_server between missions;
+  `<config key="GAME_START_CHECK" value="false" />` as well gives base5's game handling exactly;
+- the ship or the MapRoom after a raised chain_progression: `<config key="SAVE_PROGRESSION" value="false" />`
+  stops further raises; to undo one, stop the server and set `<chain_progression>` back in a@a.xml by
+  hand (copying `.pre-loot` back would also undo every reward and squad edit since the first save);
+- a problem right at a quit or a logout from a level (a `LOOT progression kept after a leave` line just
+  before it): `<config key="SAVE_PROGRESSION_AT_LEAVE" value="false" />` (a quit then keeps nothing, as
+  before; a Game Over still keeps the levels won).
+
+### Positions (stage 2a, docs/sync.md "Hero walks now")
+
+Built: the server walks each player's hero between its commands as its client walks it (along the mesh,
+in the 15 m window, at its live speed, simulated only), so pads, the exit circle, triggers, orbs,
+ranges and the AI see the hero where it is; requests end, keep or turn the walk into a pursuit as the
+client's prediction does; closed horde doors cut hero and NPC walks; charges and fears on heroes go on
+the mesh and follow a moving target; knockbacks and slides land on the mesh; DRIFT/DRIFTSUM measure
+every stamp. 16 commits, 33 unit tests, 52 new self-check verdicts.
+
+| key | default | what |
+| --- | --- | --- |
+| `HERO_WALK` | true | walk each player's hero between its commands (held on its stamps where the mesh cannot place or path it) |
+| `HERO_PURSUIT_WALK` | true | walk a pursuing hero after its target (footprints + 0.9 x the bare ranked range) |
+| `HERO_MESH_MOVES` | true | charges and fears on heroes on the mesh, cut at closed doors; landings on the mesh (0xa15240) |
+| `HERO_MOVE_REPLAN` | true | server walks on heroes re-planned after a moving target and past 15 m; resume after a knockback |
+| `HERO_POSITION_ENFORCE` | false | refuse a TooFast/OffMesh stamp and snap the client back |
+| `HERO_VELOCITY` | true | GetLinearVelocity is a hero's walk velocity (enemy leadTarget aim) |
+| `NPC_DOOR_CUT` | true | NPC walks stop a footprint short of closed horde doors |
+| `HERO_WALK_WITHOUT_MESH` | false | walk heroes in a straight line on a level with no loaded navmesh (the self-checks set it) |
+
+INFERRED: the 250 ms re-plan interval; the 0.5 m resume rule and 5 cm arrived tolerance; the 3 m rule for
+stale moves; ending walks at death, undeploy and level start; the door's collision shape and that doors
+held NPCs; the 0.25 m NPC door release; the drift margins; that a pursuit goes on after its target dies;
+that a charge goes on after a knockback; the abilities' rank for the range check (all 1); the meaning of
+GetLinearVelocity; that the original enforced nothing.
+
+Next play test: with `EXIT_CIRCLE` on, one click onto the exit pad should give BEAMOUT within about 1 s;
+security pads fire on the first walk-on; DRIFTSUM median about 0.2-0.4 m (it was 1.6-2.1 m), and any
+flag=fast/offmesh not after a teleport, jump or swap is news; HJUMP gaps after a knockback; HREQ
+when=reply8 result=noslot is the common case; an ability on cooldown while walking gives HREQ
+result=refused effect=keep and the hero still arrives; a basic at a fresh corpse in reach stops the hero;
+walk at a closed horde door from inside the arena (HNAV cut=1, no GATE teleport); a large DRIFT after
+walking into a scitech instrument; with AI on, enemy shots at a walking hero should lead it (else
+`HERO_VELOCITY` false) and a wave that never ends next to NAV ... cut=1 means `NPC_DOOR_CUT` false.
+
+### Campaign (stage 4, docs/campaign.md)
+
+Built: the game's 72-level chain table; the next level prepared at LevelComplete; the vote after a win in
+the client's own layout naming the next level with Continue enabled; Continue plays the next chain level
+in the same game; the between-levels countdown cashes out at 0; every campaign level loads and starts in
+the harness; the 1-3 and 2-1 tutorial jobs reach their hordes; Lua timed events stay on the game thread;
+new accounts start at 1-1. 11 commits, 22 unit tests, 23 new self-check verdicts plus the `levels` suite.
+
+| key | default | what |
+| --- | --- | --- |
+| `CHAIN_CONTINUE` | false | true: prepare the next level, show it at the vote after a win, Continue loads it in the same game; false (the default since the final review): base4's votes and timing |
+| `CHAIN_UNLIMITED` | true | chain cap 5 (unlimited) whenever Continue is allowed; false: unlock_fuel_tanks capped at 5 |
+| `CHAIN_ACROSS_TIERS` | false | refuse Continue 24 -> 25 and 48 -> 49 (the Warp Drive rule) |
+| `CHAIN_VOTE_TIMEOUT` | true | the between-levels vote cashes out when its countdown ends |
+| `CHAIN_VOTE_SECONDS` | 150 | that countdown, at least 10 s |
+| `CHAIN_DEPLOY_TIMEOUT` | false | the vote before a run resends its countdown and deploys at 0 |
+| `PHYLUM_CHECK_SUITE` (env) | all | `campaign` or `levels` for `--check-scripts` only |
+
+INFERRED: the cap as unlock_fuel_tanks and no Warp Drive; levels won clamped at 5, star level 0; the 150 s
+and 30 s countdowns, the 10 s floor, the resend cadence and the timeout actions; the next level's seeds;
+results and the cash-out block per level; the vote's second preload; full health and per-level ability
+unlocks at a move; the tutorial job stubs; that the client moves heroes through TunnelTeleporters; a
+refused Continue cashes out.
+
+Next play test (the second run, with `CHAIN_CONTINUE` true): the vote before 1-1 should be as before
+(base4's bytes, the ship VO line). Finish 1-1: the vote should name 1-2 with Continue enabled and 150 s ("LEVEL next prepared index=2 name=zelems_3 ...").
+Continue: the loading screen, then 1-2 ("LEVEL continue", "LEVEL next from=1 index=2 ...", GameStart, no
+ObjectCreate between the Continue and GameStart); in 1-2 the HUD, objectives, enemies, the hero, the
+SecurityTeleporters, the obelisks and the captain fight. Other runs: Cash Out after 1-1 with Continue
+offered; leaving the vote alone (after 150 s "VOTE timeout client=0 action=cashout"); a countdown that
+jumps or flickers is the subtype 1 resend.
+
+### Loot (stage 5, docs/loot.md)
+
+Built: the client's loot records and LootPreferences read at startup; the client's loot roll, item level
+and difficulty split ported; the cash-out by the game's rules (one item per planet, rarity by the chain's
+medals through LootRules.lua, DNA collected from kills, XP earned) on the cash-out and vote panels; the
+rewards handed over at the cash-out and saved to the account (atomic save, .bak, a never-overwritten
+.pre-loot copy first); in-level DNA, item containers and crystals behind `LOOT_DROPS`;
+nGameObject.MarkCantDropLoot. 12 commits, 94 unit tests, 18 new self-check verdicts.
+
+| key | default | what |
+| --- | --- | --- |
+| `LOOT_PACKAGE_PATH` | data/../../../Data/AssetData_Binary.package | the client package with the loot records, read once at start |
+| `LOOT_REWARDS` | true | cash-out by the game's rules, kill DNA and XP on the cash-out and vote panels; false: base4's bytes |
+| `SAVE_REWARDS` | true | commit and save the cash-out's DNA, XP and parts (after the .pre-loot copy); false: shown only |
+| `LOOT_DROPS` | false | in-level DNA objects, item containers, crystals and their pickups |
+
+INFERRED: the whole cash-out roll (unique 1, 0x64/0x74 chances, no bonus, planets completed, the retries
+and fallbacks); the LootRules arguments (tier ceil(d/4), no bonus, lootFind 0); the XP rule (one
+ExpectedAvatarLevel span per level, 1-1: 3000); that rewards move only at the cash-out; earned parts'
+market_status, usage, status and cost; the in-level gate flag, DNA reach and ids; skipping a marked
+object's orbs only with `LOOT_DROPS` on.
+
+Next play test: server.log at start "LOOT loaded rigblocks=2408 suffixes=328 prefixes=338 skipped=0
+preferences=yes rules=yes crystals=192". After 1-1 and Cash Out: ONE item in Special or Rarified colours
+at level 11 or 16 with its affix words in the name, "CASHOUT player=0 ... chances=17/0" for 2/1/2 medals,
+no "LOOT cash-out fell back"; "~n~ DNA Collected" equal to the kill DNA, the vote panel the same, XP 0 for
+a@a (level 100 at the cap: XP EARNED and the vote's XP read 0 on every panel, so the XP part cannot be
+checked with this account); "LOOT hand-over player=0 dna=.. parts=1", then "LOOT commit at exitGame: grants=1 ...
+parts=2408->2409" (a hand-over with no commit means nothing was saved); storage/user then holds
+a@a.xml.pre-loot and a@a.xml.bak. Open the Arsenal right after the first cash-out: one more part, the
+ship's DNA higher.
+
+### The merge
+
+Conflicts were all two tracks adding beside each other (config keys, CMake lists, new functions,
+new ChainVoteData members); each kept both sides. Where the tracks meet:
+- `HeroWalker` and `HeroPositionCheck` are per-level systems (created in `CreateLevelSystems`, torn
+  down first in `TearDownLevelSystems`), so a chain move starts the next level with no walks, in-range
+  slots or drift anchors of the last.
+- `Server::CashOut` (campaign: the click, the countdown's end and a refused Continue all go through it)
+  hands the chain's rewards over (`Instance::HandOverRewards`, loot), where loot had it on the click only.
+  A Continue keeps the RewardLedger, so the cash-out after a chain counts the chain's medals, DNA, XP
+  and one item per planet completed (loot's design; campaign's "cash-out per level" now covers only
+  the cash-out block's kills and damage).
+- The vote after a win in the client's layout (`ChainVoteData::ClientLayoutBytes`) carries the DNA
+  collected and XP added from `SetRewards`, as base4's layout does; `vote-block-carries-dna-and-xp` reads
+  both layouts now.
+- `ResetLevelValues` drops the last level's LOOT_DROPS objects (`mDnaDrops`, `mItemDrops`) at a chain move.
+- With `LOOT_DROPS` on, DNA pickups and in-level containers see the walked hero (`HERO_WALK`).
+
+Checks of the merged HEAD: recap_tests 660 of 660 (511 + 33 + 22 + 94; also with DARKSPORE_DATA and
+DARKSPORE_ACCOUNT_COPY set). Self-check merged4-srv4 (AI off): exit 0, 758 verdicts against main3-srv's
+665, 1 changed (FirstAggro_Roar33 IDLE -> PASS, the known random flip) and 93 new (the tracks' 52 + 23 +
+18): all good but campaign-continue-with-ai-mobs, skipped by design with AI off. The known-wrong
+thorns-hits-melee-attacker-back and wreath-orbs-strike-and-end are unchanged, and
+boss-defeat-return-to-ship-completes-the-level is good, so 1-1 still finishes. PHYLUM_CHECK_SUITE=campaign
+with AI on: 23 of 23 good; PHYLUM_CHECK_SUITE=levels: 28 of 28 good (both 0 changed against the campaign
+track's own runs). Full run with AI on (merged4-srv5ai) against
+the positions track's last AI-on run: 5 changed, all in the base4 AI-on flake set
+(notes4/positions/s0-baselines.txt: ability-unlocks-off-keeps-all and within-range-wait-ends-with-walk
+good -> wrong; fear-on-a-corpse-plans-once, jump-sends-landing-spot and turn-sends-player-move-0x42
+wrong -> good), and the campaign and loot tracks' 41 checks all good. A mutant without the client
+layout's rewards (merged4-srv6mut, never committed) reads vote-block-carries-dna-and-xp wrong
+(clientLayout=30/40).
+
+What to try first in the next play test, in this order: the manual copy of a@a.xml; the vote before 1-1
+as before; 1-1 to its end with the hero walks (exit pad, security pads, DRIFTSUM); the vote after 1-1
+(base4's vote: Cash Out only, `CHAIN_CONTINUE` is off); Cash Out (one item, the DNA collected, the
+hand-over and the commit lines, the Arsenal; compare a@a.xml with the copy). Then a second run with
+`CHAIN_CONTINUE` true: the vote after 1-1 (1-2 named, Continue enabled) and Continue into 1-2. Each
+track's full checklist is above.
+
+### After the final review (2026-11-29 morning)
+
+The two final reviews' majors and minors, fixed on round4 after the merge:
+- `CHAIN_CONTINUE` defaults to false (major). The rule lets a key default on when the tests and the
+  self-check show 1-1 still finishing, and they do, but no check can show how the client parses the vote
+  after a win in its own layout, and every 1-1 finish goes through that vote. Off, the end of 1-1 is
+  base4's (its vote bytes and 30 s countdown, the encounter's own leader roll); the campaign checks set
+  the key on for their own instances, so they still run. Turn it on for the second play-test run.
+- `SAVE_REWARDS` stays on (major). The account file was already rewritten by base4's `User::Save` at
+  every logout (a@a.xml's time is play test 6's logout), and the new self-check
+  `account-copy-save-changes-only-the-reward` (run with env `DARKSPORE_ACCOUNT_COPY` naming a copy; skipped
+  otherwise) runs the server's own `User::Load`/`User::Save` on a copy of the user's account under
+  ./storage/check: a save with nothing to commit gives the copy's 1,080,212 bytes back exactly, and one
+  committed grant changes only `<dna>` (XP is at the cap) and appends one `<part>` (2408 -> 2409); the
+  pre-loot copy holds the old bytes. Still: copy a@a.xml by hand before the play test (above).
+- A Cash Out [02] hands the chain's rewards over only from the vote after a won level (the client in
+  ChainVoting, the chain completed). A stray or early [02] still changes the screen, as base4 did, and
+  logs `LOOT hand-over client=.. skipped=not at the vote after a win`.
+- A dropped client's vote timer and cash-out flag are erased (`Server::RemoveClient`).
+- One planet count: nLootRules[1] and the cash-out item roll take the ledger's levels completed, so the
+  medal average past 5 levels stays an average (INFERRED; the panel still shows at most 5).
+- The vote's "XP added" starts from the level the cash-out's XP before uses (the mailbox's pending Cash
+  Outs included).
+- The loot preferences unit test uses made-up values in the file's shape instead of an excerpt of the
+  game's file. The chainlevels and difficultytuning tests keep their few lines of element names and
+  level names, which are shapes, not tuning.
+- New campaign-suite checks: `campaign-chain-cash-out-credits-both-levels` (win 1-1, Continue, win 1-2,
+  Cash Out: 2 levels in the ledger, 2 planets and 2 items, the account gets 7 + 11 DNA, both levels' XP and
+  2 parts once), `campaign-stray-cash-out-keeps-the-rewards`, `campaign-vote-timeout-hands-over-the-rewards`
+  (the countdown's Cash Out, then the commit, once).
+
+Checks after these fixes: recap_tests 660 of 660 (also with DARKSPORE_DATA and DARKSPORE_ACCOUNT_COPY).
+Self-check merged4-srv10 (AI off, the final binary): exit 0, 762 verdicts, 0 changed against
+merged4-srv4 and 4 new (the three checks above good, account-copy-save-changes-only-the-reward skipped
+without its env); against main3-srv still only FirstAggro_Roar33 changed; boss-arena-spawns-captain and
+boss-defeat-return-to-ship-completes-the-level good, the two known-wrong checks unchanged. PHYLUM_CHECK_SUITE=campaign with DARKSPORE_ACCOUNT_COPY set (merged4-srv8camp):
+26 good, account-copy-save-changes-only-the-reward good; with AI_MOBS on (merged4-srv9ai): 26 good,
+campaign-continue-with-ai-mobs good, 0 changed against merged4-srv2ai.
+
+### Morning checks before the play test (2026-11-29)
+
+The patch was applied to the main checkout uncommitted. A read-only pre-play review (1-1's finish with
+AI_MOBS on, the account file, crashes and hangs) found no blocker or major, and a verifier confirmed
+three minors, now fixed, each with a self-check that reads wrong without its fix (mutant runs):
+- An arrived hero that a jump moved (a knockback, a slide, a leap, a pull) was walked back toward its
+  old click goal by the next stamp that keeps a walk (a Cancel, a refused request): the arrived walk's
+  end now moves to the landing, a jump between two ticks is seen by the jump count, and a stamp in the
+  air does not resume an arrived walk (`hero-walk-arrived-stays-after-knockback`, `-after-short-pull`,
+  `-with-stamp-in-air`). Open: a client landing later than the server (latency) that sends a stamp from
+  its own flight.
+- Account saves are flushed to the disk (fsync of the .tmp before the rename, of the folder after, of
+  the .bak and the .pre-loot copy; a .pre-loot copy that could not be flushed is removed so the next
+  commit makes it again). Not on Windows.
+- Cash Outs handed over and not yet committed by a web API call are committed and saved at a Blaze
+  logout and at the server's exit, with `SAVE_REWARDS` on only (`campaign-leave-commits-the-rewards`
+  drives the real logout and reads the file back; the exit loop is covered by reading only).
+- Docs: 1-1 does have an upper floor (z about 33) over the Horde_1 north doors; door cuts ignore height,
+  INFERRED harmless there (docs/sync.md).
+
+Checks of the main checkout: recap_tests 660 of 660; self-check work-1128/main4c-srv (AI off): 766
+verdicts, against main3-srv only FirstAggro_Roar33 changed (the known flip), all new good but the two
+skipped by design; PHYLUM_CHECK_SUITE=campaign with the account copy (main4c-camp): 28 good. Nothing was
+written under the install's Server folder. Not yet installed or play-tested.
+
+## Round 5 of 2026-11-29 (after the morning play test)
+
+The morning play test (notes5/log; the findings and their verification in notes5/findings.json) played
+1-1 to its end and its Cash Out: the account got 170 DNA and one Special part, as designed. Three things
+went wrong. The MapRoom never offered 1-2 (nothing raised chain_progression). The second mission of the
+same server run joined the first game's finished instance, so the client got game 1's after-win vote and
+cash-out block again (nothing was granted twice). And the machines beside 1-1's island plates were
+missing (their DEST_ markers are server-only, and the server never made them). A second run (10:34 to
+10:54, `CHAIN_CONTINUE` true in the installed config.xml) showed the vote after 1-1 in the client's
+layout and went from 1-1 into 1-2 by Continue inside game 1 (ChainPlayerMsgs [00], [01] and [06], no
+Blaze or web call between); its 1-2 could not be finished ("Play test 2 ... and the main checkout's
+fixes after it" below).
+
+Three tracks, each on base5 (13246567f, the build installed that morning) in its own clone, merged in
+the order game, progress, machines, then merged onto the main checkout's later fixes (main5h, below;
+the server installed at 11:32 is main5c, an earlier build of those fixes), with one fix of the final
+review on top (branch round5 of work-1128/merged; patch work-1128/final5.patch against base5, and
+work-1128/final5-main.patch against the main checkout's current files). Nothing of it is play-tested.
+The new keys are not in the installed config.xml, so their defaults apply; the fallbacks are in "If the
+end of 1-1 must work as before" above.
+
+| key | default | what | off |
+| --- | --- | --- | --- |
+| `GAME_REMOVE_WHEN_EMPTY` | true | a game its last player left (removePlayer, a logout, a new login) goes once its client is done (10 s at most, never while a between-levels countdown could still hand over); a new mission first removes every left game | base5's stale game: the Instance keeps UDP 35910; the next mission then fails loudly unless `GAME_START_CHECK` is off too |
+| `GAME_START_CHECK` | true | a RakNet Startup failure on the game port is logged and fails finalizeGameCreation (INFERRED: "Unable to start planet") | the silent failure, as in base5 |
+| `SAVE_PROGRESSION` | true | a won level's Cash Out raises chain_progression to the highest index won (needs `SAVE_REWARDS`, `LOOT_REWARDS`) | never raised |
+| `SAVE_PROGRESSION_AT_LEAVE` | true | a player who leaves mid-run (removePlayer, a logout, a new login) after a won level, with no hand-over and not at the vote, keeps that progression (a grant with only it, at the leave; needs `SAVE_PROGRESSION`) | only a Game Over keeps it, as in the merge before the final review |
+| `PRE_RUN_VOTE_FROM_LEVEL` | true | the vote before a run is the started level's own (0x29 leader preload, 0x45 VO) with `CHAIN_CONTINUE` off too | 1-1's constants at 0x29, the encounter's own leader roll, reinfect_zelems at 0x45 |
+| `MARKERSET_CLIENT_ROLL` | true | the variant markersets are the client's roll (0x9d6340) from the seed and mask the server sends | the server's own roll on the director's stream; the machines then only from group "none" |
+| `LEVEL_DESTRUCTIBLES` | true | the DestructibleOrnament markers of the markersets the client loads stand as networked objects (1-1: 25) | no destructibles |
+
+Both `GAME_` keys false is base5's game handling exactly; each other key false restores base5 for its
+part (the tracks' key-off and mutant runs are in notes5/game, notes5/progress and notes5/machines).
+
+### Games that end (track game, docs/campaign.md "When a game goes")
+
+- [x] A second mission in the same server run joined the first mission's still-running game:
+      removePlayer only cleared the user's game, the Instance kept its RakNet server on the client's UDP
+      port 35910, ResetDedicatedServer removed only the user's current game (none by then), and the next
+      game's RakNet Startup failed in silence, so the client reached the old Instance and got its after-win
+      vote and cash-out again. Fixed behind `GAME_REMOVE_WHEN_EMPTY`: GameManager keeps a roster of who
+      Blaze put in which game (game/gameroster.h); when the last player leaves (removePlayer, a Blaze or
+      web logout, a new login), the game is removed once its client has disconnected from RakNet, or 10 s
+      on (a Phylum choice), and on its own never while a between-levels countdown could still hand rewards
+      over; the game's thread only posts, the Blaze/HTTP thread removes it. A new mission first removes
+      every game all players have left, and a joinGame of such a game removes it and finds none; these do
+      not wait for a countdown, whose client then cashes out as the game stops
+      (`Server::HandOverBeforeClose`, as at the countdown's end), so a client that crashed at the vote
+      after a win still gets the chain's rewards. The Instance forgets a leaving player on its own thread
+      (`Instance::RemovePlayerOnItsThread`). The RakNet Startup failure is loud behind `GAME_START_CHECK`:
+      the log names the port and any game of ours holding it (or a socket error), the game is removed and
+      finalizeGameCreation gets GAMEMANAGER_ERR_INVALID_GAME_ID. Self-checks
+      `campaign-second-mission-is-a-fresh-game` and eight more, `campaign-login-leaves-the-game-of-a-crashed-client`,
+      `campaign-left-game-in-its-countdown-hands-over-when-removed`,
+      `campaign-logout-leaves-its-game-through-the-blaze-thread` (all proven by mutant runs);
+      tests/gameroster_test.cpp
+- [x] The login rejoin: the client's joinGame at every login asks for GID 1 (its account's
+      current_game_id, which the server always writes as 1) and waits about 11 s for an answer that never
+      comes, as it always has. With `GAME_REMOVE_WHEN_EMPTY` on a new login takes the player out of any game
+      it is still in (a client that crashed or was closed in it), and that game goes. INFERRED: that the
+      client would have rejoined a kept game 1 (no saved log shows that join answered), and that
+      loginPersona never comes while the client plays a live game of the same session
+- [x] Continue never leaves the game (run 2 above); api.game.exitGame stays out of the leave paths
+      because removePlayer always comes first
+- [ ] A [02] from the Spaceship state (a real pre-run Cash Out) still opens the cash-out screen, now with
+      the fresh game's empty block; what the original showed there is unknown
+- [ ] A RakNet connection lost mid-level without a Blaze leave keeps its game (RakNet's timeout is
+      infinite here); only removePlayer, a logout or a new login take a player out
+- [ ] Read, not run (no check opens a socket or runs a served game's thread): the RakNet failure path,
+      the served loop's UpdateClose and HandOverBeforeClose calls, the erase as a game-thread task, the
+      Blaze/web handlers' one-line calls into GameManager::LeaveAllGames, JoinGame and RemovePlayer, and
+      StartGame's sweep
+- [ ] Whether an error reply to the login joinGame would end the client's 11 s wait sooner (untested)
+
+### Progression (track progress, docs/loot.md "Chain progression", docs/campaign.md)
+
+Stage 5's chain_progression item and stage 4's pre-run vote item above, with the play-test item and
+the open ones under them.
+
+### Machines (track machines, docs/level-objects.md)
+
+Stage 2's markerset item and stage 4's destructibles items above. INFERRED on the client's side: that
+it lets a hero click a machine, that it draws the "alive" prefab for the ObjectCreate (0x53a760 ->
+0x9d6910 -> 0x9d1df0 takes any networked noun), and that its debug markerset override (0x9d4580, app
+property 0x99a6aa9) is unset in normal play. The ObjectCreate of a DestructibleOrnament with a combatant
+component but no CombatantData has never reached a client; 1-1 sends 25 at level start (3-2 sends
+175). With the client's roll the director's stream takes four fewer draws in 1-1, so every later
+director draw differs from base5's (they are random per game anyway). A per-run random seed (variety
+per run) needs sim+0x7490's other uses checked first.
+
+### Play test 2 of 2026-11-29 (run 2, `CHAIN_CONTINUE` on) and the main checkout's fixes after it
+
+Run 2: 1-1 finished, the new vote layout and Continue worked on the real client, 1-2 (zelems_3) loaded and
+was played for about 8 minutes, until its last horde arena could not be cleared. The user quit there (no
+Cash Out, so that run's rewards were not handed over). The fixes below were made in the main checkout
+(fix5.patch on base5; tag main5h in work-1128/merged, built as main5h-srv's binary; the installed server
+of 11:32 is main5c, which has the first three) and merged into round 5:
+
+- [x] Objects outside the object tree's +-2500 box were dropped from it, so in 1-2's last arena (y -2800)
+      no shot hit, nothing aggroed by range, and the boss pad, boss spawn and obelisks out there could
+      not work. They stay in the root's list now (`game/octree.cpp`, MODIFIER
+      `objects-past-world-box-are-found`). Six levels reach past the box: zelems_2, zelems_3, zelems_4,
+      tnx173_3, TNX_173, infinity_1. Round 5's machines out there are in the tree too; area queries
+      still skip them (`ObjectManager` filters level scenery after the tree's search).
+- [x] `nLocomotion.MoveToPointWhileFacingTarget(id, x, y, z, target)` was missing from the list that turns
+      a script's x, y, z into a vec3: every strafe ended in a Lua error (156 in that run). MODIFIER
+      `strafe-move-takes-numbers`. Strafing mobs are new to the live game: not play-tested.
+- [x] Shots stopped at corpses until they faded (10 to 15 s). `nPhysics.SetObjectAsCollidable` was an empty
+      stub; the client's shot only finds physics bodies (0xa2f990) and Behavior_Death switches the body off.
+      `Object::IsBodyCollidable`, FLIGHT `corpse-is-passed`, `body-switched-off-is-passed`,
+      `dead-target-is-passed` (docs/projectiles.md). In run 1 about a third of SoulRavagerBasic's shots did
+      no damage, most of them ending at a corpse right in front of the hero.
+- [x] `nThread.MoveTowardObject` (0xa08fd0), `nThread.MoveTowardPoint` (0xa08ea0) and
+      `nLocomotion.DistanceToObstacle` (0xa0a6e0) exist now (docs/sync.md, Charges): ten charge and pounce
+      abilities ended in a Lua error at the call. MODIFIER `move-toward-object-waits-for-reach`,
+      `move-toward-point-waits-for-walk`. Not play-tested.
+- [x] `nGameSimulator.StartCinematic` answers (a traced stand-in; the camera move is not sent), so the eight
+      boss first-aggro scripts run on to hide and show their boss instead of ending in a Lua error.
+- [x] A check run (`--check-scripts`) can be stopped by SIGTERM and Ctrl-C again (`timeout` did nothing).
+- [x] The ability check's stand-in object has RemoveEffect, UseAbility, MirrorBaseAttributes and
+      GetRightDirection, which the real object has: their absence failed abilities here that run in play.
+- [x] A run that is quit after a Continue handed over nothing, not even the levels it won: it keeps them
+      now (`SAVE_PROGRESSION_AT_LEAVE`, stage 5 above; the final review of round 5). The loot is still
+      lost, as at a Game Over.
+- [ ] Play-test 1-2 to its end with these (ranged hits in the last arena, the boss pad, the Acid Shell
+      strafing), then Continue into 1-3.
+- [ ] A held attack request is still cast when its target died while it was held (about 1% of casts in
+      run 1 and 2): a wasted swing at a corpse.
+- [ ] Still failing in the ability check after this round: GetCurrentThreadID (ThinIce),
+      GetQuaternionFromFacingAndPosition (CitadelSpecialThree_LaserZone), StartOverdrive (Overdrive),
+      PickupCrystal, NotifyOptionalInteractibleEvent, and the scripts that never finish there. Also
+      missing: `nGameObject.GetGraphicsScale` (client 0xa01230: the noun's `graphicsScale` times the
+      object's scale; the server's Noun does not read `graphicsScale` yet), which TwinLaser and
+      ScaldronBoss_TwinLaser need, and `nThread.WakeUp`, which ThinIce calls with its thread id.
+      Checked on levels 1-2 to 2-4 (`work-1128/notes5/solo/level_abilities.py`): every ability their
+      enemies and leaders use passes there now, but StealthAttack (1-4's stealther) and
+      ShadowBossDuplicate (1-4's boss), which fail on limits of the check itself (a loop it cannot
+      end, and a modifier its stand-in objects do not carry).
+
+### The merge
+
+Conflicts were all two tracks adding beside each other (config keys at the end of ConfigKey, CMake
+lists, the campaign suite's check list, the key table, the watch list and "Not done" in
+docs/campaign.md, the progression and game-removal paragraphs in docs/loot.md); each kept both sides.
+Where the tracks meet:
+- A left game removed during its between-levels countdown cashes its client out through
+  `Server::CashOut` -> `Instance::HandOverRewards`, so that hand-over carries the chain_progression too.
+- The progress track's "stop and restart recap_server before every new mission" (it was written before
+  the game track's fix) is gone from docs/campaign.md: with `GAME_REMOVE_WHEN_EMPTY` on the next mission
+  in the same server run is a fresh game, whose joining player reads the committed account through
+  `RewardMailbox::View`. With that key off the restart is needed, as before.
+- `Instance::KeepProgressionOfLostRun` walks the players on the game thread, where a leaving player's
+  erase now goes too (`RemovePlayerOnItsThread`).
+- The destructibles are made after every other level object, so the other level objects keep the ids
+  they always had.
+
+The final review found the merge built on base5 while the installed server was already a later build
+of the main checkout: installed as it was, the merge would have brought back the 1-2 octree bug (1-2
+could not be won) and four more fixed bugs. So round 5 was merged onto the main checkout's state at
+12:12 (base5 plus fix5.patch: tag main5h, its 16 files cmp-identical to the main checkout). Git merged
+it without conflicts; object.h keeps both round 5's `mLevelScenery` and the main checkout's
+`mBodyCollidable`. Where they meet: the octree now keeps objects past its box, so 1-2's machines out
+there are in the tree, and `ObjectManager`'s area queries still drop level scenery after the tree's
+search; a shot's sweep (`ObjectManager::SweepObjects`, now with `IsBodyCollidable`) takes creatures
+only, through that same area query, so a machine still stops no shot. The same review's minor findings: a quit after a
+Continue lost the levels won (fixed, `SAVE_PROGRESSION_AT_LEAVE` above), docs/campaign.md still called
+the client-layout vote and Continue untried (run 2 ran both), and the checklist below had its log lines
+out of order.
+
+Checks of the merged HEAD before the final review (binary sha256 1550fa2e..., on base5): recap_tests 681 of 681 (660 + 6 + 8 + 7; also
+with DARKSPORE_DATA and DARKSPORE_ACCOUNT_COPY set). Self-check merged5-srv (AI off): exit 0, 788
+verdicts, 0 changed against main4c-srv (the installed build's run) and 22 new, all good (the game
+track's 12, progress's 6, machines' 4); 0 changed against each track's own final run; combat PASS 349,
+IDLE 58, FAIL 69 as before; FirstAggro_Roar33 PASS; thorns-hits-melee-attacker-back and
+wreath-orbs-strike-and-end wrong as known; boss-arena-spawns-captain and
+boss-defeat-return-to-ship-completes-the-level good, so 1-1 still finishes. PHYLUM_CHECK_SUITE=campaign
+with DARKSPORE_ACCOUNT_COPY (merged5-camp): 49 verdicts, 0 changed against main4c-camp and the three
+tracks' final campaign runs, 21 new, all good; account-copy-save-changes-only-the-reward good with
+accountChanged=[chain_progression,dna], parts 2408->2409, chain_progression 0->1;
+campaign-continue-with-ai-mobs skipped with AI off, as before. Their detail text differs from the
+tracks' runs only in game ids, timings, the random next seed and the chain moves' object counts (the
+machines track's, with its destructibles). A left game stopped in its countdown hands over with
+`chain_progression=1` and commits it (merged5-camp's script-report.txt). PHYLUM_CHECK_SUITE=levels
+(merged5-levels): 28 of 28, 0 changed against merged4-srv3levels and both tracks' runs, the same
+destructiblesMade on every level. Nothing was written under the install's Server/data.
+
+Checks after the final review (round 5 on main5h with `SAVE_PROGRESSION_AT_LEAVE`; binary sha256
+e6f752a8...): recap_tests 681 of 681, also with DARKSPORE_DATA and DARKSPORE_ACCOUNT_COPY. Self-check
+merged5-final-srv (AI off): exit 0, 796 verdicts; against main5h-srv (the main checkout's own run) 0
+changed and 23 new, all good (round 5's 22 and `campaign-quit-after-continue-keeps-won-progression`);
+combat PASS 385, IDLE 62, FAIL 29, as main5h's. Against main4c-srv 40 changed, all FAIL -> PASS (36) or
+FAIL -> IDLE (4), the same 40 as main4c-srv -> main5h-srv (the main checkout's charge, StartCinematic
+and stand-in fixes), and 30 new (those 23 and the main checkout's 7: `objects-past-world-box-are-found`,
+`strafe-move-takes-numbers`, `move-toward-object-waits-for-reach`, `move-toward-point-waits-for-walk`,
+FLIGHT `corpse-is-passed`, `body-switched-off-is-passed`, `dead-target-is-passed`). Against main5c-srv
+(the installed build's run) no verdict is lost: the 5 the review saw go missing are good, the 40 combat
+changes are the same FAIL -> PASS or IDLE, and 25 are new. FirstAggro_Roar33
+PASS; thorns-hits-melee-attacker-back and wreath-orbs-strike-and-end wrong as known;
+boss-arena-spawns-captain and boss-defeat-return-to-ship-completes-the-level good. Campaign suite with
+DARKSPORE_ACCOUNT_COPY (merged5-final-camp): 50 verdicts, 0 changed against merged5-camp and
+main5h-campaign, the new check good; account-copy-save-changes-only-the-reward good as before
+(chain_progression 0->1, parts 2408->2409). Levels suite (merged5-final-levels): 28 of 28, 0 changed
+against main5h-levels and merged5-levels, the same destructiblesMade on every level. The new check
+reads wrong with the leave's call removed and, with the at-the-vote guard removed, it and three game
+checks read wrong (a doubled grant): merged5-mut2-camp, merged5-mut3-camp. Nothing was written under
+the install's Server/data.
+
+### Play test after round 5
+
+Copy storage/user/a@a.xml outside storage/ by hand first. With the installed config.xml
+(`CHAIN_CONTINUE` and `AI_MOBS` true):
+1. At 1-1's start the log has `Director: markerset ... (client roll ...)` lines and `Level:
+   destructibles made=25 failed=0 missingNouns=0`. A crash, freeze or error popup right after the level
+   loads: `LEVEL_DESTRUCTIBLES` false.
+2. The plate about 12.7 m east of the boss pad at (184, 559) has a tall glowing machine (only
+   Smart_Objects_2 has that plate), and so has the design plate 13.6 m east of the pad at (556, -38). An
+   empty plate or a machine with no plate: `MARKERSET_CLIENT_ROLL` false.
+3. Click a machine up close: the hero swings and nothing happens; from far away: the hero walks there and
+   swings; a ranged hero's shots pass through; a full health bar that never drops is expected; heroes
+   walk through it. The next attack on a mob works normally.
+4. 1-1's first horde (Ai_Horde_1, in every run now): its doors and waves, and 1-1 still finishes (boss
+   arena, RETURN TO SHIP, the vote). Stuck: `DIRECTOR_FORCE_MARKERSETS` = `zelems_1_Ai_Horde_4.Markerset`.
+5. Cash Out at the vote after the won 1-1 (not Continue). The log then has, in this order (the client
+   sends [02], [04], removePlayer, exitGame, then disconnects): `LOOT hand-over player=0 ...
+   chain_progression=1`; `GameManager: game 1 has no player (its last player left); it goes once its
+   client disconnects`; `LOOT commit at exitGame: ... chain_progression=1`; `GameManager: game 1 is done
+   (...)`; `GameManager: game 1 removed (...)`. One hand-over and one commit, and no `LOOT progression
+   kept after a leave` line; a@a.xml then holds `<chain_progression>1</chain_progression>`.
+6. Without restarting the server, the MapRoom offers 1-2. Pick it: no `RakNet: Startup failed` line; the
+   vote before it shows 1-2's own enemies and no VO, with no MISSION COMPLETE and no forced Cash Out;
+   zelems_3 (Gnarled Plateau) loads; its boss fight is led by ZelemSpecialOne_Captain. Its 39 machines
+   show only that destructibles are made (1-2 has no plates to check the roll against).
+7. 1-2's last horde arena and its boss (y about -2800, past the old object-tree box): ranged hits land,
+   enemies aggro, the horde's spawners are found (`HORDE start ... spawners=` above 0 in script-live.txt),
+   and no `Object outside of root region` line is in the log. Mobs that strafe (the Acid Shell) move
+   instead of standing still, with no MoveToPointWhileFacingTarget Lua error. A won 1-2 (with
+   `CHAIN_CONTINUE` off) still has a vote titled "DARKSPORE THREAT 1-1" with an odd star level (base4's
+   after-win values, not fixed this round): judge it by `LOOT hand-over ... chain_progression=2` and the
+   account file.
+8. At every login the client waits about 11 s on its joinGame, as it always has: not a hang.
+9. A 1-1 replay then starts with 5 abilities unlocked, and the halfway zone and the boss unlock nothing
+   more. The pre-1-1 ship VO (reinfect_zelems) is gone only on the first 1-1 played on this build; once
+   1-1 is won the client plays no VO at either 1-1 vote, whatever the keys.
+10. If the client crashes at the vote after a win and you log in again: `game N goes before its vote
+    countdown ended; client 0 cashes out now`, then one LOOT hand-over.
+11. With `CHAIN_CONTINUE` on (the installed config.xml): Cash Out after 1-1 first (item 5), so the
+    progression is saved whatever comes next. Then a Continue from a won level and a quit in the next one
+    from the menu: at the removePlayer `LOOT progression kept after a leave player=0 chain_progression=N`
+    (N the highest level won), then `LOOT commit at logout: grants=1 ... chain_progression=N` (or `at
+    logout (blaze)`); a@a.xml holds N and the MapRoom offers the level after it. The run's DNA and items
+    are lost, as at a Game Over. A quit at the vote after a win without its Cash Out still loses
+    that level, unless the countdown's Cash Out comes as the game goes.
+
+### Play test of 2026-11-30 (the round-5 build installed) and the fixes after it
+
+Played: 1-1 (679 s), Continue, 1-2 (zelems_3, 749 s, its last arena and boss finished), Continue, 1-3
+(nocturna_4) started, then quit. No Lua error in the run. The trace and the server log are in
+`backups/play-1130` (outside the repo). Confirmed working on the real client: the machines stand by the
+plates, 1-2's last arena, Continue twice with no server restart, the horde warning.
+
+Reported, with what the trace shows:
+- [x] "Squad abilities are probably unlocked too early." 1-1's unlock zone ran its job three times in
+      ten seconds (`UNLOCK 3->4`, `4->5`, `5->9`): each hero swap inside the zone is a new object
+      entering. A started job now spends its once-only zone (docs/director.md "Once only"; self-check
+      `unlock-zone-fires-once-only`, was `unlock-zone-fires-again-on-reentry`).
+- [x] "Projectiles of some units in level two go slow and then stop and I don't see when they hit me."
+      ZelemBasicRangedHoming's shot is stop-and-go in the client (homingDelay is a period: fly, hang,
+      aim again); the server flew it straight. `homingflight.h` now flies it as the client does
+      (docs/projectiles.md; doctests `homingflight_test.cpp`). Watch in play: the hit should land when
+      the shot reaches the hero.
+- [x] "I can unlock the pylons from far away." The touches came from 10 and 15 m and were cast at once.
+      A touch from out of the obelisk ability's range (1 to 1.5 m, plus 1 m slack) now waits until the
+      server's walk of the hero is there, 2.8 s at most (`Server::HoldInteraction`, `INTERACT_REACH`
+      false is the old behaviour). INFERRED: the native reply for a touch out of range was not found.
+      Watch in play: `ACTION held ... cause=reach`, then `INTERACT` when the hero arrives; if an obelisk
+      can no longer be used, set `INTERACT_REACH` false.
+- [x] "It lags when I click the machines." The server answered the swing or shot at once and it hit
+      nothing; nothing slow shows in the trace. The machines now break (`LEVEL_BREAKABLES`,
+      docs/level-objects.md "Breaking them"): health, hits by clicks, shots and untyped script queries,
+      the death ability's explosion and chain, the broken prefab, the DNA, the Stabilizers' slow aura
+      and the DestroyAllDestructables objective. Not play-tested: what the client shows at a break is
+      not known, and nothing drives the objective in a check.
+- [ ] "Sometimes the character bugs out when attacking." Not identified. In the trace 184 of 991
+      attack requests were answered `reply=2 cause=held dropped` (a newer request took a held one's
+      place); whether that type 2 resets the swing on screen is not known. Ask what it looks like.
+- [x] "On level 2 some units don't die properly": "they die and just get stuck instead of playing the
+      death animation", "the weird white spider in 1-2" (user, 2026-11-30). Every death sent its death
+      state, so the server skipped nothing. Cause found in the client's own state tables
+      (Creatures.package type 0x00339479, text): zlm_minn_sp_3_death_melee and _crit, the death of
+      ZelemBasicRangedHoming and ZelemBasicMelee, have no `shouldInterruptOthers`, as 16 other deaths
+      (the rest of the Zelem spacetime family's and every generic critical death but the melee one), so
+      the client's state player (0x4d8e70) does not start them over another animation. Their attacks
+      (zlm_minn_sp_05_attack, zlm_minn_sp_3_attack, 1.1 to 1.2 s) do interrupt. A spider killed during its
+      attack animation kept standing. Fixed 2026-12-01: such a death is sent again every 300 ms for 2.1 s
+      (`DEATH_ANIMATION_RESEND`, game/animstates.h, docs/sync.md "Deaths that cannot interrupt"); the
+      table comes from `scripts/animstate_extract.py`, which install.sh runs. INFERRED: that the dropped
+      request is the freeze seen (it fits "sometimes" and the monster; not seen on screen), and that the
+      native server did something of the kind. Watch in play: a spider killed mid-attack falls within
+      about a second; `ANIM ... repeats=` on its death line is the resend. Older leads, not followed: 21
+      VerdanthBasicPlunge mobs cast their FirstAggro drop-in two or three times, and 72 died with that
+      cast still counted as running.
+- [ ] "Should I have just one unlocked catalyst slot?" The slots are an account upgrade bought with DNA
+      (unlock_catalysts); this account has 1, and the server's purchase code goes to 4 at the first
+      upgrade, so 3 was probably the intended start (docs/loot.md "The catalyst gate"). Not changed.
+
+Checked at the end of the night of 2026-11-30 (build 08c977ed: the three fixes, breakable machines with
+their slow aura and objective, overdrive, the catalyst gate): recap_tests 689/689; self-check
+`work-1128/main13-srv` 807 verdicts, against main6-srv only FirstAggro_Roar33 changed (it flips at random),
+Overdrive went FAIL -> PASS and 13 checks are new and good; campaign suite 50 with AI off and with AI on,
+levels suite 28 (`work-1128/main11-*`, run before the last check-only change), none changed, no Lua error.
+Nothing of it is installed, play-tested or committed.
+
+Checked on 2026-12-01 (build dd96ef23: the above plus the death resend, nPlayer.PickupCrystal and the
+machine objective's count): recap_tests 692/692; self-check `work-1128/main16-srv` 808 verdicts, against
+main13-srv one new good and PickUpCrystal FAIL -> IDLE; campaign suite 50 with AI off and with AI on, levels
+suite 28 (`work-1128/main16-*`), none changed against main6, no Lua error. Not installed. At the install,
+`scripts/animstate_extract.py` must run (install.sh does it) or the death resend stays off.
+
+### The levels after 1-1 (2026-12-01, the user's "check structures and the hordes with the cage for levels after 1-1")
+
+- [x] Hordes: every level's horde markersets use 1-1's callbacks and its door noun (the cage), but the fixed
+      variant seed made 11 of the 23 levels after 1-1 draw their empty horde variant on every run (1-2, 1-3,
+      2-3, 3-3, 3-4, 4-1, 4-2, 4-4, 5-2, 5-3, 6-3). `HORDE_EVERY_LEVEL` sends each level the first of its
+      `<level>_ai_<n>.Markerset` seeds whose roll draws a horde; 1-1 keeps its seed and every pick
+      (docs/level-objects.md "Every level has its horde"). The levels suite runs every level's horde end to end
+      (`campaign-level-NN-<level>-horde-runs`).
+- [x] Structures: about 15 breakable kinds besides 1-1's machines; the levels suite breaks one of each in every
+      level (`-structures-break`): each runs its death ability with no script error.
+- [x] Tunnels (1-3 and six later levels): the client's `TunnelTeleporter_OnEnter` does nothing in client mode,
+      so tunnels did nothing. `LEVEL_TUNNELS` runs the game's TunnelTeleporterModifier from the tunnel's
+      trigger; the levels suite walks every tunnel (`-tunnels-work`, 32 tunnels).
+- [x] Two functions horde creatures' scripts call: `nGameObject.IsSameSpecies` (0xa03d10) and
+      `GetAssetNameWithType` (0xa080d0); self-check `is-same-species-compares-nouns`.
+- [ ] Not made: Nocturna's roots (no combatant, TreeRootPassive and the tree death events not run) and the
+      type-0 hazards (Cryos ice cracks, Citadel vents and plasma pools, whose passives no object runs).
+- [ ] Past 6-4 the `_2`/`_3` enemy nouns are not in the server data by name: they spawn with no health
+      (18-4's horde always, 12-4's when rolled). Needs the hash-named tier files read.
+- [ ] Engine functions the game's scripts call that the server lacks, found by a static scan of every server
+      script (`work-1128/notes6/hordes/unbound-for-later.txt`, 37 after leaving out client drawing and test
+      scripts). Next on the user's path: 1-4's Shadow boss (`nGameObject.MarkNotWorthXP`,
+      `nMathUtil.DistanceToLine`, `ClosestPointOnLine`). Others: `nGameObject.CompareIDs` (Scaldron copter),
+      `IsChanneling` (Citadel silence), `SetGravityForce`, `Set/ResetOverrideMoveAnimationState` (pulls),
+      `SetOverlayAnimationState` (hit reacts), `nObjectManager.GetObjectsOfType` (Scaldron boss),
+      `nGameDirector.ActivateLieutenantSpawn` (enemy portals), hero passives (`nTuning.CriticalRatingPerCritPercent`,
+      `nPlayer.GetHealthOfCreatureAtDeckIndex`).
+
+Checked on 2026-12-01 (build 59420008: the above): recap_tests 695/695 (the seed per level against the
+client's assets); self-check `work-1128/main21-srv` 809 verdicts, against main16-srv none changed and
+is-same-species-compares-nouns new and good; campaign suite 50 with AI off and with AI on (`main21-campaign*`),
+none changed, no Lua error; levels suite `work-1128/main20-levels` (build cadf0c50, the same but for the Continue
+checks' seed test) 90 verdicts, 89 good: every level starts, every horde runs from 1-1 to 12-4, every structure kind
+breaks, all 32 tunnels work; 18-4's horde is wrong (its tier-3 creatures, above). Not installed, play-tested or
+committed.
+
 ## Server health
 
 Bugs and gaps noticed along the way that belong to no stage. Pick them up between stages.
@@ -1045,6 +1897,9 @@ Bugs and gaps noticed along the way that belong to no stage. Pick them up betwee
 - [ ] Run the data repair (`phase_gambits.py`, `serverdata_fix.py`) after the server's first extraction by itself,
       not only from `install.sh`, and give `serverdata_fix.py` tests
 - [ ] Linux: fullscreen crashes under XWayland and gamescope freezes the intro, so only windowed works
+- [x] A second mission in one server run joined the first mission's still-running game, and a game's
+      failed RakNet Startup was silent (play test of 2026-11-29): fixed in round 5 behind
+      `GAME_REMOVE_WHEN_EMPTY` and `GAME_START_CHECK` ("Round 5 of 2026-11-29" above, "Games that end")
 
 ## Risks
 

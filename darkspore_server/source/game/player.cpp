@@ -2,6 +2,8 @@
 // Include
 #include "player.h"
 
+#include <algorithm>
+
 #include "abilityunlocks.h"
 #include "config.h"
 #include "instance.h"
@@ -21,7 +23,8 @@ namespace Game {
 		mPlayerIndex = playerIndex;
 		mDataBits.set(PlayerDataBits::PlayerIndex);
 
-		mChainProgression = user->get_account().chainProgression;
+		// Read under the reward mailbox's mutex: the HTTP thread's commit raises it (SAVE_PROGRESSION).
+		mChainProgression = user->get_rewards().View(user->get_account()).chainProgression;
 		mDataBits.set(PlayerDataBits::ChainProgression);
 
 		// Some data bits to clear out data from previous missions. Heroes need none: each new
@@ -145,6 +148,13 @@ namespace Game {
 		return mDataBits.test(PlayerDataBits::LockAbilityMin);
 	}
 
+	void Player::EndLevel() {
+		for (auto& object : mCharacterObjects) {
+			object.reset();
+		}
+		mStatus = 0;
+	}
+
 	bool Player::HasBeatenLevel(uint32_t levelIndex) const {
 		return AbilityUnlocks::HasBeaten(mChainProgression, levelIndex);
 	}
@@ -157,6 +167,95 @@ namespace Game {
 
 	bool Player::IsOverdriveCharged() const {
 		return mbIsCharged;
+	}
+
+	void Player::SyncOverdrive() {
+		bool changed = false;
+		if (mEnergyPoints != mOverdrive.energy) {
+			mEnergyPoints = mOverdrive.energy;
+			mDataBits.set(PlayerDataBits::EnergyPoints);
+			changed = true;
+		}
+		if (mbIsCharged != mOverdrive.active) {
+			mbIsCharged = mOverdrive.active;
+			mDataBits.set(PlayerDataBits::IsCharged);
+			changed = true;
+		}
+		if (mbLockedOverdrive != mOverdrive.locked) {
+			mbLockedOverdrive = mOverdrive.locked;
+			mDataBits.set(PlayerDataBits::LockOverdrive);
+			changed = true;
+		}
+		if (changed) {
+			SetUpdateBits(PlayerUpdateBits::PlayerBits);
+		}
+	}
+
+	void Player::ResetOverdrive() {
+		mOverdrive = OverdriveMeter {};
+		if (Config::GetBool(ConfigKey::CONFIG_OVERDRIVE)) {
+			mOverdrive.locked = OverdriveMeter::LockedAtStart(mChainProgression, Config::GetBool(ConfigKey::CONFIG_ABILITY_UNLOCKS),
+				Config::GetBool(ConfigKey::CONFIG_OVERDRIVE_UNLOCKED));
+		} else {
+			// As before overdrive was built: an empty, unlocked meter that nothing moves.
+			mOverdrive.energy = 0.f;
+		}
+		SyncOverdrive();
+		// The first update carries all three, whatever they were.
+		mDataBits.set(PlayerDataBits::EnergyPoints);
+		mDataBits.set(PlayerDataBits::IsCharged);
+		mDataBits.set(PlayerDataBits::LockOverdrive);
+		SetUpdateBits(PlayerUpdateBits::PlayerBits);
+	}
+
+	void Player::UnlockOverdrive() {
+		if (!Config::GetBool(ConfigKey::CONFIG_OVERDRIVE)) {
+			return;
+		}
+		// A running overdrive is left to run out (the client's native only writes the lock and the meter).
+		if (mOverdrive.active) {
+			mOverdrive.locked = false;
+		} else {
+			mOverdrive.Unlock();
+		}
+		SyncOverdrive();
+	}
+
+	bool Player::CanUseOverdrive() const {
+		return Config::GetBool(ConfigKey::CONFIG_OVERDRIVE) && mOverdrive.CanUse();
+	}
+
+	bool Player::AddOverdriveKill(float buildup) {
+		if (!Config::GetBool(ConfigKey::CONFIG_OVERDRIVE) || !mOverdrive.OnKill(buildup)) {
+			return false;
+		}
+		SyncOverdrive();
+		return true;
+	}
+
+	bool Player::StartOverdrive() {
+		if (!Config::GetBool(ConfigKey::CONFIG_OVERDRIVE) || !mOverdrive.Start()) {
+			return false;
+		}
+		SyncOverdrive();
+		return true;
+	}
+
+	bool Player::TickOverdrive(float seconds, float duration) {
+		if (!mOverdrive.active) {
+			return false;
+		}
+		const bool ended = mOverdrive.Tick(seconds, duration);
+		SyncOverdrive();
+		return ended;
+	}
+
+	bool Player::EndOverdrive() {
+		if (!mOverdrive.End()) {
+			return false;
+		}
+		SyncOverdrive();
+		return true;
 	}
 
 	void Player::SetCameraLocked(bool locked) {
@@ -175,10 +274,13 @@ namespace Game {
 		mPlayerOnlineId = mUser->get_id();
 		mLockCamera = false;
 		ResetAbilityUnlocks(); // abilities usable on the HUD, squad abilities included
+		ResetOverdrive();
+		ResetCrystalLock();
 		mLockedDeckIndexMin = 0xFF; // num creatures shown in squad
-		// mbIsCharged = true;
 
-		const auto& accountData = mUser->get_account();
+		// The committed level, DNA and XP, read under the reward mailbox's mutex (the HTTP thread's commit
+		// writes them).
+		const auto accountData = mUser->get_rewards().View(mUser->get_account());
 		mAvatarLevel = XpTable::NormaliseLevel(accountData.level);
 		mDNA = accountData.dna;
 
@@ -344,8 +446,27 @@ namespace Game {
 		SetUpdateBits(PlayerUpdateBits::CharacterBits << index);
 	}
 
+	void Player::ResetCrystalLock() {
+		// 1-3 (chain level 3) is where the tutorial unlocks them.
+		constexpr uint32_t unlockLevelIndex = 3;
+		const bool gate = Config::GetBool(ConfigKey::CONFIG_CATALYST_GATE);
+		mbLockedCrystals = gate && Config::GetBool(ConfigKey::CONFIG_ABILITY_UNLOCKS) && mChainProgression < unlockLevelIndex;
+		// The account's slots, read under the reward mailbox's mutex as the level and DNA are.
+		mCatalystSlots = gate ? std::clamp<uint32_t>(mUser->get_rewards().View(mUser->get_account()).unlockCatalysts, 1, 9) : 9;
+		mDataBits.set(PlayerDataBits::LockCrystals);
+		SetUpdateBits(PlayerUpdateBits::PlayerBits);
+	}
+
+	void Player::UnlockCrystals() {
+		if (mbLockedCrystals) {
+			mbLockedCrystals = false;
+			mDataBits.set(PlayerDataBits::LockCrystals);
+			SetUpdateBits(PlayerUpdateBits::PlayerBits);
+		}
+	}
+
 	uint32_t Player::GetOpenCatalystSlot() const {
-		for (uint32_t i = 0; i < mCatalysts.size(); ++i) {
+		for (uint32_t i = 0; i < std::min<uint32_t>(mCatalystSlots, static_cast<uint32_t>(mCatalysts.size())); ++i) {
 			if (mCatalysts[i].GetNounId() == 0) {
 				return i;
 			}

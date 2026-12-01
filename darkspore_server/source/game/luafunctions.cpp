@@ -4,6 +4,8 @@
 #include "deathrules.h"
 
 #include "instance.h"
+#include "config.h"
+#include "herowalker.h"
 #include "behaviorrunner.h"
 #include "objectmanager.h"
 #include "castpayment.h"
@@ -322,7 +324,7 @@ namespace LuaFunction {
 			types.push_back(static_cast<Game::NounType>(entry.second.as<uint32_t>()));
 		}
 
-		auto objects = game.GetObjectManager().GetObjectsInRadius(Game::BoundingSphere(position, radius), types);
+		auto objects = game.GetObjectManager().GetObjectsInRadius(Game::BoundingSphere(position, radius), types, true);
 		auto objectCount = static_cast<int>(objects.size());
 
 		auto result = sol::state_view(L).create_table(objectCount, 0);
@@ -380,7 +382,7 @@ namespace LuaFunction {
 			types.push_back(static_cast<Game::NounType>(entry.second.as<uint32_t>()));
 		}
 
-		auto objects = game.GetObjectManager().GetObjectsInRadius(Game::BoundingSphere(position, radius), types);
+		auto objects = game.GetObjectManager().GetObjectsInRadius(Game::BoundingSphere(position, radius), types, true);
 		auto objectCount = static_cast<int>(objects.size());
 		std::sort(objects.begin(), objects.end(), [&position](const auto& lhs, const auto& rhs) {
 			return glm::distance(position, lhs->GetPosition()) < glm::distance(position, rhs->GetPosition());
@@ -524,9 +526,30 @@ namespace LuaFunction {
 			// The client takes both ends on the ground (GetGroundPosition 0xa0aff0, and its jump 0xa15240
 			// snaps to it), so a jump goes across the ground. The server has no ground, and a knockback
 			// from a caster standing higher pointed down and threw the creature under the floor.
-			const glm::vec3 across(direction.x, direction.y, 0.f);
+			glm::vec3 across(direction.x, direction.y, 0.f);
 			const glm::vec3 facing = faceX ? glm::vec3(*faceX, faceY.value_or(0.f), faceZ.value_or(0.f)) : across;
 			const auto& locomotion = object->GetLocomotionData();
+			// From where a walking hero is now (Jump catches the walk up too, after this): else the arc, built
+			// from the newer spot, missed the landing found on the mesh by up to a tick's walk.
+			locomotion->CatchUpWalk();
+			// HJUMP: how far that spot is from the hero's last stamp (the client flies its hero to a landing
+			// built from it, absolute in ObjectJump).
+			game.GetHeroWalker().TraceJumpStart(object, "jump", object->GetPosition());
+			// A hero's lands on the mesh (HERO_MESH_MOVES, 0xa15240): the distance to where it comes down, and
+			// no jump when no mesh is found along the way (0xa15240 returns false, no ObjectJump).
+			if (const float along = glm::length(across); along > 0.0001f && distance > 0) {
+				const auto target = object->GetPosition() + across / along * distance;
+				const auto landed = game.GetHeroWalker().LandJump(object, target);
+				if (!landed) {
+					return false;
+				}
+				// Toward the spot on the mesh, which may lie a little to the side of the line.
+				const glm::vec3 toLanding(landed->x - object->GetPosition().x, landed->y - object->GetPosition().y, 0.f);
+				distance = glm::length(toLanding);
+				if (distance > 0.0001f) {
+					across = toLanding / distance;
+				}
+			}
 			const auto* arc = locomotion->Jump(across, distance, speed, facing,
 				minHeight.value_or(0.f), maxHeight.value_or(0.f), rangeToHitMaxHeight.value_or(0.f), true);
 			if (!arc) {
@@ -546,7 +569,15 @@ namespace LuaFunction {
 				return false;
 			}
 
-			const auto* arc = object->GetLocomotionData()->SlideToPoint(position, speed);
+			// A hero's lands on the mesh (HERO_MESH_MOVES, 0xa15240), searched back toward where a walking
+			// hero is now; none found, no slide.
+			object->GetLocomotionData()->CatchUpWalk();
+			game.GetHeroWalker().TraceJumpStart(object, "slide", object->GetPosition());
+			const auto landed = game.GetHeroWalker().LandJump(object, position);
+			if (!landed) {
+				return false;
+			}
+			const auto* arc = object->GetLocomotionData()->SlideToPoint(*landed, speed);
 			if (!arc) {
 				return false;
 			}
@@ -630,8 +661,11 @@ namespace LuaFunction {
 					}
 
 					// Over (arrived, stopped, ended at the mesh's height on a slope), or held and still to go.
+					// A hero's own walk in its place (a player's move replaced the scripted one, HERO_WALK) is over
+					// too: before HERO_WALK that move was an untracked walk of no length, and the script went on at
+					// once. INFERRED: what the native server's script saw there.
 					const auto& locomotion = object->GetLocomotionData();
-					if (!locomotion || !locomotion->IsWalking()) {
+					if (!locomotion || !locomotion->IsWalking() || locomotion->IsPlayerWalk()) {
 						return true;
 					}
 					return glm::distance(object->GetPosition(), position) < object->GetFootprintRadius() + distance;
@@ -669,6 +703,130 @@ namespace LuaFunction {
 				game.MoveObject(object, *locomotion);
 				RaiseStartedNewAction(game, object);
 			}
+		}
+
+		// nThread.MoveTowardPoint(agent, x, y, z, [distance]) (client 0xa08ea0): the plain walk to the point
+		// (setter 0xa147d0, MoveToPointExact's), then the thread sleeps until the walk is over or the agent's
+		// centre is closer to the point than its footprint plus the distance, in 3D (wake test 0xa08740: the
+		// same test as MoveToPointWithinRange's). Only ability_nomadspacetimeagent_blink calls it.
+		auto MoveTowardPoint(sol::this_state L, sol::object objectValue, glm::vec3 position, sol::optional<float> distanceValue) {
+			auto& game = LuaGetGame(L);
+			auto& lua = game.GetLua();
+
+			auto thread = lua.GetThread(L);
+			if (!thread) {
+				return;
+			}
+
+			auto& objectManager = game.GetObjectManager();
+			auto object = LuaGetObject(objectManager, objectValue);
+			if (object && object->HasLocomotionData() && AcceptScriptPosition(L, game, "MoveTowardPoint", object, position)) {
+				const float distance = distanceValue.value_or(0.f);
+				const auto& locomotion = object->GetLocomotionData();
+				locomotion->SetGoalPosition(position);
+				game.MoveObject(object, *locomotion);
+
+				thread->set_resume_condition([&objectManager, objectId = object->GetId(), position, distance](lua_State* L, sol::variadic_results& results) {
+					auto object = objectManager.Get(objectId);
+					if (!object) {
+						return true;
+					}
+					// As MoveToPointWithinRange: over, or a hero's own walk took its place.
+					const auto& locomotion = object->GetLocomotionData();
+					if (!locomotion || !locomotion->IsWalking() || locomotion->IsPlayerWalk()) {
+						return true;
+					}
+					return glm::distance(object->GetPosition(), position) < object->GetFootprintRadius() + distance;
+				});
+			}
+
+			lua.YieldThread(thread);
+		}
+
+		// nThread.MoveTowardObject(agent, target, distance, face, flag, timeout, flag800, stuck) (client
+		// 0xa08fd0). It sets the walk at the target through the setter MoveToObject uses (0xa149c0, which
+		// adds both footprints to the distance; its two flags are goal flags 0x040 and 0x080), adds goal
+		// flag 0x800 when asked, sends the move, and the thread sleeps until its wake test (0xa08830) says:
+		//   false: the agent or the target is gone, the target is dead (0x9e3aa0), or the timeout, when it
+		//          is above 0, ran out;
+		//   true:  the agent's centre is within both footprints plus the distance of the target's, in 3D
+		//          (0xa15170), and with `face` it also faces the target (dot above 0.99), or the client's
+		//          mover says it is done (+0x1a8).
+		// Here the walk being over stands for that mover flag, and then the answer is whether the agent
+		// is within reach (INFERRED: the flag's meaning; a walk cut short by a closed door would otherwise
+		// wait for good). A hero's own walk in its place ends the wait too, as in MoveToPointWithinRange.
+		// Not modelled: `stuck` (the client gives up after two steps without speed, only when asked; no
+		// shipped script asks), the thread losing its agent (0x9ffae0), and 0x9e4970, which forces `flag`
+		// on for some agents.
+		// Charges and pounces wait on it: ability_swipe, ability_nomadspecialone_charge,
+		// ability_verdanthbasicpicky_charge, ability_nocturnaspecialhaunt_lockdown, the two boss charges,
+		// ability_pickupweapon, ability_circle_target, ability_followowner. Before it existed each of
+		// them ended in a Lua error at this call.
+		auto MoveTowardObject(sol::this_state L, sol::object objectValue, sol::object targetValue, float distance, bool face, bool flag,
+			float timeout, bool flag800, bool stuck) {
+			// The walk ends right at the reach, so a little past it still counts (Pursuit::insideReach).
+			constexpr float reachSlack = 0.05f;
+			constexpr float facingDot = 0.99f;
+
+			auto& game = LuaGetGame(L);
+			auto& lua = game.GetLua();
+
+			auto thread = lua.GetThread(L);
+			if (!thread) {
+				return;
+			}
+
+			auto& objectManager = game.GetObjectManager();
+			auto object = LuaGetObject(objectManager, objectValue);
+			auto target = LuaGetObject(objectManager, targetValue);
+			const bool started = object && target && object->HasLocomotionData();
+			if (started) {
+				const auto& locomotion = object->GetLocomotionData();
+				locomotion->SetGoalObject(target, distance + object->GetFootprintRadius() + target->GetFootprintRadius(), face, flag);
+				if (flag800) {
+					locomotion->SetGoalFlags(locomotion->GetGoalFlags() | 0x800);
+				}
+				game.MoveObject(object, *locomotion);
+				RaiseStartedNewAction(game, object);
+			}
+
+			thread->set_resume_condition([&game, &objectManager, started, objectId = object ? object->GetId() : 0u,
+				targetId = target ? target->GetId() : 0u, distance, face, timeout, startedAt = game.GetTime()](lua_State* L, sol::variadic_results& results) {
+				const auto done = [&](bool reached) {
+					results.push_back({ L, sol::in_place, reached });
+					return true;
+				};
+				if (!started) {
+					return done(false);
+				}
+				auto object = objectManager.Get(objectId);
+				auto target = objectManager.Get(targetId);
+				if (!object || !target || (target->HasCombatantData() && target->GetHealth() <= 0)) {
+					return done(false);
+				}
+				if (timeout > 0.f && static_cast<float>(game.GetTime() - startedAt) >= timeout * 1000.f) {
+					return done(false);
+				}
+
+				const auto toTarget = target->GetPosition() - object->GetPosition();
+				const float reach = distance + object->GetFootprintRadius() + target->GetFootprintRadius();
+				const bool within = glm::length(toTarget) <= reach + reachSlack;
+				const auto& locomotion = object->GetLocomotionData();
+				if (!locomotion || !locomotion->IsWalking() || locomotion->IsPlayerWalk()) {
+					return done(within);
+				}
+				if (!within) {
+					return false;
+				}
+				if (!face) {
+					return done(true);
+				}
+				const auto ahead = object->GetOrientation() * glm::vec3(0.f, 1.f, 0.f);
+				const float length = glm::length(toTarget);
+				return length <= 0.0001f || glm::dot(ahead, toTarget / length) > facingDot ? done(true) : false;
+			});
+
+			lua.YieldThread(thread);
 		}
 
 		auto FollowAsPet(sol::this_state L, sol::object objectValue, sol::object targetValue, sol::optional<float> distance) {
@@ -1078,7 +1236,7 @@ namespace LuaFunction {
 			if (object->GetLastAnimationState() == state) {
 				return;
 			}
-			game.SendAnimationState(object, state);
+			game.SendDeathAnimation(object, state);
 		}
 
 		// Plays the noun's animation of that type when it has one, and gives its duration (0 if none).
@@ -1370,7 +1528,10 @@ namespace LuaFunction {
 			const auto& objectManager = game.GetObjectManager();
 
 			auto object = LuaGetObject(objectManager, objectValue);
-			if (object) {
+			// The level's scenery cannot be hit (LEVEL_DESTRUCTIBLES): a script that names a machine a hero
+			// clicked gets no hit, and the client no damage number over it. A breakable one can
+			// (LEVEL_BREAKABLES).
+			if (object && (!object->IsLevelScenery() || object->IsBreakable())) {
 				auto attacker = LuaGetObject(objectManager, attackerValue);
 
 				Game::AttributesPtr attributes;
@@ -1455,7 +1616,7 @@ namespace LuaFunction {
 			const auto& objectManager = game.GetObjectManager();
 
 			auto object = LuaGetObject(objectManager, objectValue);
-			if (object) {
+			if (object && !object->IsLevelScenery()) {
 				auto attacker = LuaGetObject(objectManager, attackerValue);
 
 				Game::AttributesPtr attributes;
@@ -2179,15 +2340,22 @@ namespace Game {
 
 	void Lua::RegisterFunctions() {
 		// global functions
+		// AddEvent (a Phylum global; no game script calls it): the scheduler's task and the server task it
+		// queues carry only plain numbers. The callback stays in mEvents on the game thread, and a task
+		// whose Lua state is gone (a level change) finds nothing (game/luaevents.h).
 		mState["AddEvent"] = [this](sol::this_state L, sol::protected_function callback, uint32_t delay, sol::variadic_args args) {
 			if (delay > 0) {
 				auto& game = mGame;
-				return game.AddTask(delay, [&game, callback = std::move(callback), args = std::vector<sol::object>(args.begin(), args.end())](uint32_t id) mutable {
-					game.AddServerTask([&game, id, callback = std::move(callback), args = std::move(args)]() mutable {
-						game.CancelTask(id);
-						callback.call<void>(sol::as_args(args));
+				const uint64_t generation = mEvents.Generation();
+				const uint32_t eventId = mEvents.Add(EventCall { std::move(callback), std::vector<sol::object>(args.begin(), args.end()) });
+				const uint32_t task = game.AddTask(delay, [&game, generation, eventId](uint32_t taskId) {
+					game.AddServerTask([&game, generation, eventId, taskId] {
+						game.CancelTask(taskId);
+						game.FireLuaEvent(generation, eventId);
 					});
 				});
+				mEvents.SetTask(eventId, task);
+				return eventId;
 			} else {
 				callback.call<void>(args);
 				return static_cast<uint32_t>(0);
@@ -2195,7 +2363,9 @@ namespace Game {
 		};
 
 		mState["StopEvent"] = [this](sol::this_state L, uint32_t id) {
-			mGame.CancelTask(id);
+			if (const auto task = mEvents.Cancel(id); task && *task) {
+				mGame.CancelTask(*task);
+			}
 		};
 
 		RegisterThread();
@@ -2657,6 +2827,10 @@ namespace Game {
 				: glm::vec3(x, y, z);
 			return std::make_tuple(point.x, point.y, point.z);
 		};
+		gameMetatable["NavDistanceToObstacle"] = [this, navAgent](uint32_t agentId, float x, float y, float z) {
+			const auto [agent, layer] = navAgent(agentId);
+			return agent ? Game::DistanceToObstacle(mGame.GetNavMesh(), layer, agent->GetPosition(), { x, y, z }) : 0.f;
+		};
 		gameMetatable["NavWalkingDistance"] = [this, navAgent](uint32_t agentId, float x, float y, float z) {
 			const auto [agent, layer] = navAgent(agentId);
 			return agent ? Game::WalkingDistance(mGame.GetNavMesh(), layer, agent->GetPosition(), { x, y, z }) : 0.f;
@@ -2712,6 +2886,8 @@ namespace Game {
 		locomotion["MoveToCircleEdge"] = &LuaFunction::Locomotion::MoveToCircleEdge;
 		locomotion["MoveToPointWithinRange"] = sol::yielding(&LuaFunction::Locomotion::MoveToPointWithinRange);
 		locomotion["MoveToObject"] = &LuaFunction::Locomotion::MoveToObject;
+		locomotion["MoveTowardPoint"] = sol::yielding(&LuaFunction::Locomotion::MoveTowardPoint);
+		locomotion["MoveTowardObject"] = sol::yielding(&LuaFunction::Locomotion::MoveTowardObject);
 		locomotion["FollowAsPet"] = &LuaFunction::Locomotion::FollowAsPet;
 
 		locomotion["ApplyExternalVelocity"] = &LuaFunction::Locomotion::ApplyExternalVelocity;
@@ -2898,6 +3074,7 @@ namespace Game {
 		object["IsCreature"] = &Object::IsCreature;
 		object["SetOwnerObject"] = &Object::SetOwnerObject;
 		object["SetSpawnModifier"] = &Object::SetSpawnModifier;
+		object["SetBodyCollidable"] = &Object::SetBodyCollidable;
 
 		object["PlayAnimationSequence"] = [this](sol::this_state L, sol::object objectValue, sol::table sequenceTable) {
 			auto ability = LuaGetAbility(L);
@@ -2947,6 +3124,16 @@ namespace Game {
 		object["GetModifiedMovementSpeed"] = &Object::GetModifiedMovementSpeed;
 		object["GetCurrentSpeed"] = &Object::GetCurrentSpeed;
 		object["GetBodyRadius"] = &Object::GetBodyRadius;
+		// nGameObject.GetLinearVelocity (HERO_VELOCITY): a player's hero's walk velocity, zero for anything else.
+		// INFERRED: that the native call gave the mover's walk velocity in m/s (heading times speed, 0 in a
+		// jump). The native server would give NPCs one too, as it walks them; here they keep 0, so a hero's
+		// leadTarget shot at a walking mob does not lead (as before).
+		object["GetWalkVelocity"] = [](const Object& self) {
+			if (!Config::GetBool(ConfigKey::CONFIG_HERO_VELOCITY) || !self.IsPlayerControlled() || !self.HasLocomotionData()) {
+				return glm::vec3(0.f);
+			}
+			return self.GetLocomotionData()->GetWalkVelocity();
+		};
 		object["GetWalkDistanceLeft"] = [](const Object& self) {
 			return self.HasLocomotionData() ? self.GetLocomotionData()->GetWalkDistanceLeft() : 0.f;
 		};
@@ -2957,6 +3144,9 @@ namespace Game {
 		object["IsMarkedForDeletion"] = &Object::IsMarkedForDeletion;
 		// The client's name for it (0xa02930, obj+0x5d), as nGameObject.IsMarkedForDelete.
 		object["IsMarkedForDelete"] = &Object::IsMarkedForDeletion;
+		// nGameObject.MarkCantDropLoot(id) reaches this through nGameObject's by-name lookup.
+		object["MarkCantDropLoot"] = &Object::MarkCantDropLoot;
+		object["CanDropLoot"] = &Object::CanDropLoot;
 		object["MarkForDeletion"] = &Object::MarkForDeletion;
 
 		object["GetHitDescriptors"] = &LuaFunction::Object::GetHitDescriptors;

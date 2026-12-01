@@ -86,6 +86,12 @@ namespace Game {
 		return it != mTriggers.end() && it->second.fired;
 	}
 
+	void LevelTriggers::Rearm(uint32_t handle) {
+		if (const auto it = mTriggers.find(handle); it != mTriggers.end()) {
+			it->second.fired = false;
+		}
+	}
+
 	size_t LevelTriggers::Count() const {
 		return mTriggers.size();
 	}

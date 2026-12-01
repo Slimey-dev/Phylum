@@ -323,6 +323,7 @@ namespace Game {
 			auto node = document.child("markerset");
 			if (node) {
 				Read(node);
+				mLoaded = true;
 				return true;
 			}
 		} else {

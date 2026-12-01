@@ -94,10 +94,30 @@ namespace Game {
 				mConfig[CONFIG_TEST_EXIT_OPEN] = value;
 			} else if (name == "EXIT_CIRCLE") {
 				mConfig[CONFIG_EXIT_CIRCLE] = value;
+			} else if (name == "INTERACT_REACH") {
+				mConfig[CONFIG_INTERACT_REACH] = value;
 			} else if (name == "DIRECTOR_ENCOUNTERS") {
 				mConfig[CONFIG_DIRECTOR_ENCOUNTERS] = value;
 			} else if (name == "DIRECTOR_STATE") {
 				mConfig[CONFIG_DIRECTOR_STATE] = value;
+			} else if (name == "MARKERSET_CLIENT_ROLL") {
+				mConfig[CONFIG_MARKERSET_CLIENT_ROLL] = value;
+			} else if (name == "LEVEL_DESTRUCTIBLES") {
+				mConfig[CONFIG_LEVEL_DESTRUCTIBLES] = value;
+			} else if (name == "LEVEL_BREAKABLES") {
+				mConfig[CONFIG_LEVEL_BREAKABLES] = value;
+			} else if (name == "OVERDRIVE") {
+				mConfig[CONFIG_OVERDRIVE] = value;
+			} else if (name == "OVERDRIVE_UNLOCKED") {
+				mConfig[CONFIG_OVERDRIVE_UNLOCKED] = value;
+			} else if (name == "CATALYST_GATE") {
+				mConfig[CONFIG_CATALYST_GATE] = value;
+			} else if (name == "DEATH_ANIMATION_RESEND") {
+				mConfig[CONFIG_DEATH_ANIMATION_RESEND] = value;
+			} else if (name == "HORDE_EVERY_LEVEL") {
+				mConfig[CONFIG_HORDE_EVERY_LEVEL] = value;
+			} else if (name == "LEVEL_TUNNELS") {
+				mConfig[CONFIG_LEVEL_TUNNELS] = value;
 			} else if (name == "DIRECTOR_FORCE_MARKERSETS") {
 				mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = value;
 			} else if (name == "ABILITY_UNLOCKS") {
@@ -106,6 +126,52 @@ namespace Game {
 				mConfig[CONFIG_ORB_DROPS] = value;
 			} else if (name == "RANDOM_SEED") {
 				mConfig[CONFIG_RANDOM_SEED] = value;
+			} else if (name == "HERO_WALK") {
+				mConfig[CONFIG_HERO_WALK] = value;
+			} else if (name == "HERO_PURSUIT_WALK") {
+				mConfig[CONFIG_HERO_PURSUIT_WALK] = value;
+			} else if (name == "HERO_MESH_MOVES") {
+				mConfig[CONFIG_HERO_MESH_MOVES] = value;
+			} else if (name == "HERO_POSITION_ENFORCE") {
+				mConfig[CONFIG_HERO_POSITION_ENFORCE] = value;
+			} else if (name == "HERO_VELOCITY") {
+				mConfig[CONFIG_HERO_VELOCITY] = value;
+			} else if (name == "NPC_DOOR_CUT") {
+				mConfig[CONFIG_NPC_DOOR_CUT] = value;
+			} else if (name == "HERO_MOVE_REPLAN") {
+				mConfig[CONFIG_HERO_MOVE_REPLAN] = value;
+			} else if (name == "HERO_WALK_WITHOUT_MESH") {
+				mConfig[CONFIG_HERO_WALK_WITHOUT_MESH] = value;
+			} else if (name == "CHAIN_CONTINUE") {
+				mConfig[CONFIG_CHAIN_CONTINUE] = value;
+			} else if (name == "CHAIN_UNLIMITED") {
+				mConfig[CONFIG_CHAIN_UNLIMITED] = value;
+			} else if (name == "CHAIN_ACROSS_TIERS") {
+				mConfig[CONFIG_CHAIN_ACROSS_TIERS] = value;
+			} else if (name == "CHAIN_VOTE_TIMEOUT") {
+				mConfig[CONFIG_CHAIN_VOTE_TIMEOUT] = value;
+			} else if (name == "CHAIN_VOTE_SECONDS") {
+				mConfig[CONFIG_CHAIN_VOTE_SECONDS] = value;
+			} else if (name == "CHAIN_DEPLOY_TIMEOUT") {
+				mConfig[CONFIG_CHAIN_DEPLOY_TIMEOUT] = value;
+			} else if (name == "LOOT_PACKAGE_PATH") {
+				mConfig[CONFIG_LOOT_PACKAGE_PATH] = value;
+			} else if (name == "LOOT_REWARDS") {
+				mConfig[CONFIG_LOOT_REWARDS] = value;
+			} else if (name == "SAVE_REWARDS") {
+				mConfig[CONFIG_SAVE_REWARDS] = value;
+			} else if (name == "LOOT_DROPS") {
+				mConfig[CONFIG_LOOT_DROPS] = value;
+			} else if (name == "GAME_REMOVE_WHEN_EMPTY") {
+				mConfig[CONFIG_GAME_REMOVE_WHEN_EMPTY] = value;
+			} else if (name == "GAME_START_CHECK") {
+				mConfig[CONFIG_GAME_START_CHECK] = value;
+			} else if (name == "SAVE_PROGRESSION") {
+				mConfig[CONFIG_SAVE_PROGRESSION] = value;
+			} else if (name == "PRE_RUN_VOTE_FROM_LEVEL") {
+				mConfig[CONFIG_PRE_RUN_VOTE_FROM_LEVEL] = value;
+			} else if (name == "SAVE_PROGRESSION_AT_LEAVE") {
+				mConfig[CONFIG_SAVE_PROGRESSION_AT_LEAVE] = value;
 			} else if (name == "TEMPLATE_CREATURE_PARTS_PATH") {
 				mConfig[CONFIG_TEMPLATE_CREATURE_PARTS_PATH] = value;
 			} else {
@@ -142,12 +208,53 @@ namespace Game {
 		mConfig[CONFIG_SQUAD_DEATH] = "true";
 		mConfig[CONFIG_TEST_EXIT_OPEN] = "false";
 		mConfig[CONFIG_EXIT_CIRCLE] = "false";
+		mConfig[CONFIG_INTERACT_REACH] = "true";
 		mConfig[CONFIG_DIRECTOR_ENCOUNTERS] = "true";
 		mConfig[CONFIG_DIRECTOR_STATE] = "true";
 		mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = "";
 		mConfig[CONFIG_ABILITY_UNLOCKS] = "true";
 		mConfig[CONFIG_ORB_DROPS] = "true";
 		mConfig[CONFIG_RANDOM_SEED] = "0";
+		mConfig[CONFIG_HERO_WALK] = "true";
+		mConfig[CONFIG_HERO_PURSUIT_WALK] = "true";
+		mConfig[CONFIG_HERO_MESH_MOVES] = "true";
+		mConfig[CONFIG_HERO_POSITION_ENFORCE] = "false";
+		mConfig[CONFIG_HERO_VELOCITY] = "true";
+		mConfig[CONFIG_NPC_DOOR_CUT] = "true";
+		mConfig[CONFIG_HERO_MOVE_REPLAN] = "true";
+		mConfig[CONFIG_HERO_WALK_WITHOUT_MESH] = "false";
+		mConfig[CONFIG_CHAIN_DEPLOY_TIMEOUT] = "false";
+		mConfig[CONFIG_CHAIN_VOTE_SECONDS] = "150";
+		mConfig[CONFIG_CHAIN_VOTE_TIMEOUT] = "true";
+		mConfig[CONFIG_CHAIN_ACROSS_TIERS] = "false";
+		mConfig[CONFIG_CHAIN_UNLIMITED] = "true";
+		mConfig[CONFIG_CHAIN_CONTINUE] = "false";
+		mConfig[CONFIG_LOOT_PACKAGE_PATH] = "data/../../../Data/AssetData_Binary.package";
+		mConfig[CONFIG_LOOT_REWARDS] = "true";
+		mConfig[CONFIG_SAVE_REWARDS] = "true";
+		mConfig[CONFIG_LOOT_DROPS] = "false";
+		// Off restores the stale game: removePlayer leaves the Instance running on the game port (the next
+		// mission joins it only with GAME_START_CHECK off too; both off is the old behaviour exactly).
+		mConfig[CONFIG_GAME_REMOVE_WHEN_EMPTY] = "true";
+		// Off restores the silent RakNet Startup failure.
+		mConfig[CONFIG_GAME_START_CHECK] = "true";
+		// false: chain_progression is never raised, as before (docs/loot.md).
+		mConfig[CONFIG_SAVE_PROGRESSION] = "true";
+		// false: the vote before a run keeps base4's 1-1 leader preload and VO with CHAIN_CONTINUE off (docs/campaign.md).
+		mConfig[CONFIG_PRE_RUN_VOTE_FROM_LEVEL] = "true";
+		mConfig[CONFIG_MARKERSET_CLIENT_ROLL] = "true";
+		mConfig[CONFIG_LEVEL_DESTRUCTIBLES] = "true";
+		mConfig[CONFIG_LEVEL_BREAKABLES] = "true";
+		mConfig[CONFIG_OVERDRIVE] = "true";
+		mConfig[CONFIG_OVERDRIVE_UNLOCKED] = "false";
+		mConfig[CONFIG_CATALYST_GATE] = "true";
+		mConfig[CONFIG_DEATH_ANIMATION_RESEND] = "true";
+		// false: each level's first variant seed whatever it draws, so 11 levels after 1-1 have no horde, as before.
+		mConfig[CONFIG_HORDE_EVERY_LEVEL] = "true";
+		// false: a tunnel's trigger does nothing, as before.
+		mConfig[CONFIG_LEVEL_TUNNELS] = "true";
+		// false: a quit after a won level loses that level's progression, as before; only a Game Over keeps it.
+		mConfig[CONFIG_SAVE_PROGRESSION_AT_LEAVE] = "true";
 
 		pugi::xml_document document;
 		if (auto parse_result = document.load_file(path.c_str())) {
@@ -234,12 +341,45 @@ namespace Game {
 				case CONFIG_SQUAD_DEATH: return "SQUAD_DEATH";
 				case CONFIG_TEST_EXIT_OPEN: return "TEST_EXIT_OPEN";
 				case CONFIG_EXIT_CIRCLE: return "EXIT_CIRCLE";
+				case CONFIG_INTERACT_REACH: return "INTERACT_REACH";
 				case CONFIG_DIRECTOR_ENCOUNTERS: return "DIRECTOR_ENCOUNTERS";
 				case CONFIG_DIRECTOR_STATE: return "DIRECTOR_STATE";
 				case CONFIG_DIRECTOR_FORCE_MARKERSETS: return "DIRECTOR_FORCE_MARKERSETS";
 				case CONFIG_ABILITY_UNLOCKS: return "ABILITY_UNLOCKS";
 				case CONFIG_ORB_DROPS: return "ORB_DROPS";
 				case CONFIG_RANDOM_SEED: return "RANDOM_SEED";
+				case CONFIG_HERO_WALK: return "HERO_WALK";
+				case CONFIG_HERO_PURSUIT_WALK: return "HERO_PURSUIT_WALK";
+				case CONFIG_HERO_MESH_MOVES: return "HERO_MESH_MOVES";
+				case CONFIG_HERO_POSITION_ENFORCE: return "HERO_POSITION_ENFORCE";
+				case CONFIG_HERO_VELOCITY: return "HERO_VELOCITY";
+				case CONFIG_NPC_DOOR_CUT: return "NPC_DOOR_CUT";
+				case CONFIG_HERO_MOVE_REPLAN: return "HERO_MOVE_REPLAN";
+				case CONFIG_HERO_WALK_WITHOUT_MESH: return "HERO_WALK_WITHOUT_MESH";
+				case CONFIG_CHAIN_DEPLOY_TIMEOUT: return "CHAIN_DEPLOY_TIMEOUT";
+				case CONFIG_CHAIN_VOTE_SECONDS: return "CHAIN_VOTE_SECONDS";
+				case CONFIG_CHAIN_VOTE_TIMEOUT: return "CHAIN_VOTE_TIMEOUT";
+				case CONFIG_CHAIN_ACROSS_TIERS: return "CHAIN_ACROSS_TIERS";
+				case CONFIG_CHAIN_UNLIMITED: return "CHAIN_UNLIMITED";
+				case CONFIG_CHAIN_CONTINUE: return "CHAIN_CONTINUE";
+				case CONFIG_LOOT_PACKAGE_PATH: return "LOOT_PACKAGE_PATH";
+				case CONFIG_LOOT_REWARDS: return "LOOT_REWARDS";
+				case CONFIG_SAVE_REWARDS: return "SAVE_REWARDS";
+				case CONFIG_LOOT_DROPS: return "LOOT_DROPS";
+				case CONFIG_GAME_REMOVE_WHEN_EMPTY: return "GAME_REMOVE_WHEN_EMPTY";
+				case CONFIG_GAME_START_CHECK: return "GAME_START_CHECK";
+				case CONFIG_SAVE_PROGRESSION: return "SAVE_PROGRESSION";
+				case CONFIG_PRE_RUN_VOTE_FROM_LEVEL: return "PRE_RUN_VOTE_FROM_LEVEL";
+				case CONFIG_MARKERSET_CLIENT_ROLL: return "MARKERSET_CLIENT_ROLL";
+				case CONFIG_LEVEL_DESTRUCTIBLES: return "LEVEL_DESTRUCTIBLES";
+				case CONFIG_LEVEL_BREAKABLES: return "LEVEL_BREAKABLES";
+				case CONFIG_OVERDRIVE: return "OVERDRIVE";
+				case CONFIG_OVERDRIVE_UNLOCKED: return "OVERDRIVE_UNLOCKED";
+				case CONFIG_CATALYST_GATE: return "CATALYST_GATE";
+				case CONFIG_DEATH_ANIMATION_RESEND: return "DEATH_ANIMATION_RESEND";
+				case CONFIG_HORDE_EVERY_LEVEL: return "HORDE_EVERY_LEVEL";
+				case CONFIG_LEVEL_TUNNELS: return "LEVEL_TUNNELS";
+				case CONFIG_SAVE_PROGRESSION_AT_LEAVE: return "SAVE_PROGRESSION_AT_LEAVE";
 				default: return "UNKNOWN";
 			}
 		};

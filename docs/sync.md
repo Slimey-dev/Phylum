@@ -329,6 +329,29 @@ test is to be measured with `scripts/npc_sync.py` (below).
   turns a walking NPC) waits for 0.1 rad and 250 ms since the last command. TurnToFace and
   MoveToPointWhileFacingTarget refuse a point that is not a number (`BAD POSITION`), as the other
   movement bindings do: the client faces +0x1ac every frame (0x9e6400 -> 0x9f9340).
+- **Strafes.** Behavior_Strafe, SmallStrafe, StrafeOrIdle, ability_strafe and three more scripts call
+  nLocomotion.MoveToPointWhileFacingTarget(id, x, y, z, target) with three numbers. Until 2026-11-29
+  the name was missing from the list that turns a script's x, y, z into the engine's vec3, so every
+  strafe ended in a Lua error (156 from one Acid Shell in a 1-2 run) and the mob stood still. It now
+  walks as any tracked walk does, with goal flags 0x101 and its target set (MODIFIER
+  `strafe-move-takes-numbers`). Not play-tested yet: strafing mobs are new to the live game.
+- **Charges.** `nThread.MoveTowardObject(agent, target, [distance, face, flag, timeout, flag800, stuck])`
+  (client 0xa08fd0) and `nThread.MoveTowardPoint(agent, x, y, z, [distance])` (0xa08ea0) did not exist
+  until 2026-11-29, so every script that waits on them ended in a Lua error at the call: ability_swipe,
+  ability_nomadspecialone_charge, ability_verdanthbasicpicky_charge,
+  ability_nocturnaspecialhaunt_lockdown, the two boss charges, ability_pickupweapon,
+  ability_circle_target, ability_followowner and ability_nomadspacetimeagent_blink. MoveTowardObject
+  sets the walk at the target through MoveToObject's setter (0xa149c0; both footprints are added to
+  the distance, its two flags are goal flags 0x040 and 0x080) and the thread sleeps until the wake
+  test (0xa08830) answers: true within both footprints plus the distance of the target (0xa15170),
+  false when the target is gone or dead or the timeout ran out. The walk being over stands for the
+  client mover's done flag (+0x1a8, INFERRED), and then the answer is whether it is within reach.
+  `stuck`, the thread losing its agent and 0x9e4970 (which forces `flag` on) are not modelled.
+  MoveTowardPoint is MoveToPointExact's walk with MoveToPointWithinRange's wait (0xa08740).
+  `nLocomotion.DistanceToObstacle(agent, dx, dy, dz)` (0xa0a6e0, a cast of 1000 on the mesh) gives
+  how far the agent gets along a direction before its layer ends; charges and hops shorten themselves
+  to it. MODIFIER `move-toward-object-waits-for-reach` and `move-toward-point-waits-for-walk`, and the
+  navigation unit test "distance to obstacle". Not play-tested: these abilities never ran before.
 - **Multiplayer.** Other players get a hero's walk as 0x91 plus a 0x95 with the move's goal (they
   walk every creature but their own hero to its partial goal); the hero's own player gets neither.
   The server does not walk heroes, so this is the goal, not a lookahead.
@@ -371,7 +394,7 @@ left=...` (the walked position every 250 ms, and once when the walk ends; speed 
 at, 0 while the walker is Immobilized), `STOP|TELEPORT object=N
 at=... cause=...` (the cause names the function and the behavior or ability that called it, or
 `death`), and `PURSUIT object=N target=T distance=...` when a pursuit starts, and on levels with a mesh
-`NAV object=N route=mesh|offmesh|nopath layer=L points=K length=... straight=... goalOff=...` for
+`NAV object=N route=mesh|offmesh|nopath layer=L points=K length=... straight=... goalOff=... cut=0|1` for
 each walk planned (anything but mesh is the straight fallback; a re-plan after a moving object is a
 GOAL line with `redirect=1 after=T`). `python3 -I
 scripts/npc_sync.py script-live.txt [--session last|all|N] [--object N]` splits the file into
@@ -427,6 +450,387 @@ charge the server walks is still a straight line; nGameObject.GetPositionWithinR
 its first random point (the client tries up to 20 for ground), so a wander goal there lands on the
 mesh only through the walk's planning; GetClosestSpawnPosition, FindGoodMeleePosition and
 DistanceToObstacle do not ask the mesh. Not yet measured in a play test.
+
+## Hero walks now
+
+Stage 2a's open item from the evening play test of 2026-11-28: the server never moved a player's
+hero between that player's commands. Every command stamps where the hero is (header +0x18, with
+inputSyncStamp +0x58), the server copied it (SetPositionSimulated) and then held the hero there until
+the next command. Everything that measures distance to a hero read that frozen point: script trigger
+volumes (security pads), level triggers (hordes, the boss, tutorial zones), orbs, the exit's BeamOut
+circle, CastPursuit, AI aggro and targeting, pet follow and enemy aim. In the evening session the exit
+circle never took the hero: the server had it 11-12 m from the pad while it stood on it. Measured over
+play5 and play6, the frozen point is a median 1.6-2.1 m behind by the next command (p90 3.2-3.7 m,
+max 9-13 m), while a straight walk from each stamp toward its goal predicts the next stamp to a median
+0.2-0.36 m.
+
+With `HERO_WALK` on (config.xml, `source/game/config.*`; the default), the server walks each player's hero between
+its commands as the client walks it (`game/herowalk.*`, `game/herowalker.*`):
+
+- **How the client walks its own hero.** With the authority branch of the same mover the native
+  server runs for every creature (0x4e64d0 -> 0x9bf1b0 -> 0x9ea1a0). A type 3 is applied by 0x4e5b90
+  case 3 -> 0xa147d0: a point goal, stop distance 0. The mover plans again every 0.2 + rand * 0.1 s
+  (at once on the first frame) until it arrives (+0x1a8), each time toward the goal clamped to 15 m
+  from the hero (0x9e82c0, 0x9e7e70) when it is a player avatar's point goal with no target
+  (0x9e8700). 0x9e7e70 measures and clamps in 3D; the server clamps across the ground (`WindowGoal`), a
+  deliberate deviation (INFERRED harmless: 7 cm of 15 m at a 10 % slope). Speed is NonCombatSpeed (attribute 11; CombatSpeed 12 in combat, which Phylum never
+  sets on heroes) times 1 + MovementSpeedBuff (48), read at each plan (0x9e49d0, 0x9e6640).
+  Immobilized (15) > 0 freezes the translation and keeps the command.
+- **What the server does.** A type 3 starts a player walk (`WalkOrigin::Player`) from the stamp,
+  along the level's navmesh on the layer for the hero's footprint (LayerForRadius, as 0x9e6160),
+  toward the goal clamped to 15 m, planned again every 250 ms (INFERRED: the mean of the client's
+  interval, with no random draw) until it reaches the goal. The walk keeps the stamp's height against
+  the mesh (the mesh lies about 0.4 m above the ground the stamps give). The speed is re-read every
+  tick (the client re-reads it at each plan: at most 0.3 s of difference after a change); a root
+  holds the walk and it goes on after. Nothing of the walk is sent to the hero's own client: no 0x91,
+  0x94, 0x95, and no ObjectUpdate position (the owner drops it anyway, 0x538e40). Other clients keep
+  getting the 0x91 and the 0x95 at the move's goal, as before.
+- **Re-anchoring.** The client is authoritative for its own hero. Every command with a current stamp
+  places the hero on it (`HeroWalker::Rebase`); a walk under way is planned again at once from there
+  toward the same goal. On a walk that arrived the stamp only places the hero, unless it is more than
+  0.5 m short of where the walk ended (INFERRED): then the client is still on its last plan and the
+  walk resumes. A stale stamp (older than a teleport's raise) is refused as before; a stale move walks
+  from the server's position when its stamp is within 3 m of it (built after the teleport), else
+  starts no walk (built before it; the teleport stopped the hero on its client, 0x5392f0 ->
+  0x4dfad0(1)). Both 3 m and the rule are INFERRED.
+- **Requests.** What a request (types 7, 8, 9, 11) does to the walk is decided by the client's own
+  prediction (0x4d5a90), not by the server's reply, so `HeroWalker::OnRequest` runs before any answer,
+  hold, refusal or duplicate drop, and repeats the client's check (0x4e54d0) in its order with the
+  facts the server has (`PredictClientRequest`, `ClientInRange`, `DecideRequestEffect` in
+  `game/herowalk.*`). 0x4d5a90 touches the client's mover only on results 1 and 3:
+  - **Refused** (no definition, Silence on a non-basic ability: attribute 14 above 0 and the IsBasic bit
+    clear (0x9ddd10); a cooldown, -9999 (0x4d67e0); not enough mana, -0x270d) and **out of range
+    without shouldPursue** (-9996): nothing; the walk goes on. Cooldown and mana are the server's
+    (`Instance::IsCastReady`), the same ones the replies told the client. A touch of an object with no
+    interactable ability is no request the client predicts at all (0x4e5b90 case 11 returns).
+    0x4e54d0 does not test the target's health: the -0x2705 refusal of a basic ability at a target that
+    is gone or at or below 0 health is in the native cast check 0x9e0660, which the prediction does not
+    run. So a basic clicked at a corpse in reach is a result 1 and stops the hero as at a living enemy
+    (self-check hero-walk-basic-at-dead-target-stops).
+  - **In range** (result 1): if the ability's faceTargetOnCreate (+0x15c, default true in the field
+    table) is set and the target point is not exactly zero, the client turns its hero to the point
+    (0xa15610: flags 0x42, the goal at its own position), which stops it. Otherwise it stops it
+    (0xa14d70) unless allowsMovement (+0x5c) is 1 (nAllowsMovement Always: PlasmaSentinelActive,
+    PlasmaSentinelSupport, BinarySentinel_Support_Channel, TimeRavagerSupport; none sets
+    faceTargetOnCreate false, so they keep walking only with a zero point). Stopped, the walk ends at
+    the request's stamp.
+  - **Out of range with shouldPursue** (result 3): the client replaces the move by a pursuit, after the
+    target object to both footprints + 0.9 x range (0xa149c0, flags 0x81) or to a ground point to the
+    hero's footprint + range (0xa148c0, flags 1, windowed as any point goal). That range is the slot's
+    (+0x50 = 0x9dddc0(rank)): the bare ranked range, with the rank-1 fallback and the melee 2.0, but
+    without the RangeIncrease and AoeRadius factors the in-range test applies (`ClientPursuitRange`;
+    a reply 8 that re-aims uses the same). A hero with RangeIncrease starts pursuing later than its pursuit
+    stops would suggest; self-check hero-pursuit-stops-at-bare-range. With `HERO_PURSUIT_WALK`
+    on (the default) the server walks the same pursuit from the stamp (a Follow re-planned every tick
+    toward the target's live position, or a point walk); off, the walk ends at the stamp (the frozen
+    stamp it always had). A type 1 or 2 for the request, or a hold, only clears the client's slots
+    (0x4d64d0 cases 1 and 2): its mover walks on, and so does the server's. A reply 8 changes
+    nothing then: 0x4d64d0 case 8 re-aims only while the in-range slot (+4) is set, which 0x4d5a90 sets
+    only for a result 1 (kept 3 s, +0x10; cleared by any type 1 and by a type 2 with its sync). So only
+    after a result 1 the server did not answer yet (the client found the target in reach, the server
+    did not) does a reply 8 start a pursuit, to footprints + range (0xa149c0, flags 0x41, re-planned
+    every frame, never windowed, 0x9e8700; `HeroWalker::OnPursuit`); after a result 3 the client's own
+    0.9 x pursuit goes on (`HREQ ... when=reply8 result=noslot effect=keep`). The retry the client sends on arrival (0x4d5f50)
+    carries target 0 and is checked against its point only (the distance less the hero's footprint):
+    in range it stops the hero; else (a point further than that, as at footprints + range from the
+    target) it pursues the point, the case that sends the retry twice (`RequestSyncs`). A follow ends
+    by such a request, a move, a stop, a teleport, or the target going away; a target that died is
+    still followed to its corpse, as nothing on the client's arrival path (0x4d5f50) tests for a
+    death (INFERRED).
+  The range test is 0x9de710's: the range at the rank, rank 1's when it is 0 at a higher rank (types 9
+  and 11: rank 1 and the target object's position as the point, 0x4e5b90), 2 m for a melee ability with
+  none (the float at 0x1164b20 in the client's static data is 2.0),
+  times 1 + RangeIncrease for a basic that is not melee and times 1 + AoeRadius for an AoE; with a
+  target object it passes at the 3D distance less both footprints, else (or when that fails) at the
+  distance to the point less the hero's footprint. Result 4 (IsAbleToHit false, 0x9dd800) cannot happen
+  for a hero: 0x9dd800 returns 1 at once when the caster is a player avatar (object +0x5c), without
+  running IsAbleToHit, so in range is exact there. The rank: the command's rank field is not the one
+  the client checks with (it is 0 in 1066 of the 1074 type 7 and 8 commands of play5 and play6, and
+  0x4e54d0 refuses rank 0), so a hero ability is checked at the rank the server gave the client in the
+  character data (`Player::GetAbilityRank`, all 1 today) and a squad ability at rank 1 (INFERRED). Not
+  modelled: the rank bounds, the checks the server has no state for (-0x2706, -0x2704), the -0x270b
+  list check (0x9e01c0), and 0x9e4990's per-player waiver of cooldown and mana (INFERRED off).
+  0x4d5a90 first predicts only a request whose sync is newer than its slot's gate byte (within 0x32,
+  wrapping), but the gate moves to a sync only when the type 1 for it reaches the client (0x4d64d0
+  case 1). A copy of a request that reaches the server after the server accepted it was sent before
+  the client had that type 1, so the client predicted it (unless its hero was busy), and the server
+  predicts it too; only its answer is dropped (`RequestSyncs`). The gate itself is not modelled (a
+  sync older than it, which the client refuses, is predicted as any). A request the server counts the hero
+  busy for is predicted by the client only when the busy time ends (0x4df1f0 against 0x4de940): it
+  changes nothing when it comes (`HREQ ... result=deferred`; a touch or pickup, types 9 and 11, is
+  never held by the server, so no release would come for it: it is predicted when it comes, busy or
+  not, INFERRED to be at most the short busy time early), and when the server lets it go
+  (`AnswerPendingIfReady`) the walk is decided again from where the server has the hero
+  (`HeroWalker::OnReleased`); a held cooldown request the same, as the cast its answer starts stands the
+  hero (INFERRED timing: that the client's prediction comes at about the server's release). A dead
+  hero's client predicts no request (0x4df1f0) and sends no move (0x4df140): neither starts a walk.
+- **No straight-line fallback for heroes.** PlanWalk walks an NPC straight when it cannot be placed on
+  the mesh (`offmesh`) or the search gives up (`nopath`). A player walk on a level with a mesh is not:
+  the hero stays where the server has it (`HWALK ... end=nomesh`), as before HERO_WALK, until the next
+  command places it again; walked straight, it could cross walls or the void into a trigger on another
+  island. Nor on a level without a loaded mesh (its navmesh missing or failed to load: every campaign
+  level has one): the hero is held there too (`HWALK ... end=nomesh`), as base4 held it, unless
+  `HERO_WALK_WITHOUT_MESH` (default false; the self-checks set it for their open ground). Self-check
+  hero-walk-off-mesh-holds.
+  A reply 1 does not stop a hero still walking a result 3 pursuit through the native cast start: its
+  only caller chain (0x9e0ae0 <- 0x9e1540 <- 0xa67920) starts at the script binding RequestAbility
+  (0xa67920 is registered under that name by 0xa682f0, the name string at 0x102d474), which a script
+  calls, not the reply handler; so the server goes by the prediction only. In
+  the logs, 109 of 195 pursuits in play6 began mid-walk with up to 12.9 m of the old walk left; 50
+  requests were held for a cooldown and 40 refused, which used to freeze a walking hero.
+- **Other ends.** Type 4 (stop): at the stamp, as before (playersStop now tests `IsServerWalk`, which
+  equals the old test while no player walk is tracked). Type 5 (swap): at the stamp, the client stops
+  the commanding hero (0x4e5b90 case 5). Type 10 (cancel) leaves the walk: 0x4e5b90 has no case 10 and
+  0x4dfb20 touches neither the mover nor the pursuit slot. A teleport (pads, Blitz, the exit's
+  TeleportAndFace) stops it (Locomotion::Stop). A death, a swap, the level start, an undeploy and a
+  beam-out end it where the walk has it by then (INFERRED: no client stop at a death was found). A jump
+  the server gives the hero leaves the walk, which goes on toward the same goal after the landing
+  (ObjectJump 0x5390f0 leaves the client's command): the jump ends the tracked walk, so the first tick
+  on the ground plans it again at once, however short the hop (a hop that landed before the next
+  250 ms plan was due used to read as an arrived walk and leave the server's hero at the landing).
+- **Server walks stay the server's.** A charge or fear the server gives the hero (`WalkOrigin::Server`)
+  replaces the player walk, is never re-anchored or ended by HeroWalker, and ends only by its own stop
+  paths, with the key on or off. A player's move during one replaces it, as the untracked walk that
+  took its place did before, and starts from the move's stamp (the client's word), not from where the
+  charge had the hero. Where that untracked walk had no length, the player walk does: a script's
+  MoveToPointWithinRange counts a player walk in its place as the end of its move (it went on at once
+  before; INFERRED what the native server's script saw), but the generic nThread.WaitForNearGoal reads
+  whatever walk the hero has, as the client's 0xa08610 reads its mover's current command, so a charge
+  script's WaitForNearGoal waits for the player's walk (up to its 10 s cap) and its closing hit lands
+  where that walk ends. A WaitForNearGoal on a hero with no timeout would wait for the whole player
+  walk; the ability scripts were not searched for one. Whether the busy client sends or applies a move during a charge is
+  not known; no 1-1 squad of the evening had a charge hero. A server move that goes nowhere (a script's
+  turn given as a move to where the hero stands) plans nothing on the mesh, writes no HNAV and does not
+  excuse the next stamp's DRIFT.
+- **Server walks and landings on the mesh** (`HERO_MESH_MOVES`, default on). A walk the server gives a
+  player's hero (a charge's MoveToObject or MoveToCircleEdge, a fear's MoveToPointExact) is planned on
+  the level's mesh on the hero's layer (PlanWalk, stopping its stop distance short along the path), not
+  straight through walls; a goal off the hero's island ends at the island's closest spot, so the
+  charge's WaitForNearGoal ends there instead of waiting out its 10 s cap. A closed horde door cuts it
+  a footprint short, as it cuts the hero's own walks (INFERRED, as there), and its WaitForNearGoal ends
+  there.
+- **Server walks re-planned as the client's mover does** (`HERO_MOVE_REPLAN`, default on). The hero's
+  client walks a server-given move with its own mover after the locomotion update (0x539900 ->
+  0x9ea1a0), so the server keeps its walk going the same way (`ServerMoveTrack`, HeroWalker):
+  - after a target object (a target id without 0x100: a charge's MoveToObject), toward where the target
+    is now: the client plans to the target every frame; the server plans again every 250 ms once the
+    target moved 0.5 m from the walk's goal (INFERRED, as an NPC's walk after an object). Never
+    windowed (0x9e8700 windows only a goal with no target). A target that is gone stops the walk where
+    the hero is (the mover's target-gone stop), `HWALK ... end=target ... server=1`;
+  - toward a point with no target (MoveToPointExact, MoveToCircleEdge), clamped to 15 m at each plan
+    (0x9e8700 -> 0x9e82c0, with the mesh) and planned again every 250 ms while the last plan was
+    clamped (INFERRED: the mean of the client's 0.2-0.3 s), so a long fear still arrives;
+  - toward a point with a target it only faces (0x100): planned once (a plan again finds the same).
+  The walk is the server's (a player's move, a stop, a teleport or a jump ends it, as before); nothing
+  new is sent. Each re-plan writes `HMOVE object=<id> goal=x,y,z end=x,y,z window=<0|1> after=<target
+  id or 0>`. Off: planned once at the start, so a charge ends where its target stood when it started.
+  A jump in the middle (a knockback) ends the walk in flight, but the client's command stays through it
+  (ObjectJump 0x5390f0), so once the hero lands the walk is planned again from the landing, unless
+  something took its place (a player's move, a stop). INFERRED: the native server's own jump start
+  (0xa15240) cleared its mover's command (+0x144, +0x1a4, +0x1a8), so whether its charge went on after
+  a knockback is not known; the server follows the hero's client, which is authoritative for its hero.
+  A jump shorter than a tick (started and landed between two of HeroWalker's looks) is caught by the
+  locomotion's jump count. The straight-line fallback (no mesh, or
+  HERO_MESH_MOVES off) is re-planned after a target too, but never windowed.
+  A slide or knockback of a hero (SlideToPoint 0xa09bb0 -> 0xa15b50, JumpInDirection 0xa09c50) comes
+  down on the mesh as the native jump start does (0xa15240, `LandOnMesh`): the target is tested, then
+  points 0.2 m at a time back toward the start (never the last 0.2 m before it), and the first with mesh
+  of the hero's layer within 3 m (0x9e8d50) lands on the spot of the mesh that test found (the test's
+  output point becomes the land point, +0x1b8), so the landing is on the mesh, not up to 3 m off it.
+  When no step finds mesh, 0xa15240 returns false and sends no ObjectJump: no jump starts (the script
+  call returns false), and the walk the server tracks for the hero goes on (its client heard nothing).
+  The search starts where a walking hero is at that moment (the walk caught up first), so the arc
+  ends on the spot found. INFERRED deviations from 0xa15240: the landing keeps the stepped line's
+  height (0xa15240 takes the mesh point's, but the mesh lies about 0.4 m above the ground the stamps
+  report), and the steps are counted across the ground, where 0xa15240 steps along the 3D line; at
+  most 1000 steps (200 m).
+  The flight itself stays straight. Not modelled: JumpInDirection passes 0xa15240 its last argument 1
+  (0xa09d53), which also sweeps the landing with 0.8 x the footprint along the facing (0x9e6780);
+  SlideToPoint passes 0; and a jump started in the air takes its start from the mesh. Traces:
+  `HNAV ... server=1` for a planned server walk, `HLAND object=<id> target=x,y,z landed=x,y,z` when a
+  landing moved, `landed=none` when there was none. Off: straight lines, as before.
+
+- **Closed horde doors.** The horde doors are not in the navmesh (affectsNavMesh false); only the
+  client's physics keeps a hero behind a closed one. So a hero walk is cut where its footprint meets a
+  closed door (`game/pathcut.*`, `LevelEncounters::GetClosedDoorBoxes`): the door noun's
+  cSPBoundingBox (13.1 x 2.3 m for TestDoor_design_blockin_horde_open) times the object's scale,
+  turned as the object. INFERRED: that the door's collision is that box (its model is
+  builtins!sphere, its physics DefaultPhysics.prop) and that the hero stops at its footprint. A cut walk
+  keeps planning every 250 ms (the client's mover pushes on), and walks on once the door opens. Without
+  the cut a hero inside 1-1's first horde arena that clicked past door 775498973 (608.46, -1.95, rotZ
+  -101) would have been walked through it into gate 2142959329 (611.03, -2.36, a 15 x 1 box at rotZ
+  -99.9, 2.6 m outside the door), and teleported back to the arena's middle (595.16, 2.27). A hero
+  outside pressed against the door has its centre in that gate's box (door face + footprint, about
+  2.2-2.6 m from the door's centre), which is how the gate takes it in. Horde 2: door 2848944365 at
+  (-538.7, 547.36), scale 1.18, gate 244909030 at (-540.54, 546.5), a 12 x 2 box.
+- **NPCs and closed doors** (`NPC_DOOR_CUT`, default on). An NPC's walk (PlanWalkerWalk) is cut the
+  same way a footprint short of a closed horde door, so a mob outside a running horde does not walk
+  through the door on the server while its client's physics holds it outside. INFERRED: that a closed
+  door held NPCs on the native server at all (the server walks NPCs itself; only the client's physics
+  is known to have the doors). The walk's `NAV` line ends with `cut=1` when a door cut it, so a mob
+  stuck at a door in an AI-on play test shows why. An NPC that stands more than 0.25 m inside a door's
+  grown box (it was in the doorway when the door closed; a walker the cut stopped stands on the face)
+  is not held by that door on its first leg and walks out by its path, whichever face that leaves by
+  (`npcDoorReleaseDepth`, INFERRED): held, such a mob never entered the arena and its wave could stall.
+  Hero walks keep the hold (their client re-anchors them). A mob a cut holds outside a closed door
+  stands in the gate's box (2.1-3.1 m outside door 775498973, about 1-3 m outside door 2848944365), so
+  the gate's GatherOccupants still pulls it in; in a play test look for `GATE` lines with NPC ids next
+  to `NAV ... cut=1`.
+- **Velocity** (`HERO_VELOCITY`, default on). nGameObject.GetLinearVelocity of a player's hero gives its
+  walk's heading times the speed it walks at now (0 while it stands, is held or flies), which
+  TargetUtils' leadTarget aims ahead with (template_ability_projectile and a few enemy shots). It was
+  0, 0, 0 for everything; it still is for anything but a player's hero. INFERRED: that the native call
+  gave the mover's walk velocity in m/s; the native server would give a walking NPC one too, so a
+  hero's leadTarget shot at a walking mob still does not lead here. With AI_MOBS on, enemy leadTarget
+  shots now lead walking heroes, and lead into empty space when the server walks a hero its client
+  has stopped (a click the client threw away, a push); set `HERO_VELOCITY=false` if enemy shots at a
+  walking hero look badly aimed.
+- **Every consumer reads the moving position.** Script trigger volumes and level triggers (evaluated
+  after the object ticks), orbs (UpdateOrbs), the exit's BeamOut circle (its script tests every 1 s),
+  CastPursuit and the AI read `GetPosition`, which the walk moves every tick. Self-checks: a pad-like
+  volume gets one enter and one exit from one click through it; a stamp 0.3 m behind just after the
+  edge leaves the hero inside with at most two enters, and a pad fires once; an orb on the way is taken;
+  one click toward the exit's circle gets BeamOutModifier within a second; 1-1's first horde fires once
+  however the hero re-anchors and walks out and back (a unit test on LevelTriggers).
+
+With `HERO_WALK` off every HeroWalker method is a no-op but Rebase, which is then exactly the old
+`SetPositionSimulated(stamp)`, and MoveObject's player branch keeps its zero-length untracked walk and
+`SetPosition(stamp)`.
+
+**Back to base4.** `HERO_WALK=false` alone does not give the movement of base4: four other keys default
+on and change behaviour without it. For base4 behaviour set all of these in config.xml: `HERO_WALK`,
+`HERO_PURSUIT_WALK`, `HERO_MESH_MOVES`, `HERO_MOVE_REPLAN`, `HERO_VELOCITY` and `NPC_DOOR_CUT` to false
+(`HERO_POSITION_ENFORCE` and `HERO_WALK_WITHOUT_MESH` are false already). The traces (DRIFT, DRIFTSUM) stay on. If a hero is
+teleported, beamed out or starts a horde without walking there, `HERO_WALK=false` is the first switch
+to try; if a horde wave never ends and one of its members has `NAV ... cut=1` lines, `NPC_DOOR_CUT=false`.
+
+Known limits: force emitters (0x9bec30) scale the client's hero speed by a factor it recomputes every
+0.25 s for the local hero, clamped to 0.1-2.0; the server does not model it, so DRIFT grows near force
+emitters. Closed horde doors cut walks across the ground only (`CutPathAtBoxes` ignores height):
+on a level with stacked floors a closed door cuts walks on the other floor too. 1-1 has one: an upper
+floor (z about 33) lies over the Horde_1 north doors (z about 10, the Horde_1 variant, 2 runs in 9), with
+director spawns and a security pad above them. INFERRED harmless there: the mobs up there stay idle until
+the hero reaches that floor, which the level's path does only after the arena, when the doors are open
+again (the evening trace of 2026-11-28 agrees). A height test in the cut is not built yet. A click the client walks but throws away (within 200 ms of the last sent move, 0x4df800;
+no stop is sent) and enemy repulsors pushing the hero make the server's walk differ from the client's
+until the next command. A request the server and the client judge differently because their cooldown
+or busy clocks differ by a little (the client finds an active ready and in reach and stops its hero,
+the server still counts the cooldown) is predicted `refused`, keeps the server's walk going, and is
+then refused (only basics are held, so no release follows): the server walks the hero on toward the
+old goal until the next command re-anchors it. On a local server the clocks differ by about a
+millisecond; in a log it is an `HREQ ... result=refused effect=keep` followed by an `ACTION reply=2`
+for the same sync. Likewise a request deferred while the hero is busy (`result=deferred`) that the
+server never holds or never releases (refused before the hold, replaced in the one pending slot, or
+expired) is never predicted on the server, while the client predicts it when its busy time ends and
+may stop its hero: the server walks on until the next command. A re-anchor can step the hero back across a trigger volume's edge it just
+crossed (enter, exit, enter): accepted, the client is authoritative, pads teleport on the first enter
+and level triggers fire once; a dwell trigger (persistentTimer false) whose edge a re-anchor steps
+back over starts its dwell again, as it did on the stamps before (no hysteresis, INFERRED; unit test in
+herowalk_test). A click the client throws away also means the server can walk the hero to an older
+goal and through a pad, gate, horde trigger or the exit circle the player never walked into (none in
+the replays of play5 and play6, but a replay cannot see a dropped click). In DRIFT, dropped clicks
+look like a burst of type 3 commands about 200 ms apart and then a large drift on the next command;
+a single click walked to its end should not drift. An arrived walk resumes on a stamp more than
+0.5 m from where it ended (the client still on its last plan): a hero its client's repulsors pushed
+that far after it arrived is walked back toward the old goal on the server, until the next command
+(the push itself is small). A jump (a knockback, a slide, a leap, a pull) on an arrived hero moves the
+arrived walk's end to the landing, so a later stamp there does not walk the hero back
+(`hero-walk-arrived-stays-after-knockback`); a jump that starts and lands between two ticks is seen by
+the locomotion's jump count (`hero-walk-arrived-stays-after-short-pull`), and a stamp while the arrived
+hero is still in the air does not resume the walk (`hero-walk-arrived-stays-with-stamp-in-air`; INFERRED
+that a client sends one). Not covered: a client that lands later than the server (latency) and sends a
+stamp from its own flight after the server's landing. The same holds when the client's hero stopped
+short somewhere else (a click goal off the mesh its own graph snaps differently, a destructible): each
+command re-plans the server's still hero toward the old goal, which near a 2 m security pad or a gate
+can put it on one the player stands beside. Not changed: telling a still client hero from a slow one
+needs two stamps, and the first resumed walk has already moved; the checklist asks for it. A
+knockback or slide of a walking hero starts from the server's walked position (ObjectJump carries an
+absolute landing), so where the server's walk differs from the client's, the client hero flies from a
+spot it was not standing on; `HJUMP` gives that gap (the DRIFT before a jump is excused). With `HERO_PURSUIT_WALK` off, a
+pursuing hero stands at its request's stamp, as before, and so does a touch or pickup out of reach. A
+server walk on a hero (a charge) is re-planned only every 250 ms after a moving target, where the
+client plans every frame (HERO_MOVE_REPLAN; off, it is planned once).
+Teleporter links between mesh islands are not modelled: a stamp after a pad is excused by the raised
+input-sync stamp, which is all the drift check needs. Only horde doors are dynamic obstacles. A survey of
+the nouns that are not in the navmesh (affectsNavMesh false) but have a body (physicsType 1, fixed,
+over 1.5 m) or are NavPower dynamic walls (dynamicWall true), against every markerset:
+- zelems_1 (1-1) has no dynamicWall noun. It does have the destructible scitech instruments
+  (DEST_prefab_islands_instrument_scitech_3, 2.8 x 3.4 m, and _7, 8 x 10 m, at about 40 markers over its
+  Smart_Objects sets), standing on mesh (the zelems_1 mesh is not holed under them). With dynamicWall
+  false the client's planner does not avoid them, so whether its hero is held or slid by their bodies is
+  not known; the server walks through them. A large DRIFT near one (for example -157.5,52.7 or
+  198.7,627.6) is this.
+- Other levels: PHYS_design_object_block_3x3 (dynamicWall, 1607 markers in 66 sets, many in Obelisk,
+  Route and Teleporter sets of Spectra, infinity, tnx173, scaldron, cryos, verdanth and zelems_3/4),
+  rocks, trees and pet cages (dynamicWall), and the horde door's use on nocturna and cryos. NavPower
+  routes the client around a dynamic wall; the server's hero and NPC walks go through them. Before those
+  levels are played, treat them as GroundBoxes as the horde doors are (`CutPathAtBoxes`), or turn
+  `HERO_WALK` off there if a walk fires a once-only trigger it should not. Multiplayer: other clients still get the 0x91 and 0x95 at
+the move's goal, not the server's walk; and with `HERO_WALK` on, MoveObject no longer raises the
+position bit at the stamp, so other clients no longer get the stamp position in an ObjectUpdate either
+(single player is unaffected: the owner drops it, 0x538e40).
+
+### Hero position traces (for the next play test)
+
+Written to the server's script trace (live.txt) with `HERO_WALK` on or off; none of them changes
+anything. `scripts/npc_sync.py` ignores them (they are not in its KINDS).
+
+- `DRIFT object=<id> type=<cmd> held=<0|1> dt=<ms> drift=<m> dz=<m> server=x,y,z stamp=x,y,z
+  speed=<m/s> walk=<none|point|arrived|follow|server|jump> flag=<ok|fast|offmesh|excused> [stale=1]`,
+  on every command of a player's own hero, before its stamp is taken (`game/heropositioncheck.*`).
+  `drift` is across the ground (x, y) between where the server has the hero at that moment (the walk
+  read at the real time, `Locomotion::PositionNow`, not the last 50 ms tick) and the stamp; `dz` is
+  the stamp's height against the server's. `held` is the command's +0x3c (1 while a move is held
+  down). `dt` is the time since the last stamp taken. Flags (`game/herodrift.*`): `fast` when the stamp
+  is further from the last one than 1.25 x the hero's fastest speed (max of attributes 11 and 12,
+  times max(1, 1 + attribute 48)) x dt + 1.5 m; `offmesh` when the stamp is more than 1 m sideways
+  from the hero's mesh layer; `excused` after a server move (a teleport, seen as a raised input-sync
+  stamp; a jump; a server walk; a swap) or for a stale stamp, which is not judged. Both margins are
+  INFERRED, with no false positive in play5 and play6.
+- `DRIFTSUM object=<id> n=<count> median=<m> p90=<m> max=<m> over3=<n> fast=<n> offmesh=<n>
+  excused=<n>`, once a minute per hero: the DRIFT statistics of the minute (excused ones left out of
+  the drift numbers).
+- `HPOS object=<id> at=x,y,z goal=x,y,z speed=<m/s> left=<m> kind=<point|follow target=<id>|arrived>`,
+  every 250 ms while a player walk is under way (a follow re-planned every tick too) and once when it
+  arrived (HERO_WALK on only). A follow's goal is its target's position now.
+- `HREQ object=<id> ability=<id> when=<request|released> result=<refused|outofrange|pursue|inrange|deferred>
+  effect=<keep|end|follow>`, for a request of a walking hero (or one that starts a pursuit): what the
+  server predicts the client's check returned and what that does to the walk. `released` is a held
+  request the server let go; `deferred` one that came while the hero was busy.
+  `HREQ object=<id> ability=<id> when=reply8 result=noslot effect=keep`: a reply 8 the client re-aims
+  nothing for (no result 1 waits in its in-range slot), so the pursuit or walk goes on as it was.
+- `HNAV object=<id> route=<mesh|nomesh|offmesh|nopath> layer=<n> points=<n> window=<0|1> cut=<0|1>`,
+  when a player walk's route kind, window or door cut changes (not on every re-plan); `cut=1` when a
+  closed horde door cut it. A walk the server gives a hero (HERO_MESH_MOVES) writes one with
+  `server=1` when it is first planned (`window=1` when its point goal was clamped, HERO_MOVE_REPLAN).
+- `HMOVE object=<id> goal=x,y,z end=x,y,z window=<0|1> after=<id|0>`, each time a server walk on a
+  hero is planned again (HERO_MOVE_REPLAN): after its moving target (`after=` the target), or on past
+  its 15 m window.
+- `HWALK object=<id> end=<cause> at=x,y,z`, when HeroWalker ends a player walk: `request` (in range),
+  `pursuit` (out of range: the pursuit replaces it, or with HERO_PURSUIT_WALK off the hero stays),
+  `swap`, `death`, `dead` (a move for a dead hero), `undeploy`, `beamout`, `levelstart`, `stale`,
+  `nomesh` (the mesh could not place the hero or found no path, or no mesh is loaded and
+  `HERO_WALK_WITHOUT_MESH` is off: it stays put), `stopflag` (a type 3 with the stop flag 0x020),
+  `target` (a follow's target went away; with `server=1`, a charge's target, HERO_MOVE_REPLAN).
+- `HLAND object=<id> target=x,y,z landed=<x,y,z|none>`, when a hero's slide or knockback lands
+  somewhere other than its target (HERO_MESH_MOVES), or nowhere (no jump).
+- `HJUMP object=<id> kind=<jump|slide> from=x,y,z stamp=x,y,z gap=<m> age=<ms>`, when a script starts
+  a jump (JumpInDirection, a knockback) or a slide (SlideToPoint) of a player's hero: `from` is where
+  the server has the hero (its walk caught up), `stamp` its last command stamp, `age` how old that is.
+  A large `gap` with a small `age` means the client's hero flew from a spot it was not on.
+
+- `ENFORCE object=<id> flag=<fast|offmesh> at=x,y,z`, with `HERO_POSITION_ENFORCE` on only (default
+  off): the stamp was refused, the hero kept at `at` and its client snapped there by ObjectTeleport
+  (which raises the input-sync stamp, so the commands already on their way are stale and refused as
+  any after a teleport). INFERRED that the original server enforced anything; it is there to try if a
+  play test shows the client's hero somewhere the server's walk cannot follow.
+
+Reading them: with HERO_WALK off, DRIFTSUM's median is the frozen stamp's error (1.6-2.1 m in play5
+and play6); with it on it should drop to the walk's (0.2-0.4 m), with a tail from unsent clicks and
+repulsors. A `fast` or `offmesh` flag on a stamp that is not after a teleport is worth a look: either a
+margin is too tight or the client moved its hero in a way the server does not know (a jump, a push).
+A run of DRIFT lines with `walk=point` and a growing drift on the same goal means the server walks a
+different way than the client (a door, a repulsor, a click the client threw away).
 
 ## Fix order
 
@@ -491,3 +895,29 @@ The Stage 2a list in PLAN.md follows this order. Items 1-3 are small and need no
 The investigation's scripts and measurements (orbit.py, cursor.py, clientsim.py, the nav/bfx.py
 navmesh prototype, decompiles and findings.md) are kept outside the repo, next to the checkout in
 `../research/sync/`. They contain decompiled game code, so they stay out of the repo.
+
+## Deaths that cannot interrupt (DEATH_ANIMATION_RESEND)
+
+The client plays an animation state by its definition in three text tables of Creatures.package (type
+0x00339479: `animstate <name>`, its `anim` lines, `playbackMode`, `shouldInterruptSelf`,
+`shouldInterruptOthers`). Its state player (0x4d8e70, reached from the SetAnimationState handler 0x53a1f0
+through 0x4f3f20) starts a state over another animation only when the state has `shouldInterruptOthers`;
+a state it has no definition of does nothing, and nothing asks again later.
+
+Of the 54 death states 18 have neither flag: zlm_minn_sp_1, zlm_minn_sp_3 and zlm_lieu_sp_1's melee and
+critical deaths, zlm_boss_sp_death, and the generic critical deaths (cyber, plasma, bio, necro, spacetime,
+with and without knockback, and the melee critical knockback). gen_death_melee and gen_death_melee_crit
+interrupt. So a Zelem spider killed while its attack animation played (they interrupt, and last 1.1 to
+1.2 s) stood still until its body went: the play test's white spider of 1-2.
+
+`scripts/animstate_extract.py` (run by install.sh) writes every animstate's two flags to
+`data/serverdata/animstate/states.tsv`, which the server reads once (`AnimStates`). A creature's death
+state that has neither flag is sent again every 300 ms for 2.1 s (`DeathAnimationResends`,
+`Instance::SendDeathAnimation`): a repeat of a state already playing does nothing without
+`shouldInterruptSelf`, and the first one that comes after the attack animation starts the death. It stops
+when the body is gone, revived or shows another state. Heroes are left alone. Without the file, or with
+`DEATH_ANIMATION_RESEND` false, a death is sent once as before.
+
+INFERRED: that this dropped request is the freeze the play test saw (not confirmed on screen), and the
+2.1 s. Self-check `death-that-cannot-interrupt-is-sent-again`; doctests `animstates_test.cpp`.
+

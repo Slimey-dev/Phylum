@@ -142,6 +142,9 @@ namespace Game {
 			void SetInstanceId(uint64_t id);
 
 			void SetPart(const SporeNet::Part& part);
+			// An in-level item (LOOT_DROPS): asset hashes, level and the client rarity as they go out.
+			void SetItem(uint32_t rigblock, uint32_t suffix, uint32_t prefix, uint32_t prefixSecondary, int32_t level, int32_t clientRarity);
+			float GetDNAAmount() const { return mDNAAmount; }
 			void SetDNAAmount(float amount);
 			void SetCatalyst(const Catalyst& catalyst);
 
@@ -245,6 +248,10 @@ namespace Game {
 	class AI {
 		public:
 			explicit AI(Object& object);
+
+			// For the checks: how many times a mob's brain has run its gambits (process-wide), so a check
+			// with AI_MOBS on can prove brains ran.
+			static uint64_t BrainTicksForCheck();
 
 			void OnTick();
 
@@ -625,6 +632,7 @@ namespace Game {
 			uint64_t GetAnimationScriptStart() const;
 			// The last whole-body animation state sent (Instance::SendAnimationState, not an overlay's).
 			uint32_t GetLastAnimationState() const { return mLastAnimationState; }
+			uint64_t GetLastAnimationPlayTime() const { return mLastAnimationPlayTime; }
 			void SetAnimationScriptStart(uint64_t startedMs);
 
 			uint32_t GetInputSyncStamp() const;
@@ -657,6 +665,11 @@ namespace Game {
 
 			bool HasCollision() const;
 			void SetHasCollision(bool collision);
+			// Whether a shot can hit its body: nPhysics.SetObjectAsCollidable (the client's physics body,
+			// 0xa24400), which Behavior_Death turns off at a death and ability_burrow under ground. Not
+			// the networked mbHasCollision above. A dead creature's is off whatever a script asked.
+			bool IsBodyCollidable() const;
+			void SetBodyCollidable(bool collidable) { mBodyCollidable = collidable; }
 			// The last graphics state sent (Instance::SendObjectGfxState).
 			uint32_t GetGraphicsState() const { return mGraphicsState; }
 
@@ -666,6 +679,27 @@ namespace Game {
 			// A squad hero that is not deployed: hidden, and out of the world for searches.
 			bool IsInSquadReserve() const { return mInSquadReserve; }
 			void SetInSquadReserve(bool reserve) { mInSquadReserve = reserve; }
+
+			// nGameObject.MarkCantDropLoot (0xa03f40) clears the object's can-drop byte (+0x99, set to 1
+			// when the object is made, 0x9d1df0); the drop (0x9ce8d0, nGameObject.DropStuffForObject's
+			// path into 0x9ce140) does nothing for an object without it. Resurrect scripts and clones
+			// (modifier_resurrect, doppler and shadow-boss duplicates) mark theirs.
+			bool CanDropLoot() const { return mCanDropLoot; }
+			void MarkCantDropLoot() { mCanDropLoot = false; }
+
+			// Scenery the level places for its clients to show (LEVEL_DESTRUCTIBLES, docs/level-objects.md): a
+			// destructible machine the client leaves to the server. It does not think (its AI goes), runs no
+			// passive, takes no damage or healing from a script, and no area query finds it (ObjectManager), so
+			// neither the AI nor an area attack can pick it; it can still be named by id, as a hero's click
+			// names it. A breakable one (IsBreakable) can be hit.
+			bool IsLevelScenery() const { return mLevelScenery; }
+			void MarkLevelScenery();
+			// A piece of level scenery that can be hit and broken (LEVEL_BREAKABLES): it has health, a hero can
+			// target it, shots and untyped script area queries find it. Still no AI and no passive, and the
+			// server's own area queries (perception, trigger volumes, death witnesses) still leave it out.
+			bool IsBreakable() const { return mLevelScenery && mBreakable; }
+			// Gives a piece of scenery its combatant data at full health. False when its class gives it none.
+			bool MakeBreakable();
 
 			bool IsDirty() const;
 			void SetDirty(bool dirty);
@@ -819,7 +853,11 @@ namespace Game {
 			bool mbPlayerControlled = false;
 			bool mVisible = true;
 			bool mInSquadReserve = false;
+			bool mCanDropLoot = true;
+			bool mLevelScenery = false;
+			bool mBreakable = false;
 			bool mbHasCollision = true;
+			bool mBodyCollidable = true;
 			bool mDisableRepulsion = false;
 
 			std::bitset<ObjectDataBits::Count> mDataBits;

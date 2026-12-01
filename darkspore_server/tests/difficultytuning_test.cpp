@@ -79,3 +79,20 @@ TEST_CASE("missing health, damage and star values change nothing") {
 	CHECK(tuning.GetStarModeHealthMult() == 1.f);
 	CHECK(tuning.GetStarModeDamageMult() == 1.f);
 }
+
+TEST_CASE("item level ranges are read as x and y pairs") {
+	pugi::xml_document document;
+	REQUIRE(document.load_string(R"(
+		<difficultytuning>
+			<ItemLevelRange>
+				<entry><entry><x>1.00000</x><y>11.00000</y></entry></entry>
+				<entry><entry><x>12.00000</x><y>12.00000</y></entry></entry>
+			</ItemLevelRange>
+		</difficultytuning>)"));
+	const auto tuning = DifficultyTuning::FromXml(document.child("difficultytuning"));
+	CHECK(tuning.ItemLevelRangeCount() == 2);
+	CHECK(tuning.GetItemLevelRange(1).second == 11.f);
+	CHECK(tuning.GetItemLevelRange(2).first == 12.f);
+	CHECK(tuning.GetItemLevelRange(3).second == 0.f);
+	CHECK(tuning.GetItemLevelRange(0).second == 0.f);
+}

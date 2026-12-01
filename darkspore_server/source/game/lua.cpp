@@ -402,10 +402,24 @@ namespace Game {
 	Lua::Lua(Instance& game) : LuaBase(), mGame(game),
 		mConditions(std::make_unique<ConditionRegistry>([this](const std::string& line) { Trace(line); })) {}
 	Lua::~Lua() {
+		// Lua references must let go while the state still exists.
+		mEvents.Clear();
 		while (!mThreads.empty()) {
 			auto it = mThreads.begin();
 			delete it->second;
 			mThreads.erase(it);
+		}
+	}
+
+	void Lua::FireEvent(uint64_t generation, uint32_t id) {
+		auto call = mEvents.Take(generation, id);
+		if (!call) {
+			return;
+		}
+		const sol::protected_function_result result = call->callback(sol::as_args(call->args));
+		if (!result.valid()) {
+			const sol::error error = result;
+			std::cout << "AddEvent callback failed: " << error.what() << std::endl;
 		}
 	}
 
@@ -895,6 +909,13 @@ namespace Game {
 		mFinishOnDeath = mSelf.get_or("finishOnDeath", false);
 		mHasGlobalCooldown = mSelf.get_or("noGlobalCooldown", false) == false;
 		mShouldPursue = mSelf.get_or("shouldPursue", false);
+		// The field table gives faceTargetOnCreate a default of true (0xf89ddf pushes 1), shouldPursue false.
+		mFaceTargetOnCreate = mSelf.get_or("faceTargetOnCreate", true);
+		if (const sol::object allows = mSelf["allowsMovement"]; allows.is<double>()) {
+			mAllowsMovement = static_cast<int>(allows.as<double>());
+		} else if (allows.is<bool>()) {
+			mAllowsMovement = allows.as<bool>() ? 1 : 0;
+		}
 		// The field table 0xf895d0 gives minimumChannelTimeMs a default of 1500 (0x5dc); no hero channel sets it.
 		mChannelled = mSelf.get_or("channelled", false);
 		mMinimumChannelMs = static_cast<uint32_t>(std::max(0.0, mSelf.get_or("minimumChannelTimeMs", 1500.0)));
@@ -934,6 +955,14 @@ namespace Game {
 
 	bool Ability::ShouldPursue() const {
 		return mShouldPursue;
+	}
+
+	int Ability::AllowsMovement() const {
+		return mAllowsMovement;
+	}
+
+	bool Ability::FaceTargetOnCreate() const {
+		return mFaceTargetOnCreate;
 	}
 
 	std::optional<uint32_t> Ability::GetMinimumChannelMs() const {

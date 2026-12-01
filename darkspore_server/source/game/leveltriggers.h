@@ -115,6 +115,8 @@ namespace Game {
 			const LevelTriggerSpec* Get(uint32_t handle) const;
 			// Whether the trigger has fired (record + 0x3e), which ends a once-only one.
 			bool HasFired(uint32_t handle) const;
+			// Makes a spent once-only trigger fire again (the self-checks replay a zone).
+			void Rearm(uint32_t handle);
 			size_t Count() const;
 
 			// One tick. players is how many players are in the game, for AllPlayers. Exits come before
