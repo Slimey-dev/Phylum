@@ -251,9 +251,10 @@ namespace Game {
 		};
 		// The level's breakable machines that still stand (LEVEL_BREAKABLES), as DestroyAllDestructables
 		// counts them at its Init. INFERRED: the native count's own rule (which nouns register) was not
-		// read; these are the objects whose deaths the objective counts (NPC type Destructible, a marker id).
+		// read; these are the objects whose deaths the objective counts (NPC type Destructible, a marker id:
+		// Instance::CountObjectiveDestructibles).
 		engine["RegisteredDestructibles"] = [this] {
-			return static_cast<int>(mGame.CountBreakables());
+			return static_cast<int>(mGame.CountObjectiveDestructibles());
 		};
 
 		// Seconds of objective time (0xa05bc0: simulator+0x10, u64 ms, times 0.001).

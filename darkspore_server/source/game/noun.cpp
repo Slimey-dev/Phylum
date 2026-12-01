@@ -898,6 +898,7 @@ namespace Game {
 			}
 
 			mHasLocomotion = utils::xml_get_text_node<bool>(node, "hasLocomotion");
+			mHasGravityData = !utils::xml_get_text_node(node, "gravityData").empty();
 			mIsFlora = utils::xml_get_text_node<bool>(node, "isFlora");
 			mIsMineral = utils::xml_get_text_node<bool>(node, "isMineral");
 			mIsCreature = utils::xml_get_text_node<bool>(node, "isCreature");

@@ -90,9 +90,9 @@ namespace Game {
 				if (!Config::GetBool(ConfigKey::CONFIG_LEVEL_BREAKABLES)) {
 					return "the destructibles cannot be destroyed (LEVEL_BREAKABLES is off; RegisteredDestructibles is 0)";
 				}
-				const size_t breakables = CountBreakables();
+				const size_t breakables = CountObjectiveDestructibles();
 				if (breakables == 0) {
-					return "the level has no breakable machines";
+					return "the level has no breakable machines the objective counts";
 				}
 				return std::nullopt;
 			}
@@ -776,6 +776,109 @@ namespace Game {
 		return made;
 	}
 
+	void Instance::OnGravityForceChanged(uint32_t objectId) {
+		mGravitySources.insert(objectId);
+		if (mLua) {
+			if (const auto object = mObjectManager->Get(objectId)) {
+				const auto& gravity = object->GetGravityForce();
+				mLua->Trace(std::format("GRAVITY force object={} radius={:.2f} force={:.2f} forceForMover={:.2f}", objectId, gravity.radius,
+					gravity.force, gravity.forceForMover));
+			}
+		}
+	}
+
+	void Instance::UpdateGravityPulls() {
+		if (mGravitySources.empty() && mGravityPulled.empty()) {
+			return;
+		}
+		const bool on = Config::GetBool(ConfigKey::CONFIG_GRAVITY_PULL);
+		// The sources that still pull.
+		std::vector<ObjectPtr> sources;
+		for (auto it = mGravitySources.begin(); it != mGravitySources.end();) {
+			const auto source = mObjectManager->Get(*it);
+			if (!source || source->IsMarkedForDeletion()) {
+				it = mGravitySources.erase(it);
+				continue;
+			}
+			const auto& gravity = source->GetGravityForce();
+			if (on && gravity.radius > 0.f && gravity.forceForMover != 0.f) {
+				sources.push_back(source);
+			}
+			++it;
+		}
+
+		std::map<uint32_t, glm::vec3> wanted;
+		for (const auto& [_, player] : mPlayers) {
+			const auto hero = player ? player->GetDeployedCharacterObject() : nullptr;
+			if (!hero || hero->GetHealth() <= 0 || hero->IsMarkedForDeletion() || !hero->HasLocomotionData()) {
+				continue;
+			}
+			glm::vec3 velocity {};
+			for (const auto& source : sources) {
+				if (source->GetTeam() == hero->GetTeam()) {
+					continue;
+				}
+				const auto& gravity = source->GetGravityForce();
+				// Across the ground only: an orb that floats does not lift a hero.
+				glm::vec3 toSource = source->GetPosition() - hero->GetPosition();
+				toSource.z = 0.f;
+				const float distance = glm::length(toSource);
+				// At the centre there is no direction to go.
+				if (distance > gravity.radius || distance < 0.05f) {
+					continue;
+				}
+				// A negative number pulls in, a positive one pushes out.
+				velocity += toSource / distance * -gravity.forceForMover;
+			}
+			if (velocity != glm::vec3 {}) {
+				wanted[hero->GetId()] = velocity;
+			}
+		}
+
+		// Out of every radius: let go.
+		for (auto it = mGravityPulled.begin(); it != mGravityPulled.end();) {
+			if (wanted.contains(it->first)) {
+				++it;
+				continue;
+			}
+			// Only a hero still moved by the pull is stopped: one that walked off by itself, died or was
+			// swapped out keeps what it has.
+			if (const auto hero = mObjectManager->Get(it->first); hero && hero->HasLocomotionData() && hero->GetHealth() > 0 &&
+				!hero->IsInSquadReserve() && (hero->GetLocomotionData()->GetGoalFlags() & 0x008)) {
+				const auto& locomotion = hero->GetLocomotionData();
+				locomotion->ClearExternalVelocity();
+				MoveObject(hero, *locomotion, MoveOrigin::Server, "gravity released");
+			}
+			if (mLua) {
+				mLua->Trace(std::format("GRAVITY release hero={}", it->first));
+			}
+			it = mGravityPulled.erase(it);
+		}
+		// In one: pull, and again when the way to go has turned (cos 10 degrees) or the speed changed.
+		for (const auto& [heroId, velocity] : wanted) {
+			const auto hero = mObjectManager->Get(heroId);
+			const auto& locomotion = hero->GetLocomotionData();
+			// Skipped only while the hero still has the pull it was given: a walk of its own takes the
+			// external velocity off, and the pull is then given again.
+			const auto last = mGravityPulled.find(heroId);
+			if (last != mGravityPulled.end() && (locomotion->GetGoalFlags() & 0x008) && locomotion->GetExternalLinearVelocity() == last->second) {
+				const float speeds = glm::length(last->second) * glm::length(velocity);
+				const bool sameWay = speeds > 0.f && glm::dot(last->second, velocity) / speeds > 0.985f &&
+					std::abs(glm::length(last->second) - glm::length(velocity)) < 0.05f;
+				if (sameWay) {
+					continue;
+				}
+			}
+			locomotion->ApplyExternalVelocity(velocity);
+			MoveObject(hero, *locomotion, MoveOrigin::Server, "gravity pull");
+			mGravityPulled[heroId] = velocity;
+			if (mLua) {
+				mLua->Trace(std::format("GRAVITY pull hero={} velocity={:.2f},{:.2f},{:.2f} speed={:.2f}", heroId, velocity.x, velocity.y, velocity.z,
+					glm::length(velocity)));
+			}
+		}
+	}
+
 	void Instance::GiveDna(const PlayerPtr& picker, const ObjectPtr& pickerHero, const ObjectPtr& dna, int32_t amount) {
 		// INFERRED: the picker's player gets it.
 		mRewardLedger.AddDna(picker->GetId(), amount);
@@ -1160,6 +1263,15 @@ namespace Game {
 		size_t count = 0;
 		for (const auto& object : mObjectManager->GetActiveObjects()) {
 			count += object && !object->IsMarkedForDeletion() && object->IsBreakable() && object->GetHealth() > 0 ? 1 : 0;
+		}
+		return count;
+	}
+
+	size_t Instance::CountObjectiveDestructibles() const {
+		size_t count = 0;
+		for (const auto& object : mObjectManager->GetActiveObjects()) {
+			count += object && !object->IsMarkedForDeletion() && object->IsBreakable() && object->GetHealth() > 0 &&
+				object->GetNpcType() == NpcType::Destructible && object->GetMarkerId() != 0 ? 1 : 0;
 		}
 		return count;
 	}

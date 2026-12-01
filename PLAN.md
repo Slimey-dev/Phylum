@@ -1882,6 +1882,45 @@ come by the roll (the open item above), not this work. With `LATE_SCRIPT_FUNCTIO
 check passes (0 of 15 bound, 0 of 6 answers) and the other twelve are skipped. Not installed, play-tested or
 committed.
 
+### Before the next play test: enemy loot, the machines objective, the gravity orb (2026-12-01, the user's "can we do the loot from enemies and machine objective and gravity orb before I test")
+
+- [x] Enemy loot: `LOOT_DROPS` is now true by default (docs/loot.md "In-level drops"): DNA objects and item
+      containers on enemy deaths, picked up by walking over them or by a click. Nothing new was built: the
+      drop, pickup and cash-out checks already ran with it forced on. With it on by default the full and
+      both campaign suites changed no verdict. The DNA noun's own trigger is `DNA_Pickup` at radius 2, which
+      is the server's walk-over pickup; DNA_Follow belongs to something else. Catalysts drop from enemies
+      only from difficulty 4, so none in 1-1 to 1-3, as in the client's rule. Not seen in play: what the
+      client shows of a container and of the pickup. Not built: the lob of a drop.
+- [x] The "destroy the machines" objective, end to end: `campaign-level-NN-<level>-machines-objective-counts`
+      in the levels suite, for every level with breakable structures (docs/level-objects.md). The game's
+      script counted every break and sent the percent, and gave gold with all broken, in 1-1 to 3-1. In six
+      later levels (3-2, 4-1, 4-2, 4-3, 5-3, 5-4) it stayed short of gold with everything broken: the server
+      gave it every breakable as its starting count, and the script counts only those of NPC type
+      Destructible with a marker (Cryos stalagmites and most Citadel structures are Interactable). Fixed:
+      `Instance::CountObjectiveDestructibles` (INFERRED rule). All 27 levels with structures now reach gold. `PHYLUM_CHECK_LEVELS_MAX=<n>` runs the levels suite up to level n only.
+- [x] The gravity orb (docs/abilities.md "The gravity pull"): read in the client by a research agent
+      (`work-1128/notes8/gravity.md`). The client only stores the three numbers (radius, force,
+      forceForMover) and moves nothing: the pull was the original server's. The server now keeps them on the
+      nouns that have gravityData and, with `GRAVITY_PULL` true, pulls enemy heroes inside the radius by an
+      external velocity. Off by default: the whole rule is INFERRED and the server does not follow external
+      velocities, so it has to be seen at the Zelem boss (2-4) first. The orb is not in 1-1 or 1-2 (their
+      bosses are ZelemSpecialHaster_Captain and ZelemSpecialOne_Captain); it is the Zelem boss's and the
+      Scaldron boss's.
+
+An independent review of this round's diff found that the pull could be walked out of (the server compared
+with its own note of the pull, not with what the hero still had), that the objective check failed levels with
+few structures, and that two doc lines about the orb drop were stale with loot on; all fixed. It also
+confirmed that `GRAVITY_PULL` on stops a hero walking normally inside the radius, which is why it stays off.
+With loot on, DNA nobody walks over is lost at the level's end, and it goes to whoever picks it up.
+
+Checked on 2026-12-01 (build b95b6721): recap_tests 699/699; self-check `work-1128/main28-srv` 825 verdicts,
+against main24-srv none changed and gravity-force-pulls-heroes-in-its-radius new and good; campaign suite 50
+with AI off and with AI on (`main27-campaign*`, build 4b469de4, which differs only in one check of the full
+suite), none changed; levels suite `main27-levels` 117 verdicts: the 27 new machines-objective checks all
+good, and wrong only 18-4's horde (as before) and 12-4's (its tier-2 creatures, by the roll: wrong in three of
+the last five runs, good in two). No Lua error in any. Loot drops on by default changed no verdict; one check
+(`dna-is-picked-up-by-walking-over-it`) took stray DNA from another check once and now counts only its own.
+
 ## Server health
 
 Bugs and gaps noticed along the way that belong to no stage. Pick them up between stages.

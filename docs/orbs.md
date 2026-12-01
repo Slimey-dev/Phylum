@@ -49,7 +49,8 @@ crystaltuning), loot containers and DNA objects (bits 4, 8 and 0x10) are built b
 (off by default), with their pickups; see [loot.md](loot.md). With it off, a kill's DNA is collected at
 the kill (`LOOT_REWARDS`) and the catalysts keep the old stand-ins. An object marked by
 `nGameObject.MarkCantDropLoot` drops nothing at all on the client (0x9ce8d0, orbs included); the server
-skips its orbs only with `LOOT_DROPS` on, so the default orb drop stays as before.
+skips its orbs only with `LOOT_DROPS` on. That is the default since 2026-12-01, so a marked object (a doppler
+or Shadow boss copy, a mob raised by a resurrect modifier or the rezzing affix) now drops no orbs, as in the client.
 
 ## The tuning
 

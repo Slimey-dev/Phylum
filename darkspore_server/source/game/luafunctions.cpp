@@ -3233,7 +3233,6 @@ namespace Game {
 		object["CanDropLoot"] = &Object::CanDropLoot;
 		// By nGameObject's by-name lookup: SetGravityForce(id, x, y, z), TriggerFalseCollision(id).
 		object["SetGravityForce"] = &Object::SetGravityForce;
-		object["GetGravityForce"] = &Object::GetGravityForce;
 		object["TriggerFalseCollision"] = &Object::TriggerFalseCollision;
 		object["ForceClientUpdate"] = &Object::ForceClientUpdate;
 		object["SetOverlayAnimationState"] = &Object::SetOverlayAnimationState;

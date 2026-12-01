@@ -452,8 +452,8 @@ namespace Game {
 				mResurrectOrbs.OnKill();
 				const auto types = npcClass->GetDropTypes() & static_cast<uint32_t>(DropType::Orbs);
 				// The client skips the whole drop, orbs included, for an object marked by MarkCantDropLoot
-				// (0x9ce8d0). Only with LOOT_DROPS on does that reach the orbs, so the default orb drop is
-				// as before this stage.
+				// (0x9ce8d0). Only with LOOT_DROPS on does that reach the orbs. It is on by default since
+				// 2026-12-01, so a marked object (a doppler or Shadow boss copy, a resurrected mob) drops none.
 				const bool marked = !object->CanDropLoot() && Config::GetBool(ConfigKey::CONFIG_LOOT_DROPS);
 				if (types != 0 && OrbDropsOn() && !marked) {
 					const auto killer = killerId ? mObjectManager->Get(killerId) : nullptr;
@@ -896,6 +896,7 @@ namespace Game {
 
 			UpdateOrbs();
 			UpdateDnaPickups();
+			UpdateGravityPulls();
 			UpdateLevelEnd();
 
 			for (const auto& [_, player] : mPlayers) {

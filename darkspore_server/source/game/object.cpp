@@ -1615,6 +1615,15 @@ namespace Game {
 		return mAssetId;
 	}
 
+	bool Object::SetGravityForce(float radius, float force, float forceForMover) {
+		if (!mNoun || !mNoun->HasGravityData()) {
+			return false;
+		}
+		mGravityForce = { radius, force, forceForMover };
+		GetGame().OnGravityForceChanged(GetId());
+		return true;
+	}
+
 	bool Object::TriggerFalseCollision() {
 		if (!IsProjectile() || !HasLocomotionData()) {
 			return false;

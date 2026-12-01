@@ -518,11 +518,19 @@ namespace Game {
 			uint64_t GetAssetId() const;
 			// As nGameObject.GetAssetID gives it (0xa08070): the id in decimal.
 			std::string GetAssetIdText() const { return std::to_string(GetAssetId()); }
-			// nGameObject.SetGravityForce (0xa03670) writes three numbers to the object's +0x2ec part (+8). The
-			// client's physics pulls with it (the Zelem gravity orb, the Scaldron sinkhole's well). The server
-			// has no physics: it keeps the force and nothing reads it yet.
-			const glm::vec3& GetGravityForce() const { return mGravityForce; }
-			void SetGravityForce(float x, float y, float z) { mGravityForce = { x, y, z }; }
+			// nGameObject.SetGravityForce(id, radius, force, forceForMover) (0xa03670) writes the three numbers of
+			// the object's gravity component (object +0x2ec, the client's cGravityForce: +8 radius, +0xc force,
+			// +0x10 forceForMover, named in its reflection table at 0xf9b950). Only an object whose noun has
+			// gravityData has the component (0xa233d2: the Zelem gravity orb, the Scaldron sinkhole); for any
+			// other the call does nothing. The client stores the numbers and moves nothing with them: the pull
+			// was the original server's (Instance::UpdateGravityPulls, GRAVITY_PULL).
+			struct GravityForce {
+				float radius = 0;
+				float force = 0;
+				float forceForMover = 0;
+			};
+			const GravityForce& GetGravityForce() const { return mGravityForce; }
+			bool SetGravityForce(float radius, float force, float forceForMover);
 			// nGameObject.TriggerFalseCollision (0xa03700): a projectile is told it hit something that is no
 			// object, where it is now (its +0x298 part: collided on, the point its position, the object none).
 			// Its flight then ends as a hit on the ground. Nothing for an object that is no projectile.
@@ -884,7 +892,7 @@ namespace Game {
 			bool mInSquadReserve = false;
 			bool mCanDropLoot = true;
 			bool mWorthXP = true;
-			glm::vec3 mGravityForce {};
+			GravityForce mGravityForce;
 			bool mLevelScenery = false;
 			bool mBreakable = false;
 			bool mbHasCollision = true;

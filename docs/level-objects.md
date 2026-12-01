@@ -231,12 +231,20 @@ click them". Not play-tested. With `LEVEL_BREAKABLES` on (the default) a machine
   (`IsEnemy`, so heroes and mobs alike, INFERRED from the script's helper) and an effect on the machine.
   It ends with the machine (`machine-slow-aura-slows-until-broken`).
 - The DestroyAllDestructables objective is no longer left out when the level has breakable machines.
-  `nObjective.GetRegisteredDestructibles` is the number that still stand (`Instance::CountBreakables`;
-  INFERRED: the native count's rule was not read), and the script counts each Death whose object has NPC
-  type Destructible and a marker id: gold at 90 %, silver at 70 %, bronze at 50 %. The self-checks cover
+  The script counts each Death whose object has NPC type Destructible and a marker id: gold at 90 %, silver
+  at 70 %, bronze at 50 %. `nObjective.GetRegisteredDestructibles` is the number of standing breakables of
+  that kind (`Instance::CountObjectiveDestructibles`; INFERRED: the native count's rule was not read). Some
+  breakable structures are of another NPC type (Interactable: Cryos stalagmites, most of the Citadel's):
+  they break, and the objective does not count them. Counting every breakable, as the server did until
+  2026-12-01, left the objective short of gold with everything broken in six levels (3-2, 4-1, 4-2, 4-3,
+  5-3, 5-4), which the levels suite showed. The self-checks cover
   what the script reads (`machine-is-found-by-shots-and-scripts-only`: the count, the NPC type, the marker
-  id; `machine-explosion-breaks-its-neighbour`: the count going down), not the objective running; the
-  levels and campaign suites start it (`OBJECTIVE start ... name=DestroyAllDestructables`) without an error.
+  id; `machine-explosion-breaks-its-neighbour`: the count going down). The levels suite runs the objective
+  end to end in every level with breakable structures (`campaign-level-NN-<level>-machines-objective-counts`):
+  it scores the objective where the level stands (no medal below half broken), breaks every structure still
+  standing, and expects each break counted and sent as the script sends it (the percent broken, or the next
+  25 % step as a shown report when the percent has reached it; with fewer than four structures the steps lag
+  behind, so the last number sent is below 100), and gold. Not seen in play: how the client shows the progress and the medal.
 
 Its death (`Instance::OnObjectDeath`): it stays where it stood, at no health, in its "dead" graphics state
 (the broken prefab), whatever the hit (a critical kill deletes a creature's body, not a machine). Its DNA

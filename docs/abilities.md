@@ -160,8 +160,8 @@ Objects:
   field 12. `modifier_pull` sets it on what it drags.
 - `nGameObject.SetOverlayAnimationState(id, state)` (0xa01810) sends the state as an overlay at rate 1
   (0xa1fdd0). The server sends nothing for state 0.
-- `nGameObject.SetGravityForce(id, x, y, z)` (0xa03670) writes the object's +0x2ec part. Kept: the pull is
-  the client's physics, which the server does not have (the Zelem gravity orb, the Scaldron sinkhole).
+- `nGameObject.SetGravityForce(id, radius, force, forceForMover)` (0xa03670) writes the object's gravity
+  component (below, "The gravity pull").
 - `nGameObject.TriggerFalseCollision(id)` (0xa03700) tells a projectile it hit something that is no object,
   where it is now (its +0x298 part). The server ends the shot's flight as a hit on the ground and stops it.
   The Missile Tempest's support ability stops enemy shots with it. Approximate: a lobbed shot
@@ -200,6 +200,37 @@ Players and threads:
   first time it asks.
 - `nBehaviorTree.GetTargetObjectID()` (0xa003d0): the behavior's target. INFERRED: the agent's best target,
   as the server's behaviors carry none. Only `Behavior_MoveToRange` asks, which the server does not run.
+
+### The gravity pull (`GRAVITY_PULL`, off by default)
+
+Read from the client: an object whose noun names a `gravityData` asset (noun +0x134, checked at 0xa233d2: the
+Zelem gravity orb, the Scaldron sinkhole) gets a gravity component at object +0x2ec, made with the object
+(0xa23380). Its three numbers are named in its reflection table (0xf9b950): `radius` (+8), `force` (+0xc) and
+`forceForMover` (+0x10), all 0 at the start. `nGameObject.SetGravityForce` writes them and does nothing for an
+object without the component. The scripts pass (their bytecode, not the garbled decompile) the radius (8 for
+the orb, 10 for the sinkhole's well), the ranked projectile force (-200, -250, -300) and the ranked player
+force (-2, -2.5, -3), and all zeros at their end. Nothing in the client reads the numbers back: no code
+moves anything with them. A message carries them to clients (game message 0x41, wire id 0xC0, handler
+0x53a450: the object id, a field mask, a float per set bit), and the client only stores what it gets. The
+orb's and well's "wind" modifiers are effects only. So the pull was the original server's.
+
+What Phylum does: it keeps the three numbers on objects whose noun has `gravityData`. With `GRAVITY_PULL`
+true, each update every living deployed hero of another team within `radius` of such an object (centre to
+centre, across the ground) is given an external velocity of |forceForMover| toward it (away for a positive
+number). It is given again when the way to go has turned by about 10 degrees, when the speed has changed, or
+when the hero's own walk has taken it off. A hero still moved by it is stopped when it leaves every radius,
+the force is 0 again or the object is gone (`Instance::UpdateGravityPulls`, trace `GRAVITY force`, `pull`, `release`;
+self-check `gravity-force-pulls-heroes-in-its-radius`).
+
+INFERRED, all of the pull: that a negative number pulls in, that forceForMover is a speed in metres per
+second with no falloff inside the radius, that only other teams' heroes are moved, and that an external
+velocity is how to move them. Known to be approximate: the server does not follow an external velocity
+(sync.md, "External velocity is not simulated"): each pull ends the hero's own walk on the server and on the
+client, the server's copy of the hero stays where the pull began, and the release puts the hero back there
+with a visible snap. So with it on a hero inside the radius cannot walk normally. It needs the server to
+follow external velocities first. That is why it is off until it has
+been seen in play at the Zelem boss (2-4). Not done: shots are not bent (`force`), and the 0xC0 message is not
+sent (the client does nothing with it).
 
 Not bound, with the reason:
 - `nGameDirector.ActivateMinionSpawn` and `ActivateLieutenantSpawn` (0xa059b0, 0xa05a30, both into 0x9febc0):

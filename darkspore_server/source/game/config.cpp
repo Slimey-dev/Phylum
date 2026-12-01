@@ -120,6 +120,8 @@ namespace Game {
 				mConfig[CONFIG_LEVEL_TUNNELS] = value;
 			} else if (name == "LATE_SCRIPT_FUNCTIONS") {
 				mConfig[CONFIG_LATE_SCRIPT_FUNCTIONS] = value;
+			} else if (name == "GRAVITY_PULL") {
+				mConfig[CONFIG_GRAVITY_PULL] = value;
 			} else if (name == "DIRECTOR_FORCE_MARKERSETS") {
 				mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = value;
 			} else if (name == "ABILITY_UNLOCKS") {
@@ -234,7 +236,7 @@ namespace Game {
 		mConfig[CONFIG_LOOT_PACKAGE_PATH] = "data/../../../Data/AssetData_Binary.package";
 		mConfig[CONFIG_LOOT_REWARDS] = "true";
 		mConfig[CONFIG_SAVE_REWARDS] = "true";
-		mConfig[CONFIG_LOOT_DROPS] = "false";
+		mConfig[CONFIG_LOOT_DROPS] = "true";
 		// Off restores the stale game: removePlayer leaves the Instance running on the game port (the next
 		// mission joins it only with GAME_START_CHECK off too; both off is the old behaviour exactly).
 		mConfig[CONFIG_GAME_REMOVE_WHEN_EMPTY] = "true";
@@ -256,6 +258,7 @@ namespace Game {
 		// false: a tunnel's trigger does nothing, as before.
 		mConfig[CONFIG_LEVEL_TUNNELS] = "true";
 		mConfig[CONFIG_LATE_SCRIPT_FUNCTIONS] = "true";
+		mConfig[CONFIG_GRAVITY_PULL] = "false";
 		// false: a quit after a won level loses that level's progression, as before; only a Game Over keeps it.
 		mConfig[CONFIG_SAVE_PROGRESSION_AT_LEAVE] = "true";
 
@@ -383,6 +386,7 @@ namespace Game {
 				case CONFIG_HORDE_EVERY_LEVEL: return "HORDE_EVERY_LEVEL";
 				case CONFIG_LEVEL_TUNNELS: return "LEVEL_TUNNELS";
 				case CONFIG_LATE_SCRIPT_FUNCTIONS: return "LATE_SCRIPT_FUNCTIONS";
+				case CONFIG_GRAVITY_PULL: return "GRAVITY_PULL";
 				case CONFIG_SAVE_PROGRESSION_AT_LEAVE: return "SAVE_PROGRESSION_AT_LEAVE";
 				default: return "UNKNOWN";
 			}

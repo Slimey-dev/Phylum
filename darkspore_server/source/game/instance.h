@@ -440,6 +440,15 @@ namespace Game {
 			// radius 2, onStay DNA_Pickup, which the client leaves to the server) takes its DNA into its
 			// player's ledger, with a dna_pickup event. Each update.
 			void UpdateDnaPickups();
+			// The gravity pull (GRAVITY_PULL, docs/abilities.md "The gravity pull"). An object whose gravity force
+			// was set is remembered; each update, every living deployed hero of another team within the force's
+			// radius of it (centre to centre) is given an external velocity of |forceForMover| toward it (away
+			// for a positive number), sent again when its direction has turned by more than about 10 degrees,
+			// and cleared when the hero is out of every radius, the force is 0 again or the object is gone.
+			// INFERRED: the client holds no rule for it. Shots are not bent (the component's `force`).
+			void OnGravityForceChanged(uint32_t objectId);
+			void UpdateGravityPulls();
+			size_t GetGravityPulledCount() const { return mGravityPulled.size(); }
 			// One DNA drop taken by a hero now: nGameObject.DNAPickup (the game's DNA_Follow flies the DNA to a
 			// hero and then calls it). The client's is empty (0xa03fa0 -> 0x9c98b0), so what the original
 			// server did is INFERRED to be the pickup the server already makes when a hero stands on the DNA.
@@ -554,6 +563,13 @@ namespace Game {
 			size_t GetDeathResendCount() const { return mDeathResends.Count(); }
 			// The breakable machines that still stand (Object::IsBreakable with health left).
 			size_t CountBreakables() const;
+			// The standing breakables the DestroyAllDestructables objective counts when they break: NPC type
+			// Destructible with a marker id, as its script tests each death. Some breakable structures are of
+			// another NPC type (Cryos stalagmites and the Citadel's are Interactable): they break, and the
+			// objective does not count them. nObjective.GetRegisteredDestructibles gives this number.
+			// INFERRED: the native count's own rule was not read; with every breakable counted the levels
+			// with such structures could never reach the objective's gold.
+			size_t CountObjectiveDestructibles() const;
 			// nPlayer.PickupCrystal: the crystal into the player's first free slot (PickupCatalyst).
 			void PickupCrystalFor(const PlayerPtr& player, const ObjectPtr& crystal) { PickupCatalyst(player, crystal); }
 
@@ -757,6 +773,9 @@ namespace Game {
 			RewardLedger mRewardLedger;
 			// LOOT_DROPS: the DNA objects and their amounts, the item containers and their items.
 			std::map<uint32_t, int32_t> mDnaDrops;
+			// Objects whose gravity force was set, and the velocity each pulled hero was last given.
+			std::set<uint32_t> mGravitySources;
+			std::map<uint32_t, glm::vec3> mGravityPulled;
 			std::map<uint32_t, LootItem> mItemDrops;
 			uint64_t mNextLootDropId = 1;
 			std::unique_ptr<LootRandom> mLootRandom;

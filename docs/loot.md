@@ -11,7 +11,7 @@ they do not.
 | --- | --- | --- |
 | `LOOT_PACKAGE_PATH` | `data/../../../Data/AssetData_Binary.package` | The client package with the loot records. Opened read only, once at server start. Relative paths go through the `data` link, so the default finds `Darkspore/Data` from `DarksporeBin/Server` and from any folder whose `data` links there. |
 | `LOOT_REWARDS` | `true` | The cash-out by the game's rules (below). `false` sends the old placeholders byte for byte: four random parts with no affixes, DNA 50, no XP, this level's medals, chances 50/30, the vote panel's 30+30p DNA and 40+40p XP. |
-| `LOOT_DROPS` | `false` | In-level drops (below): DNA objects and item containers on enemy deaths, DNA picked up by walking over it. Off until a play test shows the client's side. With it off, a kill's DNA is collected at the kill. |
+| `LOOT_DROPS` | `true` | In-level drops (below): DNA objects and item containers on enemy deaths, DNA picked up by walking over it. On by default since 2026-12-01, at the user's request before the play test; what the client shows of it has not been seen in play. With it off, a kill's DNA is collected at the kill. |
 | `SAVE_REWARDS` | `true` | What a Cash Out hands over is credited to the account and saved (below), with a never-overwritten `<account>.xml.pre-loot` copy first. `false` shows the rewards only. Needs `LOOT_REWARDS`. |
 | `SAVE_PROGRESSION` | `true` | A won level raises the account's `chain_progression` at the same commit (below), so the MapRoom offers the next level. `false`: no grant carries a progression and `chain_progression` is never raised, as before. Needs `SAVE_REWARDS` and `LOOT_REWARDS`. |
 
@@ -237,7 +237,7 @@ fills it at each LevelComplete:
 - The account file's format is unchanged: a file saved by base4 reads and writes back byte for byte
   (tests/accountcopy_test.cpp on a copy of the user's account, with `DARKSPORE_ACCOUNT_COPY`).
 
-## In-level drops (`LOOT_DROPS`, off by default)
+## In-level drops (`LOOT_DROPS`, on by default since 2026-12-01)
 
 0x9ce140, the client's death drop, after its orb branch (docs/orbs.md), with the constants the client
 loads from ServerData resource 0x3b01d7f6 (loot scale 0.45 property 0x8c6d9f60, DNA chance 0.25
@@ -277,8 +277,12 @@ loads from ServerData resource 0x3b01d7f6 (loot scale 0.45 property 0x8c6d9f60, 
   modifier_persistent_npcaffix_rezzing and the doppler and shadow-boss clones mark theirs. Phylum binds
   it always (the scripts already ran past the call before: nGameObject's by-name lookup turns a missing
   name into a no-op), and a marked object gets no death drop (LOOT_DROPS), no kill DNA (LOOT_REWARDS) and
-  no DropStuffForObject drop. Its death orbs are skipped only with LOOT_DROPS on, so the default orb drop
-  is unchanged.
+  no DropStuffForObject drop. Its death orbs are skipped only with LOOT_DROPS on, which is the default since
+  2026-12-01: a marked object now drops no orbs either, as in the client.
+- With `LOOT_DROPS` on a kill's DNA is no longer credited at the kill: it lies where the enemy died until a
+  hero walks over it, and it goes to that hero's player. DNA nobody picks up is lost when the level ends, and
+  a drop has no lifetime (it stays until taken or the level goes). INFERRED: the original's rule for DNA left
+  lying was not found.
 - Not built: the lob (2.5 m over 0.5 s; drops are placed where they land), the boss obelisks' drop by
   the rule (1-1's markers have challengeValue 0, so they would drop nothing; they keep the old catalyst),
   reliable sends for the loot updates, 0x9ce8d0's deferred drop (an object with a pending-drop record at

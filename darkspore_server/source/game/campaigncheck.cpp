@@ -8,6 +8,7 @@
 #include "instance.h"
 #include "levelencounters.h"
 #include "levelexit.h"
+#include "levelobjectives.h"
 #include "leveldestructibles.h"
 #include "lua.h"
 #include "markersetroll.h"
@@ -841,11 +842,19 @@ namespace Game {
 				// what it needs that the server lacks is listed, not failed.
 				void RunLevels() {
 					std::vector<uint32_t> indices;
-					for (uint32_t index = 1; index <= 24; ++index) {
+					// PHYLUM_CHECK_LEVELS_MAX (check runs only): only the levels up to this index, for a quick run
+					// while working on one check. Unset: all of them.
+					const char* mostValue = std::getenv("PHYLUM_CHECK_LEVELS_MAX");
+					// Anything that is no number from 1 up counts as unset.
+					const int mostGiven = mostValue && *mostValue ? std::atoi(mostValue) : 0;
+					const uint32_t most = mostGiven >= 1 ? static_cast<uint32_t>(mostGiven) : 24u;
+					for (uint32_t index = 1; index <= std::min(most, 24u); ++index) {
 						indices.push_back(index);
 					}
-					for (const uint32_t index : { 0u, 25u, 48u, 72u }) {
-						indices.push_back(index);
+					if (mostGiven < 1) {
+						for (const uint32_t index : { 0u, 25u, 48u, 72u }) {
+							indices.push_back(index);
+						}
 					}
 					for (const uint32_t index : indices) {
 						CheckLevelStarts(index);
@@ -1016,6 +1025,7 @@ namespace Game {
 						CheckLevelHordeRuns(*run, index, name, gap);
 						CheckLevelStructuresBreak(*run, index, name, gap);
 						CheckLevelTunnelsWork(*run, index, name);
+						CheckLevelMachinesObjective(*run, index, name);
 					}
 				}
 
@@ -1189,6 +1199,154 @@ namespace Game {
 					const size_t errors = ConsoleErrors(log) + CountIn(run, "ERROR", from);
 					Report(verdict, good == summary.tunnelMarkers.size() && errors == 0,
 						std::format("tunnels={} through={} errors={} |{}", summary.tunnelMarkers.size(), good, errors, details));
+				}
+
+				// The "destroy the machines" objective, end to end, in every level that has breakable structures
+				// (LEVEL_BREAKABLES): the game's own objective_DestroyAllDestructables counts each break of a
+				// structure with a marker against the number that stood at its Init, sends the percent broken
+				// (a shown report at each 25 %), and its ObjectiveStatus gives no medal below half, bronze from
+				// half, silver from 70 % and gold from 90 %. The check scores it where the level stands after the
+				// structure check, breaks the rest one by one, and scores it again: gold. Runs after the other
+				// checks of the level, which need standing structures.
+				void CheckLevelMachinesObjective(CampaignGame& run, uint32_t index, const std::string& name) {
+					auto& game = *run.game;
+					auto* objectives = game.GetLevelObjectives();
+					const auto* made = game.GetDestructibles();
+					auto& objects = game.GetObjectManager();
+					// The breakable structures, and among them those the objective counts (NPC type Destructible, a
+					// marker id: Instance::CountObjectiveDestructibles).
+					std::vector<ObjectPtr> breakable;
+					std::vector<ObjectPtr> structures;
+					if (made) {
+						for (const auto& entry : made->GetMade()) {
+							if (const auto object = objects.Get(entry.objectId); object && object->IsBreakable()) {
+								breakable.push_back(object);
+								if (object->GetNpcType() == NpcType::Destructible && object->GetMarkerId() != 0) {
+									structures.push_back(object);
+								}
+							}
+						}
+					}
+					if (!objectives || structures.empty()) {
+						return;
+					}
+					const std::string verdict = std::format("campaign-level-{:02}-{}-machines-objective-counts", index, name);
+					auto& system = objectives->GetSystem();
+					const auto* definition = system.FindByName("DestroyAllDestructables");
+					if (!definition) {
+						Report(verdict, false, "no script registers DestroyAllDestructables");
+						return;
+					}
+					const uint32_t id = definition->id;
+					const auto player = run.Player();
+					const auto hero = player ? player->GetDeployedCharacterObject() : nullptr;
+					const auto standingNow = [&] {
+						return static_cast<size_t>(std::ranges::count_if(structures, [](const ObjectPtr& object) {
+							return !object->IsMarkedForDeletion() && object->GetHealth() > 0.f;
+						}));
+					};
+
+					std::ostringstream console;
+					auto* consoleBuffer = std::cout.rdbuf(console.rdbuf());
+					const size_t from = run.trace->size();
+
+					// Running since the level's start, or started here. Its count at its Init is not kept where the
+					// check can read it, so it is worked out: the script sends one update for every break it counts,
+					// so the breaks counted so far are its updates so far, and what it counted at its Init is those
+					// plus what still stands. (A structure broken earlier may be gone from the level by now.)
+					const bool ranBefore = system.IsRunning(id);
+					const size_t updatesBefore = CountIn(run, std::format("OBJECTIVE update objective={} ", id), 0);
+					size_t starting = updatesBefore + standingNow();
+					if (!ranBefore) {
+						starting = standingNow();
+						game.StartObjectives({ "DestroyAllDestructables" });
+					}
+					const bool running = system.IsRunning(id);
+					if (starting == 0) {
+						// Started here with every structure already broken by the checks before: nothing to count.
+						std::cout.rdbuf(consoleBuffer);
+						std::cout << console.str();
+						Report(verdict, running, std::format("running={} startedHere=true structures={} counted=0: none left standing, nothing counted",
+							running, structures.size()));
+						return;
+					}
+					const auto medalFor = [starting](size_t destroyed) {
+						const double share = starting ? static_cast<double>(destroyed) / static_cast<double>(starting) : 0.0;
+						return share >= 0.9 ? ObjectiveStatus::Gold : share >= 0.7 ? ObjectiveStatus::Silver : share >= 0.5 ? ObjectiveStatus::Bronze :
+							ObjectiveStatus::Failed;
+					};
+					const size_t destroyedBefore = ranBefore ? updatesBefore : 0;
+					objectives->Score({ 0 });
+					const auto medalBefore = system.GetState(id, 0);
+					const bool beforeGood = medalBefore == medalFor(destroyedBefore);
+
+					// The rest, one by one as a hero's hit breaks it (an explosion may take neighbours along).
+					size_t hits = 0;
+					// (Every breakable is broken: one the objective does not count must not move its numbers.)
+					for (const auto& object : breakable) {
+						if (object->IsMarkedForDeletion() || object->GetHealth() <= 0.f) {
+							continue;
+						}
+						object->SetHealth(0.f);
+						game.OnObjectDeath(object, false, false, hero ? hero->GetId() : 0);
+						++hits;
+						Run(run, 60);
+					}
+					Run(run, 500);
+					const size_t left = standingNow();
+					const size_t breaks = CountIn(run, "BREAK object=", from);
+					// The script's sends: the percent in data slot 0, and the shown reports.
+					const auto updateTag = std::format("OBJECTIVE update objective={} ", id);
+					size_t updates = 0;
+					size_t shown = 0;
+					int32_t lastPercent = -1;
+					for (size_t i = from; i < run.trace->size(); ++i) {
+						const auto& line = (*run.trace)[i];
+						if (!line.starts_with(updateTag)) {
+							continue;
+						}
+						++updates;
+						shown += line.find(" show=true ") != std::string::npos || line.find(" show=1 ") != std::string::npos ? 1 : 0;
+						if (const auto at = line.find(" data="); at != std::string::npos) {
+							lastPercent = std::atoi(line.c_str() + at + 6);
+						}
+					}
+					objectives->Score({ 0 });
+					const auto medalAfter = system.GetState(id, 0);
+					std::cout.rdbuf(consoleBuffer);
+					const std::string log = console.str();
+					std::cout << log;
+					const size_t errors = ConsoleErrors(log) + CountIn(run, "ERROR", from);
+
+					// What the script sends, replayed (objective_DestroyAllDestructables' HandleEvent): at each death
+					// the percent broken, or, once the percent has reached the next 25 % step, that step as a shown
+					// report, the step then going up by 25. So few structures leave the last number below 100.
+					int32_t expectedLast = -1;
+					size_t expectedUpdates = 0;
+					size_t expectedShown = 0;
+					{
+						double step = 25.0;
+						for (size_t destroyed = 1; destroyed <= starting; ++destroyed) {
+							const double percent = static_cast<double>(destroyed) / static_cast<double>(starting) * 100.0;
+							const bool report = percent >= step;
+							const double sent = report ? step : percent;
+							step += report ? 25.0 : 0.0;
+							if (destroyed > destroyedBefore) {
+								++expectedUpdates;
+								expectedShown += report ? 1 : 0;
+								expectedLast = static_cast<int32_t>(sent);
+							}
+						}
+					}
+					// Every break still to come was counted and sent as the script sends it, then gold.
+					const bool counted = hits == 0 || (breaks >= hits && left == 0 && updates == expectedUpdates && shown == expectedShown && lastPercent == expectedLast);
+					const bool good = running && beforeGood && left == 0 && counted && medalAfter == ObjectiveStatus::Gold && errors == 0;
+					Report(verdict, good,
+						std::format("running={} startedHere={} breakable={} counted={} brokenBefore={} medalBefore={} (expected {}) hits={} breaks={} left={} "
+							"updates={}/{} shownReports={}/{} lastPercent={}/{} medalAfter={} errors={}",
+							running, !ranBefore, breakable.size(), starting, destroyedBefore, static_cast<int>(medalBefore),
+							static_cast<int>(medalFor(destroyedBefore)), hits, breaks, left, updates, expectedUpdates, shown, expectedShown, lastPercent,
+							expectedLast, static_cast<int>(medalAfter), errors));
 				}
 
 				// Every kind of breakable structure the level makes (LEVEL_BREAKABLES: a DestructibleOrnament with a combatant

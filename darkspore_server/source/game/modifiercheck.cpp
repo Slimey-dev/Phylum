@@ -2153,18 +2153,24 @@ namespace {
 				const auto hero = player->GetDeployedCharacterObject();
 				const auto before = mGame.GetRewardLedger().Dna(player->GetId());
 				bool farAway = false;
+				// This DNA's own pickups, by the trace: with LOOT_DROPS on by default another check's kill may
+				// have left DNA lying within reach, which the hero takes too.
+				std::vector<std::string> pickups;
 				if (hero && dna) {
 					hero->SetPosition(base + glm::vec3(30.f, 0.f, 0.f));
 					mGame.UpdateDnaPickups();
 					farAway = mGame.GetRewardLedger().Dna(player->GetId()) == before && !dna->IsMarkedForDeletion();
 					hero->SetPosition(dna->GetPosition() + glm::vec3(1.f, 0.f, 0.f));
-					mGame.UpdateDnaPickups();
-					mGame.UpdateDnaPickups();
+					pickups = TraceWith({ std::format("LOOT dna pickup player={} object={} amount={} ", player->GetId(), dna->GetId(), expectedDna) }, [&] {
+						mGame.UpdateDnaPickups();
+						mGame.UpdateDnaPickups();
+					});
 				}
 				const auto after = mGame.GetRewardLedger().Dna(player->GetId());
-				Report("dna-is-picked-up-by-walking-over-it", hero && dna && farAway && after == before + expectedDna && dna->IsMarkedForDeletion(),
-					std::format("hero={} farAwayKept={} ledger={}->{} amount={} removed={}", hero != nullptr, farAway, before, after, expectedDna,
-						dna && dna->IsMarkedForDeletion()));
+				Report("dna-is-picked-up-by-walking-over-it",
+					hero && dna && farAway && pickups.size() == 1 && after >= before + expectedDna && dna->IsMarkedForDeletion(),
+					std::format("hero={} farAwayKept={} ledger={}->{} amount={} pickedUpOnce={} removed={}", hero != nullptr, farAway, before, after,
+						expectedDna, pickups.size() == 1, dna && dna->IsMarkedForDeletion()));
 
 				// crystal-drops-from-difficulty-4: the 1-1 captain (challenge 75: 11 %) drops a crystaltuning
 				// crystal at difficulty 4 and none at 1.
@@ -5825,6 +5831,105 @@ namespace {
 				CheckSmallScriptFunctions();
 				CheckChannelingAndThreadId();
 				CheckSquadScriptFunctions();
+				CheckGravityPull();
+			}
+
+			// The gravity pull (GRAVITY_PULL, set on here only). The Zelem gravity orb's noun has gravityData, so
+			// nGameObject.SetGravityForce(id, radius, force, forceForMover) reaches its component (0xa03670); a
+			// plain mob has none. With the force set, a living deployed hero of another team inside the radius
+			// gets an external velocity of |forceForMover| straight at the orb, one outside gets none, and it
+			// is let go when it leaves the radius and when the force is set to 0. With GRAVITY_PULL off the
+			// force is kept and nobody is pulled.
+			void CheckGravityPull() {
+				constexpr const char* name = "gravity-force-pulls-heroes-in-its-radius";
+				const auto player = mGame.GetPlayerByIndex(0);
+				auto orb = SpawnNoun("ZelemGravityOrb.Noun");
+				if (!player || !orb) {
+					Report(name, false, std::format("player={} orb={}", player != nullptr, orb != nullptr));
+					return;
+				}
+				Game::Character character;
+				character.SetNoun(utils::hash_id("PC_SN_Tank.Noun"));
+				character.SetMaxHealth(200.f);
+				character.SetHealth(200.f);
+				player->SetCharacter(std::move(character), 0);
+				player->SwapCharacter(0);
+				const auto hero = player->GetDeployedCharacterObject();
+				if (!hero || !hero->HasLocomotionData()) {
+					Report(name, false, "no hero");
+					orb->MarkForDeletion();
+					return;
+				}
+				const glm::vec3 base(560.f, 700.f, 0.f);
+				orb->SetPosition(base);
+				orb->SetTeam(2);
+				hero->SetTeam(1);
+				hero->SetPosition(base + glm::vec3(5.f, 0.f, 0.f));
+				Wait(60);
+				const auto pulled = [&] { return hero->GetLocomotionData()->GetExternalLinearVelocity(); };
+				const auto set = [&](float radius, float force, float mover) {
+					return mState.safe_script(std::format("nGameObject.SetGravityForce({}, {}, {}, {})", orb->GetId(), radius, force, mover),
+						sol::script_pass_on_error).valid();
+				};
+
+				// Off: the force is kept, nobody moves.
+				bool called = set(8.f, -200.f, -2.f);
+				mGame.UpdateGravityPulls();
+				const bool kept = orb->GetGravityForce().radius == 8.f && orb->GetGravityForce().force == -200.f && orb->GetGravityForce().forceForMover == -2.f;
+				const bool offStill = pulled() == glm::vec3(0.f) && mGame.GetGravityPulledCount() == 0;
+
+				bool inside = false, straight = false, outside = false, back = false, zeroed = false, pushed = false;
+				std::vector<std::string> lines;
+				{
+					ScopedConfig on(Game::ConfigKey::CONFIG_GRAVITY_PULL, "true");
+					lines = TraceWith({ "GRAVITY " }, [&] {
+						mGame.UpdateGravityPulls();
+						// 5 m east of the orb: 2 m/s west.
+						inside = mGame.GetGravityPulledCount() == 1;
+						straight = glm::distance(pulled(), glm::vec3(-2.f, 0.f, 0.f)) < 0.01f;
+						// The hero's own walk takes the pull off; the next update gives it again.
+						hero->GetLocomotionData()->Stop();
+						const bool walkedOff = pulled() == glm::vec3(0.f);
+						mGame.UpdateGravityPulls();
+						straight = straight && walkedOff && glm::distance(pulled(), glm::vec3(-2.f, 0.f, 0.f)) < 0.01f;
+						// Out of the radius: let go.
+						hero->SetPosition(base + glm::vec3(9.f, 0.f, 0.f));
+						mGame.UpdateGravityPulls();
+						outside = mGame.GetGravityPulledCount() == 0 && pulled() == glm::vec3(0.f);
+						// Back in from the north: 2 m/s south.
+						hero->SetPosition(base + glm::vec3(0.f, 6.f, 0.f));
+						mGame.UpdateGravityPulls();
+						back = mGame.GetGravityPulledCount() == 1 && glm::distance(pulled(), glm::vec3(0.f, -2.f, 0.f)) < 0.01f;
+						// The force set to 0, as the orb's script does at its end.
+						called = set(0.f, 0.f, 0.f) && called;
+						mGame.UpdateGravityPulls();
+						zeroed = mGame.GetGravityPulledCount() == 0 && pulled() == glm::vec3(0.f);
+						// A positive number pushes away.
+						called = set(8.f, 0.f, 3.f) && called;
+						mGame.UpdateGravityPulls();
+						pushed = glm::distance(pulled(), glm::vec3(0.f, 3.f, 0.f)) < 0.01f;
+						// Its own team is left alone.
+						hero->SetTeam(2);
+						mGame.UpdateGravityPulls();
+						pushed = pushed && mGame.GetGravityPulledCount() == 0;
+						hero->SetTeam(1);
+					});
+				}
+				const auto count = [&lines](std::string_view tag) {
+					return std::count_if(lines.begin(), lines.end(), [tag](const std::string& line) { return line.starts_with(tag); });
+				};
+				Report(name, called && kept && offStill && inside && straight && outside && back && zeroed && pushed && count("GRAVITY pull ") == 4 &&
+					count("GRAVITY release ") == 3,
+					std::format("called={} forceKept={} offPullsNobody={} insidePulled={} straightAtOrb={} outsideReleased={} backIn={} zeroReleases={} "
+						"positivePushesNotOwnTeam={} pulls={} releases={}", called, kept, offStill, inside, straight, outside, back, zeroed, pushed,
+						count("GRAVITY pull "), count("GRAVITY release ")));
+
+				orb->MarkForDeletion();
+				hero->MarkForDeletion();
+				player->SetCharacter(Game::Character(), 0);
+				player->SwapCharacter(0);
+				mGame.GetObjectManager().Update(0.05f);
+				mGame.UpdateGravityPulls();
 			}
 
 			// The three functions 1-4's Shadow boss scripts call. nGameObject.MarkNotWorthXP (0xa03f70) marks the
@@ -6126,7 +6231,8 @@ namespace {
 							loose ~= nil and owned ~= nil
 					)lua", first->GetId(), shot->GetId()));
 					const bool valid = result.valid();
-					const bool gravity = first->GetGravityForce() == glm::vec3(1.5f, -2.f, 3.f) && second->GetGravityForce() == glm::vec3(0.f);
+					// A plain mob's noun has no gravityData, so it has no gravity component: the call does nothing.
+					const bool gravity = first->GetGravityForce().radius == 0.f && first->GetGravityForce().forceForMover == 0.f;
 					const bool collision = valid && !result.get<bool>(0) && result.get<bool>(1) && shot->HasLocomotionData() &&
 						shot->GetLocomotionData()->HasCollided() && !(first->HasLocomotionData() && first->GetLocomotionData()->HasCollided());
 					const bool owner = valid && result.get<uint32_t>(2) == 0 && result.get<uint32_t>(3) == first->GetId() && result.get<uint32_t>(4) == 0 &&

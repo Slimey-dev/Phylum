@@ -189,8 +189,9 @@ namespace Game {
 		CONFIG_SAVE_REWARDS,
 		// true drops in-level loot by the client's death drop (0x9ce140, docs/loot.md): item containers
 		// by rarity and DNA objects, which a hero picks up by walking over them; picked-up items reach the
-		// account at the Cash Out. false (the default): no item or DNA objects, a kill's DNA is collected
-		// at the kill. Off until a play test shows the client's side (the containers, the pickup).
+		// account at the Cash Out. false: no item or DNA objects, a kill's DNA is collected at the kill.
+		// On by default since 2026-12-01 (the user asked for enemy loot before the play test); what the
+		// client shows of it (the containers, the pickup) has not been seen in play.
 		CONFIG_LOOT_DROPS,
 		// true (docs/campaign.md, "When a game goes"): a game whose last player left (Blaze removePlayer, a
 		// logout, a new login of that player) is removed once its client has disconnected (or 10 s on, a
@@ -282,6 +283,11 @@ namespace Game {
 		// The script functions bound on 2026-12-01 (docs/abilities.md "Functions the later levels and heroes
 		// call"). False takes them away again: the scripts that call them fail or get nothing, as before.
 		CONFIG_LATE_SCRIPT_FUNCTIONS,
+		// true: an object with a gravity force (nGameObject.SetGravityForce: the Zelem boss's gravity orb, the
+		// Scaldron sinkhole) drags the enemy heroes inside its radius toward it (docs/abilities.md "The gravity
+		// pull"). INFERRED, all of it: the client only stores the numbers. false (the default until it is seen
+		// in play): the force is kept and nothing moves.
+		CONFIG_GRAVITY_PULL,
 		// true (the default; needs SAVE_PROGRESSION): a player who leaves a game (removePlayer, a logout, a new
 		// login) after winning levels of its run, with no Cash Out handed over and not at the vote after a win,
 		// keeps those levels, as a Game Over keeps them: at the leave (GameManager::RemovePlayer, before the

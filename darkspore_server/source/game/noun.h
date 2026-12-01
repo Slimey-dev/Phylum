@@ -714,6 +714,8 @@ namespace Game {
 			MovementType GetMovementType() const;
 
 			bool HasLocomotion() const;
+			// The noun names a gravityData asset (noun +0x134): its objects get the gravity component (0xa233d2).
+			bool HasGravityData() const { return mHasGravityData; }
 			bool IsCreature() const;
 			// hasCombatantComponent: a creature has one, and so has a destructible machine.
 			bool HasCombatantComponent() const { return mHasCombatantComponent; }
@@ -761,6 +763,7 @@ namespace Game {
 			MovementType mMovementType = MovementType::Default;
 
 			bool mHasLocomotion = false;
+			bool mHasGravityData = false;
 			bool mIsFlora = false;
 			bool mIsMineral = false;
 			bool mIsCreature = false;
