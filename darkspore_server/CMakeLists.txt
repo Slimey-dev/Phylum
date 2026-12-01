@@ -155,6 +155,7 @@ add_executable(recap_tests
     tests/netreport_test.cpp
     tests/gambitreach_test.cpp
     tests/rangepoint_test.cpp
+    tests/linepoint_test.cpp
     tests/hitdescriptors_test.cpp
     tests/attributemirror_test.cpp
     tests/facing_test.cpp

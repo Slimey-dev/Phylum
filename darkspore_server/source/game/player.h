@@ -95,6 +95,11 @@ namespace Game {
 			bool IsAbilityUnlocked(uint32_t abilityIndex) const;
 			// How many abilities are unlocked (LabsPlayer field 21, client player + 0x1370).
 			int32_t GetUnlockedAbilityCount() const;
+			// nPlayer.UnlockSecondCreature (0xa050c0): one more squad place, while the count is 1 or less. The
+			// server starts every player with all places (0xFF), so outside a test this changes nothing.
+			uint32_t GetLockedDeckIndexMin() const { return mLockedDeckIndexMin; }
+			void SetLockedDeckIndexMin(uint32_t count);
+			void UnlockSecondCreature();
 			// The count the level starts with (AbilityUnlocks::StartCount), sent in the next update.
 			void ResetAbilityUnlocks();
 			// nPlayer.UnlockNextAbility (0xa05120): one more unlocked, sent in the next update. Gives

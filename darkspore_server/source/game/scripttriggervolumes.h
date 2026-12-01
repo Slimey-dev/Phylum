@@ -44,6 +44,8 @@ namespace Game {
 			// ownerId 0 makes a volume that stays where it is put. Returns its handle, never 0.
 			uint32_t Add(const TriggerArea& shape, ScriptTriggerCallbacks callbacks, uint32_t ownerId = 0);
 			bool Remove(uint32_t volume);
+			// The object a volume follows (AttachTriggerVolume), 0 for a volume that stays put or is not there.
+			uint32_t OwnerOf(uint32_t volume) const;
 
 			// After the objects have moved this tick.
 			void Update(const ObjectManager& objects);

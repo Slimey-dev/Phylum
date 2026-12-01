@@ -516,6 +516,27 @@ namespace Game {
 			void OnRemoved();
 
 			uint64_t GetAssetId() const;
+			// As nGameObject.GetAssetID gives it (0xa08070): the id in decimal.
+			std::string GetAssetIdText() const { return std::to_string(GetAssetId()); }
+			// nGameObject.SetGravityForce (0xa03670) writes three numbers to the object's +0x2ec part (+8). The
+			// client's physics pulls with it (the Zelem gravity orb, the Scaldron sinkhole's well). The server
+			// has no physics: it keeps the force and nothing reads it yet.
+			const glm::vec3& GetGravityForce() const { return mGravityForce; }
+			void SetGravityForce(float x, float y, float z) { mGravityForce = { x, y, z }; }
+			// nGameObject.TriggerFalseCollision (0xa03700): a projectile is told it hit something that is no
+			// object, where it is now (its +0x298 part: collided on, the point its position, the object none).
+			// Its flight then ends as a hit on the ground. Nothing for an object that is no projectile.
+			bool TriggerFalseCollision();
+			// nPhysics.ForceClientUpdate (0xa00360): position, orientation and velocity are sent again.
+			void ForceClientUpdate();
+			// nGameObject.SetOverlayAnimationState (0xa01810): the state is sent as an overlay.
+			void SetOverlayAnimationState(uint32_t state);
+			// nGameObject.IsVaporized (0xa02ac0): the combatant data's corpse state is 2.
+			bool IsVaporized() const;
+			// nGameObject.SetOverrideMoveAnimationState and Reset (0xa01f00, 0xa02210) write the object's +0xc0,
+			// which goes to clients as field 12.
+			uint32_t GetOverrideMoveAnimationState() const { return mOverrideMoveIdleAnimationState; }
+			void SetOverrideMoveAnimationState(uint32_t state);
 			void SetAssetId(uint64_t assetId);
 
 			const NounPtr& GetNoun() const;
@@ -687,6 +708,14 @@ namespace Game {
 			bool CanDropLoot() const { return mCanDropLoot; }
 			void MarkCantDropLoot() { mCanDropLoot = false; }
 
+			// nGameObject.MarkNotWorthXP (0xa03f70) clears the byte after it (+0x9a, set to 1 with +0x99 when
+			// the object is made, 0x9d1fd6). Nothing in the client reads it: what it stopped was the original
+			// server's. The Shadow boss's duplicates are marked. INFERRED: that a kill of a marked object
+			// gave no XP there. Here XP is given per finished level (xpaward.h), so the flag is kept and
+			// nothing reads it yet.
+			bool IsWorthXP() const { return mWorthXP; }
+			void MarkNotWorthXP() { mWorthXP = false; }
+
 			// Scenery the level places for its clients to show (LEVEL_DESTRUCTIBLES, docs/level-objects.md): a
 			// destructible machine the client leaves to the server. It does not think (its AI goes), runs no
 			// passive, takes no damage or healing from a script, and no area query finds it (ObjectManager), so
@@ -854,6 +883,8 @@ namespace Game {
 			bool mVisible = true;
 			bool mInSquadReserve = false;
 			bool mCanDropLoot = true;
+			bool mWorthXP = true;
+			glm::vec3 mGravityForce {};
 			bool mLevelScenery = false;
 			bool mBreakable = false;
 			bool mbHasCollision = true;

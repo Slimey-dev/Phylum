@@ -266,6 +266,11 @@ loads from ServerData resource 0x3b01d7f6 (loot scale 0.45 property 0x8c6d9f60, 
   (0xa17970), the noun one of crystaltuning's by weight among those whose level range holds it (0xa18390).
   It drops with its catalyst's LootData and is picked up by the server's own crystal pickup. None drop on
   1-1. All 192 crystaltuning nouns name a Catalyst (type, rarity, prismatic).
+- **MarkNotWorthXP** (0xa03f70) clears the next byte (+0x9a), which nothing in the client reads. Phylum keeps
+  it and nothing reads it: XP is given per finished level. **DNAPickup** (0xa03fa0), which the game's
+  DNA_Follow calls when its DNA reaches a hero, is empty in the client; Phylum gives it the pickup it already
+  makes when a hero stands on DNA (INFERRED). Both with `LATE_SCRIPT_FUNCTIONS`
+  ([abilities.md](abilities.md), "Functions the later levels and heroes call").
 - **MarkCantDropLoot** (0xa03f40): clears the object's can-drop byte (+0x99; set to 1 when an object is
   made, 0x9d1df0). The drop entry 0x9ce8d0 (nGameObject.DropStuffForObject's path into 0x9ce140) does
   nothing for a marked object, orbs included. modifier_resurrect, modifier_nomadbiospecialtwo_resurrect,

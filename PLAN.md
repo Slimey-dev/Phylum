@@ -1809,14 +1809,9 @@ suite 28 (`work-1128/main16-*`), none changed against main6, no Lua error. Not i
       type-0 hazards (Cryos ice cracks, Citadel vents and plasma pools, whose passives no object runs).
 - [ ] Past 6-4 the `_2`/`_3` enemy nouns are not in the server data by name: they spawn with no health
       (18-4's horde always, 12-4's when rolled). Needs the hash-named tier files read.
-- [ ] Engine functions the game's scripts call that the server lacks, found by a static scan of every server
+- [x] Engine functions the game's scripts call that the server lacks, found by a static scan of every server
       script (`work-1128/notes6/hordes/unbound-for-later.txt`, 37 after leaving out client drawing and test
-      scripts). Next on the user's path: 1-4's Shadow boss (`nGameObject.MarkNotWorthXP`,
-      `nMathUtil.DistanceToLine`, `ClosestPointOnLine`). Others: `nGameObject.CompareIDs` (Scaldron copter),
-      `IsChanneling` (Citadel silence), `SetGravityForce`, `Set/ResetOverrideMoveAnimationState` (pulls),
-      `SetOverlayAnimationState` (hit reacts), `nObjectManager.GetObjectsOfType` (Scaldron boss),
-      `nGameDirector.ActivateLieutenantSpawn` (enemy portals), hero passives (`nTuning.CriticalRatingPerCritPercent`,
-      `nPlayer.GetHealthOfCreatureAtDeckIndex`).
+      scripts): 29 bound in the next section, 8 left with their reasons.
 
 Checked on 2026-12-01 (build 59420008: the above): recap_tests 695/695 (the seed per level against the
 client's assets); self-check `work-1128/main21-srv` 809 verdicts, against main16-srv none changed and
@@ -1824,6 +1819,67 @@ is-same-species-compares-nouns new and good; campaign suite 50 with AI off and w
 none changed, no Lua error; levels suite `work-1128/main20-levels` (build cadf0c50, the same but for the Continue
 checks' seed test) 90 verdicts, 89 good: every level starts, every horde runs from 1-1 to 12-4, every structure kind
 breaks, all 32 tunnels work; 18-4's horde is wrong (its tier-3 creatures, above). Not installed, play-tested or
+committed.
+
+### The 37 unbound script functions (2026-12-01, the user's "start on the functions 1-4's Shadow boss needs, then continue down the list")
+
+Each was read in the client first (its address from the registration code, `work-1128/notes7/tools/luareg.py`;
+the notes and the decompiled scripts stay in `work-1128/notes7`, outside the repo). The full list with what the
+client does and what the server does is in docs/abilities.md "Functions the later levels and heroes call".
+`LATE_SCRIPT_FUNCTIONS` false takes all 29 away again.
+
+- [x] 1-4's Shadow boss: `nGameObject.MarkNotWorthXP` (0xa03f70; kept, nothing reads it: XP is per level here,
+      INFERRED that the original gave none for a marked kill), `nMathUtil.DistanceToLine` (0xa0c490) and
+      `ClosestPointOnLine` (0xa0c570), which treat the line as a segment (`game/linepoint.h`, doctests).
+      The boss's own scripts run end to end in the self-check: below two thirds of its health the passive
+      readies a duplicate, the ShadowBossDuplicate cast makes one ShadowBoss owned by the boss that drops no
+      loot and is not worth XP, and both slide apart; a minion on the line from the boss to its target moves
+      off it (PositionShadowBossMinion, BetweenOwnerAndTarget). Not seen in play.
+- [x] In the order they are met after that. Any hero: `nTuning.CriticalRatingPerCritPercent` (one client
+      function with DefenseRatingPerPercent), `nTuning.CrystalBonus`, `nPlayer.GetHealthOfCreatureAtDeckIndex`
+      and `Max`, `nGameObject.TriggerFalseCollision` (Missile Tempest), `IsVaporized` (beast pet),
+      `Set/ResetOverrideMoveAnimationState` (pulls), `GetDanceEmoteAnimationState`, `nPhysics.ApplyImpulse` and
+      `ForceClientUpdate`, `nGameSimulator.IsGameSidekicking`. Zelem levels: `SetGravityForce` (kept only),
+      `HasAbilityWithDescriptor`. Cryos: `nThread.GetCurrentThreadID`,
+      `nMathUtil.GetQuaternionFromFacingAndPosition` (up is +Z, approximate). Citadel: `IsChanneling`,
+      `nPhysics.DistanceToTerrain` (always a miss, approximate). Scaldron: `CompareIDs`,
+      `nObjectManager.GetObjectsOfType`. Loot and the rest: `DNAPickup` (INFERRED: the server's own pickup),
+      `GetTriggerOwner`, `GetAssetID`, `SetOverlayAnimationState`, `nPlayer.UnlockSecondCreature` (tutorial),
+      `nBehaviorTree.GetTargetObjectID` (INFERRED).
+- [ ] Not bound: `nGameDirector.ActivateMinionSpawn` and `ActivateLieutenantSpawn` (0xa059b0, 0xa05a30 into
+      0x9febc0: a random creature of a level config's minions or specials for the difficulty, made at the
+      portal, with 5 spawn aggro for every hero). Only the Scaldron boss's enemy portals (6-4) ask. Needs a
+      level config loaded by its asset and the director's pick by rank. ActivateMinionSpawn was missing from
+      the list of 37 by mistake.
+- [ ] Not bound, their scripts are not run by the server and no level or creature names them:
+      `nPlayer.PlayersRollForLoot`, `nGameSimulator.SetFirstLootPickedUp` (PickUpLoot: the server has its own
+      pickup), `nGameObject.PressSwitch`, `ToggleDoor`, `PickupObject` (no such client function),
+      `nGameSimulator.SendActionCancelMessage` (Behavior_MoveToRange: the server has its own walk into range).
+      `nGameObject.IntersectsLine` is only in the client's script.
+- [ ] Still approximate after this: the gravity orb's and the sinkhole's pull (the client's physics; the server
+      keeps the force and moves nothing), the turret beam through walls, slopes for placed walls. The deck
+      health check runs with the check's empty squad (0 of 0).
+
+Checked on 2026-12-01, first build (253f2fba: the Shadow boss functions and their four checks): recap_tests
+699/699 (four new line tests); self-check `work-1128/main22-srv` 813 verdicts, against main21-srv none changed
+and 4 new, all good; campaign suite 50 with AI off and with AI on (`main22-campaign*`), none changed against
+main21; levels suite `main22-levels` 90 verdicts, 89 good, none changed against main20 (18-4's horde, as
+before); no Lua error in any.
+
+An independent review of the diff then found that `GetTriggerOwner` looked in the wrong volume store (it
+could never answer in play); fixed to read the script volumes, with the smaller points it raised (overlay
+state 0 sends nothing, a stopped shot's velocity is zeroed, arguments may be missing, a hero in reserve is not
+listed, DNA only for a living hero). The new bindings take their arguments as a list, so they share no
+destructor with another binding (`script-bindings-keep-their-own-destructor`).
+
+Checked on 2026-12-01, final build (c374b90e: all of the above): recap_tests 699/699; self-check
+`work-1128/main24-srv` 824 verdicts, against main21-srv none changed and 15 new (13 checks, all good, and the
+two test abilities of the channel check, idle); campaign suite 50 with AI off and with AI on
+(`main24-campaign*`), none changed against main21; levels suite `main24-levels` 90 verdicts, 89 good, none
+changed against main20 (18-4's horde, as before); no Lua error in any, the gap file five names shorter. One
+earlier levels run (`main23-levels`) had 12-4's horde wrong with no kill counted: its tier-2 creatures, which
+come by the roll (the open item above), not this work. With `LATE_SCRIPT_FUNCTIONS` false the switch's own
+check passes (0 of 15 bound, 0 of 6 answers) and the other twelve are skipped. Not installed, play-tested or
 committed.
 
 ## Server health

@@ -2,10 +2,12 @@
 // Include
 #include "captainaffixes.h"
 #include "conditionregistry.h"
+#include "config.h"
 #include "difficultytuning.h"
 #include "magicnumbers.h"
 #include "instance.h"
 #include "levelencounters.h"
+#include "lootdata.h"
 #include "lua.h"
 #include "modifiersystem.h"
 #include "npcscaling.h"
@@ -13,6 +15,7 @@
 #include "objectmanager.h"
 #include "scriptgaps.h"
 #include "scriptsource.h"
+#include "scripttriggervolumes.h"
 
 #include "utils/casepath.h"
 #include "utils/functions.h"
@@ -679,6 +682,33 @@ namespace {
 			return false
 		end
 
+		-- 0xa03200: the agent's current ability instance still holds its agent (+0x2c, which ReleaseAgent
+		-- clears) and its definition is channelled (+0x154). The Citadel silence asks it and then takes the
+		-- agent for a frame, which ends the channel.
+		function nGameObject.IsChanneling(id)
+			for _, cast in pairs(casts) do
+				if type(cast) == "table" and cast.ability and cast.ability.channelled and not cast.agentReleased and agentOf(cast) == id then
+					return true
+				end
+			end
+			return false
+		end
+
+		-- 0xa00120: the calling thread's id. The server numbers a cast (or a thread outside one) the first
+		-- time it asks; ability_thin_ice keeps the number and nothing reads it back.
+		local threadIds = setmetatable({}, { __mode = "k" })
+		local nextThreadId = 0
+		function nThread.GetCurrentThreadID()
+			local key = currentCast() or currentThread()
+			local id = threadIds[key]
+			if not id then
+				nextThreadId = nextThreadId + 1
+				id = nextThreadId
+				threadIds[key] = id
+			end
+			return id
+		end
+
 		-- An ability's script by its id, which is nUtil.SPID of the name it registered with.
 		local function abilityScript(ability)
 			if type(ability) == "table" then
@@ -730,6 +760,44 @@ namespace {
 
 		-- Notify and NotifyPlayer are C++ (Lua::RegisterEvent), bound once this buffer has run.
 		nEvent = nEvent or {}
+	)lua";
+
+	// A script's id argument: nil or anything that is no number is no object. A free function, so a binding
+	// that uses it holds only `this` (see the check script-bindings-keep-their-own-destructor).
+	uint32_t ScriptId(const sol::variadic_args& arguments, int index) {
+		return static_cast<int>(arguments.size()) > index && arguments[index].is<uint32_t>() ? arguments[index].as<uint32_t>() : 0u;
+	}
+
+	// LATE_SCRIPT_FUNCTIONS false: the functions bound on 2026-12-01 go again. An nGameObject one answers as
+	// a name the server lacks does (nothing, and a line in the gap file); the others are not there at all.
+	constexpr const char* lateFunctionsOff = R"lua(
+		for _, name in ipairs({
+			"MarkNotWorthXP", "CompareIDs", "GetAssetID", "IsVaporized", "IsChanneling", "SetOverrideMoveAnimationState",
+			"ResetOverrideMoveAnimationState", "SetOverlayAnimationState", "SetGravityForce", "TriggerFalseCollision",
+			"GetTriggerOwner", "HasAbilityWithDescriptor", "GetDanceEmoteAnimationState", "DNAPickup"
+		}) do
+			nGameObject[name] = function(id)
+				if id and id ~= kObjIDNone and nObjectManager.GetObject(id) then
+					ScriptGaps.Record("nGameObject." .. name)
+				end
+			end
+		end
+		nMathUtil.DistanceToLine = nil
+		nMathUtil.ClosestPointOnLine = nil
+		nMathUtil.GetQuaternionFromFacingAndPosition = nil
+		nMathUtil.OrientationFromFacing = nil
+		nTuning.CriticalRatingPerCritPercent = nil
+		nTuning.CrystalBonus = nil
+		nObjectManager.GetObjectsOfType = nil
+		nPhysics.ApplyImpulse = nil
+		nPhysics.ForceClientUpdate = nil
+		nPhysics.DistanceToTerrain = nil
+		nPlayer.GetHealthOfCreatureAtDeckIndex = nil
+		nPlayer.GetMaxHealthOfCreatureAtDeckIndex = nil
+		nPlayer.UnlockSecondCreature = nil
+		nGameSimulator.IsGameSidekicking = nil
+		nThread.GetCurrentThreadID = nil
+		nBehaviorTree.GetTargetObjectID = nil
 	)lua";
 
 	constexpr const char* objectApi = R"lua(
@@ -1004,6 +1072,59 @@ namespace {
 			end
 			local name = a:GetName()
 			return name ~= "" and name == b:GetName()
+		end
+
+		-- 0xa03d70: the two ids compared as unsigned numbers: 1 when the first is greater, -1 when it is
+		-- smaller, 0 when they are the same. Two Scaldron copters decide by it which one helps the other.
+		function nGameObject.CompareIDs(first, second)
+			first, second = tonumber(first) or 0, tonumber(second) or 0
+			if first > second then
+				return 1
+			elseif first < second then
+				return -1
+			end
+			return 0
+		end
+
+		-- 0xa01810 (object, state by name or number): the state plays over the object's animation
+		-- (0xa1fdd0 with its overlay flag on, at rate 1). modifier_hitreact_anim plays a flinch with it.
+		function nGameObject.SetOverlayAnimationState(id, state)
+			local object = get(id)
+			local hash = type(state) == "string" and nUtil.SPID(state) or tonumber(state) or 0
+			if object and hash ~= 0 then
+				object:SetOverlayAnimationState(hash)
+			end
+		end
+
+		-- 0xa08070: the object's 64-bit asset id as a decimal string ("0" for none and for a missing
+		-- object), which ability_split hands to CreateCreature for its copies.
+		function nGameObject.GetAssetID(id)
+			local object = get(id)
+			return object and object:GetAssetIdText() or "0"
+		end
+
+		-- 0xa02ac0: the object's combatant data says its corpse is vaporized (+0x38 is 2). The beast pet
+		-- does not raise such an owner. The server never vaporizes a corpse yet, so this is false.
+		function nGameObject.IsVaporized(id)
+			local object = get(id)
+			return object ~= nil and object:IsVaporized()
+		end
+
+		-- 0xa01f00 and 0xa02210: the animation state an object moves and idles with instead of its own
+		-- (the object's +0xc0, sent to clients as its field 12), by name or 0 again. modifier_pull sets
+		-- the dragged target's while it is pulled.
+		function nGameObject.SetOverrideMoveAnimationState(id, state)
+			local object = get(id)
+			if object then
+				object:SetOverrideMoveAnimationState(type(state) == "string" and nUtil.SPID(state) or tonumber(state) or 0)
+			end
+		end
+
+		function nGameObject.ResetOverrideMoveAnimationState(id)
+			local object = get(id)
+			if object then
+				object:SetOverrideMoveAnimationState(0)
+			end
 		end
 
 		function nGameObject.GetOwnerID(id)
@@ -1689,6 +1810,15 @@ namespace {
 			return result.x, result.y, result.z
 		end
 
+		-- 0xa0c3a0 (facing x, y, z, position x, y, z): the orientation that looks along the facing with
+		-- the ground's normal at the position as up (0x7b1fc0). The server has no ground normals, so up
+		-- is +Z (approximate; exact on flat ground). ability_plasmawall and the Citadel laser zone turn
+		-- what they place with it.
+		function nMathUtil.GetQuaternionFromFacingAndPosition(facingX, facingY, facingZ, x, y, z)
+			local orientation = nMathUtil.OrientationFromFacing(vector(facingX or 0, facingY or 0, facingZ or 0))
+			return orientation.x, orientation.y, orientation.z, orientation.w
+		end
+
 		local circleIntersectsArc = nMathUtil.CircleIntersectsArc
 		-- Scripts give no height, and the engine function reads the radius from the third number
 		function nMathUtil.CircleIntersectsArc(x, y, radius, ...)
@@ -1920,6 +2050,28 @@ namespace {
 		function nPhysics.AddPhysicsForObject(id)
 		end
 		function nPhysics.RemovePhysicsForObject(id)
+		end
+		-- 0xa096a0: an impulse on the object's physics body. The server has none, so nothing moves
+		-- (ability_supporthealerbasic pushes a loose prop its shot meets).
+		function nPhysics.ApplyImpulse(id, x, y, z)
+		end
+		-- 0xa00360: the object's position, orientation and velocity go to the clients again (0xa1ff90).
+		-- ability_repulsionwave calls it after it has set its wave's velocity.
+		function nPhysics.ForceClientUpdate(id)
+			local object = get(id)
+			if object then
+				object:ForceClientUpdate()
+			end
+		end
+		-- 0xa09830 (from x, y, z, direction x, y, z, most): how far along the direction the ground is.
+		-- With fewer than six arguments it gives nothing. On a miss the client pushes nothing and still
+		-- returns one value, which is its last argument: the most. The server has no ground to hit, so
+		-- every ray misses (approximate): the Citadel boss turret's beam then runs its full length.
+		function nPhysics.DistanceToTerrain(...)
+			local count = select("#", ...)
+			if count > 5 then
+				return (select(count, ...))
+			end
 		end
 		-- SetObjectAsCollidable(id, collidable): the client takes the object's physics body out of, or
 		-- back into, what collides (0xa24400). The server has no bodies, but its shots look for
@@ -2187,6 +2339,43 @@ namespace Game {
 			return ai && ai->InPerceptionCircle(glm::vec3(x, y, z), radius.value_or(0.f));
 		};
 
+		// 0xa03ea0: the object that owns a trigger volume (the volume's +0x64), 0 for none. A script's volumes
+		// are the ones nObjectManager.AttachTriggerVolume and CreateTriggerVolume hand out; an attached one's
+		// owner is the object it follows. DNA_Follow asks it for the DNA its volume belongs to.
+		gameObject["GetTriggerOwner"] = [this](sol::variadic_args arguments) -> uint32_t {
+			const auto* volumes = GetGame().GetTriggerVolumes();
+			return volumes ? volumes->OwnerOf(ScriptId(arguments, 0)) : 0u;
+		};
+		// 0xa03fa0 (the DNA, the object it reached): see Instance::PickUpDna.
+		gameObject["DNAPickup"] = [this](sol::variadic_args arguments) {
+			GetGame().PickUpDna(ScriptId(arguments, 0), ScriptId(arguments, 1));
+		};
+		// 0xa03930 (object, descriptors): whether any ability of the object's AI definition (every gambit of
+		// every phase) has one of the descriptors (0x9ddd00: the two masks share a bit). ZelemSpecialThree's
+		// AllyHasEnergyDamage asks it of its allies. False for an object with no AI definition, as a hero.
+		gameObject["HasAbilityWithDescriptor"] = [this](sol::variadic_args arguments) {
+			const auto object = GetGame().GetObjectManager().Get(ScriptId(arguments, 0));
+			const auto noun = object ? object->GetNoun() : nullptr;
+			const auto definition = noun ? noun->GetAIDefinition() : nullptr;
+			const uint32_t mask = ScriptId(arguments, 1);
+			if (!definition || mask == 0) {
+				return false;
+			}
+			for (const auto& node : definition->GetNodes()) {
+				const auto& phase = node.GetPhaseData();
+				if (!phase) {
+					continue;
+				}
+				for (const auto& gambit : phase->GetGambit()) {
+					const auto ability = gambit.GetAbility() != 0 ? GetAbility(gambit.GetAbility()) : nullptr;
+					if (ability && (static_cast<uint32_t>(ability->GetDescriptors()) & mask) != 0) {
+						return true;
+					}
+				}
+			}
+			return false;
+		};
+
 		// The agent whose behavior runs on this thread, else 0 (0xa00390).
 		sol::table behaviorTree = mState.create_named_table("nBehaviorTree");
 		behaviorTree["GetMyObjectID"] = [this](sol::this_state L) -> uint32_t {
@@ -2196,6 +2385,20 @@ namespace Game {
 			}
 			const sol::object agent = thread->get_value(BehaviorRunner::agentKey);
 			return agent.get_type() == sol::type::number ? agent.as<uint32_t>() : 0;
+		};
+		// 0xa003d0: the target of the behavior on this thread (its context's +0x14), else 0. The server's
+		// behaviors carry no target of their own, so it is the agent's best target (INFERRED); only
+		// Behavior_MoveToRange asks, which the server does not run (its own pursuit walks a hero into range).
+		behaviorTree["GetTargetObjectID"] = [this](sol::this_state L) -> uint32_t {
+			const auto* thread = GetThread(L);
+			if (!thread) {
+				return 0;
+			}
+			const sol::object agent = thread->get_value(BehaviorRunner::agentKey);
+			const auto object = agent.get_type() == sol::type::number ? GetGame().GetObjectManager().Get(agent.as<uint32_t>()) : nullptr;
+			const auto* ai = object ? object->GetAI() : nullptr;
+			const auto target = ai ? ai->GetBestTarget() : nullptr;
+			return target ? target->GetId() : 0u;
 		};
 		// The table the steps of the behavior on this thread share, else nil (nThreadData's dataOwner).
 		mState["BehaviorRunnerData"] = [this](sol::this_state L) -> sol::object {
@@ -2319,6 +2522,24 @@ namespace Game {
 		simulator["IsChainGame"] = [] {
 			return true;
 		};
+		// 0xa05d30 -> 0x9bf410, given the player's chain progression: in a chain game with more than one
+		// player, a player at least 4 levels ahead of the game's level is a sidekick (the 4 is the client's
+		// default at 0x1164b6c). modifier_sidekick gives such a hero 10 % loot find. Alone it is false.
+		// INFERRED: that the game's number compared (game +8) counts levels as the progression does.
+		simulator["IsGameSidekicking"] = [this](sol::variadic_args arguments) {
+			const uint32_t index = arguments.size() > 0 && arguments[0].is<uint32_t>() ? arguments[0].as<uint32_t>() : 0xFFu;
+			const auto player = index < 4 ? GetGame().GetPlayerByIndex(static_cast<uint8_t>(index)) : nullptr;
+			if (!player) {
+				return false;
+			}
+			size_t players = 0;
+			for (uint8_t slot = 0; slot < 4; ++slot) {
+				players += GetGame().GetPlayerByIndex(slot) ? 1 : 0;
+			}
+			constexpr int64_t sidekickLevelMargin = 4;
+			return players > 1 &&
+				static_cast<int64_t>(GetGame().GetChainData().GetLevelIndex()) <= static_cast<int64_t>(player->GetChainProgression()) - sidekickLevelMargin;
+		};
 		// StartCinematic(seconds, x, y, z, radius) (client 0xa0c670 -> 0x6a2250): the camera's part of a
 		// boss's first aggro (ability_firstaggro_zelemboss and seven more: the animation's time, a point
 		// beside the boss, cinematicRadius). It answers nothing, and the scripts go on by themselves: they
@@ -2439,6 +2660,16 @@ namespace Game {
 		tuning["DefenseRatingPerPercent"] = [this]() {
 			return DifficultyTuning::Game().GetRatingConversion(GetGame().GetChainData().GetLevelIndex());
 		};
+		// The client has one function under both names (0xa06f40, registered twice at 0xa07040): the
+		// LightningRogue passive turns its crit percent into rating with it.
+		tuning["CriticalRatingPerCritPercent"] = tuning["DefenseRatingPerPercent"];
+		// 0xa06fa0: the first number of CrystalTuning.CrystalTuning, which the game file names
+		// threeInARowBonusPercent (INFERRED: that the record's first field is the file's first). The crystal
+		// scripts read it for their tooltip (GetCrystalBonus). 0 without the file.
+		tuning["CrystalBonus"] = [] {
+			const auto data = LootTables::Get();
+			return data ? data->crystals.threeInARowBonusPercent : 0.f;
+		};
 		tuning["DodgePercentCap"] = [] { return MagicNumbers::Game().dodgePercentCap; };
 		tuning["ResistPercentCap"] = [] { return MagicNumbers::Game().resistPercentCap; };
 		// The level's factor on an enemy's health (client 0xa044d0 -> 0x9e2430). The CitadelBasicShield
@@ -2494,5 +2725,8 @@ namespace Game {
 		LoadBuffer(vectorApi);
 		RegisterLevelScriptApi();
 		LoadBuffer(watchApi);
+		if (!Config::GetBool(ConfigKey::CONFIG_LATE_SCRIPT_FUNCTIONS)) {
+			LoadBuffer(lateFunctionsOff);
+		}
 	}
 }

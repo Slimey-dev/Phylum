@@ -286,6 +286,23 @@ namespace Game {
 		return owned;
 	}
 
+	std::vector<ObjectPtr> ObjectManager::GetObjectsOfType(const std::vector<uint32_t>& types) const {
+		constexpr size_t most = 0x204;
+		std::vector<ObjectPtr> found;
+		for (const auto& [id, object] : mObjects) {
+			// A hero waiting in the squad is not in the world (as for the other queries).
+			if (object && !object->IsMarkedForDeletion() && !object->IsInSquadReserve() &&
+				std::find(types.begin(), types.end(), static_cast<uint32_t>(object->GetType())) != types.end()) {
+				found.push_back(object);
+			}
+		}
+		std::sort(found.begin(), found.end(), [](const ObjectPtr& a, const ObjectPtr& b) { return a->GetId() < b->GetId(); });
+		if (found.size() > most) {
+			found.resize(most);
+		}
+		return found;
+	}
+
 	std::vector<ObjectPtr> ObjectManager::GetObjectsInRadius(const BoundingSphere& region, const std::vector<NounType>& types, bool breakables) const {
 		auto objects = mOctTree->GetObjectsInRadius(region, types);
 		// A hero waiting in the squad is not in the world: nothing finds, hits or buffs it (Tork's

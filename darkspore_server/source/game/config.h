@@ -279,6 +279,9 @@ namespace Game {
 		// the tunnel's other end and walks it out. The client's callback (0xa1c820) does nothing in client mode
 		// (0x9bcf80), so the server has to; before 2026-12-01 nothing happened at a tunnel. false: as before.
 		CONFIG_LEVEL_TUNNELS,
+		// The script functions bound on 2026-12-01 (docs/abilities.md "Functions the later levels and heroes
+		// call"). False takes them away again: the scripts that call them fail or get nothing, as before.
+		CONFIG_LATE_SCRIPT_FUNCTIONS,
 		// true (the default; needs SAVE_PROGRESSION): a player who leaves a game (removePlayer, a logout, a new
 		// login) after winning levels of its run, with no Cash Out handed over and not at the vote after a win,
 		// keeps those levels, as a Game Over keeps them: at the leave (GameManager::RemovePlayer, before the

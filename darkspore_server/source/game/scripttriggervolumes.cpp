@@ -27,6 +27,11 @@ namespace Game {
 		return mVolumes.erase(volume) > 0;
 	}
 
+	uint32_t ScriptTriggerVolumes::OwnerOf(uint32_t volume) const {
+		const auto it = mVolumes.find(volume);
+		return it == mVolumes.end() ? 0u : it->second.ownerId;
+	}
+
 	void ScriptTriggerVolumes::Update(const ObjectManager& objects) {
 		std::vector<std::tuple<uint32_t, Event, uint32_t>> events;
 		for (auto& [handle, volume] : mVolumes) {

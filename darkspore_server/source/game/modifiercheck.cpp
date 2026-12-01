@@ -1,6 +1,7 @@
 
 // Include
 #include "modifiercheck.h"
+#include "linepoint.h"
 
 #include "actionevents.h"
 #include "bindingdestructors.h"
@@ -158,6 +159,23 @@ namespace {
 		waits[nAbilityFns.Tick] = function()
 			ModifierCheckCast.casts = ModifierCheckCast.casts + 1
 			nThread.WaitForXSeconds(0.05)
+		end
+
+		-- A channelled cast and a plain one that both wait, for nGameObject.IsChanneling; each notes its
+		-- thread id twice (nThread.GetCurrentThreadID).
+		ModifierCheckChannel = {}
+		local channels = { channelled = true, requiresAgent = true }
+		nAbility.RegisterAbility("ModifierCheckChannels", channels)
+		channels[nAbilityFns.Tick] = function()
+			ModifierCheckChannel.channelId = nThread.GetCurrentThreadID()
+			nThread.WaitForXSeconds(0.6)
+			ModifierCheckChannel.channelIdAgain = nThread.GetCurrentThreadID()
+		end
+		local plainWait = { requiresAgent = true }
+		nAbility.RegisterAbility("ModifierCheckPlainWait", plainWait)
+		plainWait[nAbilityFns.Tick] = function()
+			ModifierCheckChannel.plainId = nThread.GetCurrentThreadID()
+			nThread.WaitForXSeconds(0.6)
 		end
 
 		local fails = {}
@@ -864,6 +882,7 @@ namespace {
 				CheckMachineSlowAura();
 				CheckDeathAnimationIsSentAgain();
 				CheckIsSameSpecies();
+				CheckLateScriptFunctions();
 				CheckHeroCancelAnswersReadyRequest();
 				CheckHeroBasicAnimatesAtAgentSpeed();
 				CheckHeroRequestRefusedOutOfWorld();
@@ -5767,6 +5786,553 @@ namespace {
 					object->MarkForDeletion();
 				}
 				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// LATE_SCRIPT_FUNCTIONS: on (the default), every function bound on 2026-12-01 is there and the checks
+			// below run. Off, none is: the nGameObject ones give nothing and the rest are nil, as before that day.
+			void CheckLateScriptFunctions() {
+				const bool on = Game::Config::GetBool(Game::ConfigKey::CONFIG_LATE_SCRIPT_FUNCTIONS);
+				sol::protected_function_result result = mState.safe_script(R"lua(
+					local plain = {
+						nMathUtil.DistanceToLine, nMathUtil.ClosestPointOnLine, nMathUtil.GetQuaternionFromFacingAndPosition,
+						nTuning.CriticalRatingPerCritPercent, nTuning.CrystalBonus, nObjectManager.GetObjectsOfType, nPhysics.ApplyImpulse,
+						nPhysics.ForceClientUpdate, nPhysics.DistanceToTerrain, nPlayer.GetHealthOfCreatureAtDeckIndex,
+						nPlayer.GetMaxHealthOfCreatureAtDeckIndex, nPlayer.UnlockSecondCreature, nGameSimulator.IsGameSidekicking,
+						nThread.GetCurrentThreadID, nBehaviorTree.GetTargetObjectID
+					}
+					local bound = 0
+					for index = 1, 15 do
+						bound = bound + (type(plain[index]) == "function" and 1 or 0)
+					end
+					local answers = 0
+					for _, value in ipairs({ nGameObject.CompareIDs(2, 1), nGameObject.GetAssetID(0), nGameObject.IsVaporized(0),
+						nGameObject.IsChanneling(0), nGameObject.GetTriggerOwner(0), nGameObject.HasAbilityWithDescriptor(0, 1) }) do
+						answers = answers + (value ~= nil and 1 or 0)
+					end
+					return bound, answers
+				)lua", sol::script_pass_on_error);
+				const bool valid = result.valid();
+				const int bound = valid ? result.get<int>(0) : -1;
+				// CompareIDs is the first of the six: when it gives nothing ipairs stops there.
+				const int answers = valid ? result.get<int>(1) : -1;
+				Report("late-script-functions-follow-the-switch", valid && (on ? bound == 15 && answers == 6 : bound == 0 && answers == 0),
+					std::format("valid={} on={} plainBound={}/15 objectAnswers={}/6", valid, on, bound, answers));
+				if (!on) {
+					return;
+				}
+				CheckShadowBossFunctions();
+				CheckShadowBossDuplicates();
+				CheckSmallScriptFunctions();
+				CheckChannelingAndThreadId();
+				CheckSquadScriptFunctions();
+			}
+
+			// The three functions 1-4's Shadow boss scripts call. nGameObject.MarkNotWorthXP (0xa03f70) marks the
+			// object it is given and no other. nMathUtil.DistanceToLine (0xa0c490) and ClosestPointOnLine
+			// (0xa0c570) take the point, then a segment's start and end: beside the middle the point drops onto
+			// it, past an end it gets that end, and a segment of no length is its start.
+			void CheckShadowBossFunctions() {
+				constexpr const char* markName = "mark-not-worth-xp-marks-one-object";
+				constexpr const char* lineName = "line-functions-treat-the-line-as-a-segment";
+				auto marked = Spawn();
+				auto unmarked = Spawn();
+				if (!marked || !unmarked) {
+					Report(markName, false, "no mob");
+					return;
+				}
+				const bool before = marked->IsWorthXP() && unmarked->IsWorthXP();
+				const auto call = mState.safe_script(std::format("nGameObject.MarkNotWorthXP({}) nGameObject.MarkNotWorthXP(0)", marked->GetId()),
+					sol::script_pass_on_error);
+				Report(markName, call.valid() && before && !marked->IsWorthXP() && unmarked->IsWorthXP() && marked->CanDropLoot(),
+					std::format("called={} before={} marked={} unmarked={} markedStillDrops={}", call.valid(), before, !marked->IsWorthXP(),
+						unmarked->IsWorthXP(), marked->CanDropLoot()));
+
+				sol::protected_function_result result = mState.safe_script(R"lua(
+					local near = function(a, b) return math.abs(a - b) < 0.0001 end
+					local x, y, z = nMathUtil.ClosestPointOnLine(5, 3, 2, 0, 0, 0, 10, 0, 0)
+					local beforeX, beforeY, beforeZ = nMathUtil.ClosestPointOnLine(-4, 3, 0, 0, 0, 0, 10, 0, 0)
+					local afterX, afterY, afterZ = nMathUtil.ClosestPointOnLine(13, 4, 0, 0, 0, 0, 10, 0, 0)
+					local spotX, spotY, spotZ = nMathUtil.ClosestPointOnLine(5, 6, 2, 2, 2, 2, 2, 2, 2)
+					return near(x, 5) and near(y, 0) and near(z, 0),
+						near(beforeX, 0) and near(beforeY, 0) and near(beforeZ, 0) and near(afterX, 10) and near(afterY, 0) and near(afterZ, 0),
+						near(spotX, 2) and near(spotY, 2) and near(spotZ, 2),
+						near(nMathUtil.DistanceToLine(5, 3, 0, 0, 0, 0, 10, 0, 0), 3) and near(nMathUtil.DistanceToLine(5, 0, 4, 0, 0, 0, 10, 0, 0), 4),
+						near(nMathUtil.DistanceToLine(-4, 3, 0, 0, 0, 0, 10, 0, 0), 5) and near(nMathUtil.DistanceToLine(13, 4, 0, 0, 0, 0, 10, 0, 0), 5),
+						near(nMathUtil.DistanceToLine(5, 6, 2, 2, 2, 2, 2, 2, 2), 5)
+				)lua", sol::script_pass_on_error);
+				const bool valid = result.valid();
+				const bool middle = valid && result.get<bool>(0);
+				const bool ends = valid && result.get<bool>(1);
+				const bool noLength = valid && result.get<bool>(2) && result.get<bool>(5);
+				const bool distance = valid && result.get<bool>(3);
+				const bool distancePastEnds = valid && result.get<bool>(4);
+				Report(lineName, middle && ends && noLength && distance && distancePastEnds,
+					std::format("valid={} middle={} ends={} noLength={} distance={} distancePastEnds={}", valid, middle, ends, noLength, distance,
+						distancePastEnds));
+				for (const auto& object : { marked, unmarked }) {
+					object->MarkForDeletion();
+				}
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// 1-4's Shadow boss, by the game's own scripts: hit below two thirds of its health, its passive readies a
+			// duplicate (ShadowBossDuplicateCheck then answers true) and the ShadowBossDuplicate cast makes one more
+			// ShadowBoss, owned by the boss, that drops no loot and is not worth XP, and slides both apart. A minion
+			// asked to take its place (PositionShadowBossMinion) and the BetweenOwnerAndTarget condition run on the
+			// line functions. No script error in any of it.
+			void CheckShadowBossDuplicates() {
+				constexpr const char* name = "shadow-boss-duplicate-is-marked";
+				constexpr const char* minionName = "shadow-boss-minion-finds-its-place";
+				auto boss = SpawnNoun("ShadowBoss.Noun");
+				auto minion = SpawnNoun("ShadowBossMinion.Noun");
+				auto target = Spawn();
+				if (!boss || !minion || !target) {
+					Report(name, false, std::format("boss={} minion={} target={}", boss != nullptr, minion != nullptr, target != nullptr));
+					return;
+				}
+				boss->SetPosition(glm::vec3(700.f, 700.f, 0.f));
+				target->SetPosition(glm::vec3(712.f, 700.f, 0.f));
+				minion->SetPosition(glm::vec3(706.f, 700.3f, 0.f));
+				Wait(100);
+
+				std::ostringstream console;
+				auto* consoleBuffer = std::cout.rdbuf(console.rdbuf());
+				bool passive = false;
+				bool readyBefore = true;
+				bool ready = false;
+				bool called = false;
+				std::string failure;
+				const auto lines = TraceWith({ "ERROR" }, [&] {
+					sol::protected_function_result result = mState.safe_script(std::format(R"lua(
+						local boss, target = {0}, {1}
+						local guid = nUtil.SPID("ShadowBossPassive")
+						if nModifier.GetFirstModifierByGUID(boss, guid) == kObjIDNone then
+							nModifier.RequestModifier(boss, boss, guid)
+						end
+						local passive = nModifier.GetFirstModifierByGUID(boss, guid) ~= kObjIDNone
+						local readyBefore = nCondition_Shadow_Boss_Duplicate[1](boss)
+						ModifierCheckHit(target, boss, nGameObject.GetMaxHitPoints(boss) * 0.4)
+						local ready = nCondition_Shadow_Boss_Duplicate[1](boss)
+						ModifierCheckRequestAbility("ShadowBossDuplicate", boss, target)
+						return passive, readyBefore, ready
+					)lua", boss->GetId(), target->GetId()), sol::script_pass_on_error);
+					called = result.valid();
+					if (called) {
+						passive = result.get<bool>(0);
+						readyBefore = result.get<bool>(1);
+						ready = result.get<bool>(2);
+					} else {
+						sol::error error = result;
+						failure = error.what();
+					}
+					// The cast: 1.7 s before the split, 3.06 s after it.
+					Wait(5500);
+				});
+				size_t duplicates = 0;
+				size_t marked = 0;
+				float apart = 0.f;
+				std::vector<Game::ObjectPtr> made;
+				for (const auto& object : mGame.GetObjectManager().GetObjectsOfOwner(boss->GetId())) {
+					if (object != boss && object != minion && object->GetNoun() == boss->GetNoun()) {
+						++duplicates;
+						marked += !object->CanDropLoot() && !object->IsWorthXP() ? 1 : 0;
+						apart = glm::distance(object->GetPosition(), boss->GetPosition());
+						made.push_back(object);
+					}
+				}
+				const bool bossUnmarked = boss->CanDropLoot() && boss->IsWorthXP();
+				size_t errors = lines.size();
+				Report(name, called && passive && !readyBefore && ready && duplicates == 1 && marked == 1 && bossUnmarked && apart > 1.f && errors == 0,
+					std::format("called={} passive={} readyBefore={} ready={} duplicates={} marked={} bossUnmarked={} apart={:.1f}m errors={}{}", called,
+						passive, readyBefore, ready, duplicates, marked, bossUnmarked, apart, errors, failure.empty() ? "" : " " + failure));
+
+				// The minion: its owner is the boss, the boss's target the mob. It stands on the line between them,
+				// so the condition says so; its place-taking cast then moves it off the line or stops trying.
+				for (const auto& object : made) {
+					object->MarkForDeletion();
+				}
+				boss->SetPosition(glm::vec3(700.f, 700.f, 0.f));
+				minion->SetOwnerObject(boss);
+				minion->SetPosition(glm::vec3(706.f, 700.3f, 0.f));
+				Wait(60);
+				bool minionCalled = false;
+				bool hasTarget = false;
+				bool between = false;
+				bool farIsNotBetween = false;
+				float before = 0.f;
+				std::string minionFailure;
+				const auto minionLines = TraceWith({ "ERROR" }, [&] {
+					// Far to the side of the line first: not between.
+					minion->SetPosition(glm::vec3(706.f, 730.f, 0.f));
+					// The boss's target is its AI's in play. This suite's mobs have no AI (AI_MOBS off), so the check
+					// answers for the boss while it runs.
+					sol::protected_function_result farResult = mState.safe_script(std::format(R"lua(
+						nGameObject.AlertObject({0}, {1})
+						if nAgent.GetBestTarget({0}) ~= {1} then
+							ShadowBossCheckBestTarget = nAgent.GetBestTarget
+							nAgent.GetBestTarget = function(agent)
+								if agent == {0} then
+									return {1}
+								end
+								return ShadowBossCheckBestTarget(agent)
+							end
+						end
+						return nCondition_Between_Owner_And_Target[1]({2})
+					)lua", boss->GetId(), target->GetId(), minion->GetId()), sol::script_pass_on_error);
+					farIsNotBetween = farResult.valid() && !farResult.get<bool>(0);
+					minion->SetPosition(glm::vec3(706.f, 700.3f, 0.f));
+					sol::protected_function_result result = mState.safe_script(std::format(R"lua(
+						local boss, target, minion = {0}, {1}, {2}
+						local hasTarget = nAgent.GetBestTarget(boss) == target
+						local between = nCondition_Between_Owner_And_Target[1](minion)
+						local x, y, z = nGameObject.GetPosition(minion)
+						local bx, by, bz = nGameObject.GetPosition(boss)
+						local tx, ty, tz = nGameObject.GetPosition(target)
+						local before = nMathUtil.DistanceToLine(x, y, z, bx, by, bz, tx, ty, tz)
+						ModifierCheckRequestAbility("PositionShadowBossMinion", minion, target)
+						return hasTarget, between, before
+					)lua", boss->GetId(), target->GetId(), minion->GetId()), sol::script_pass_on_error);
+					minionCalled = farResult.valid() && result.valid();
+					if (minionCalled) {
+						hasTarget = result.get<bool>(0);
+						between = result.get<bool>(1);
+						before = result.get<float>(2);
+					} else {
+						sol::error error = result.valid() ? farResult : result;
+						minionFailure = error.what();
+					}
+					Wait(4000);
+				});
+				mState.safe_script(R"lua(
+					if ShadowBossCheckBestTarget then
+						nAgent.GetBestTarget = ShadowBossCheckBestTarget
+						ShadowBossCheckBestTarget = nil
+					end
+				)lua", sol::script_pass_on_error);
+				std::cout.rdbuf(consoleBuffer);
+				const std::string log = console.str();
+				std::cout << log;
+				size_t consoleErrors = 0;
+				{
+					std::istringstream stream(log);
+					for (std::string line; std::getline(stream, line);) {
+						consoleErrors += line.find("rror") != std::string::npos || line.find("failed:") != std::string::npos ? 1 : 0;
+					}
+				}
+				const float after = Game::LinePoint::Distance(minion->GetPosition(), boss->GetPosition(), target->GetPosition());
+				const float clear = minion->GetFootprintRadius() + boss->GetFootprintRadius() + 1.f;
+				const bool moved = after > before + 0.5f;
+				Report(minionName, minionCalled && hasTarget && between && farIsNotBetween && moved && minionLines.empty() && consoleErrors == 0,
+					std::format("called={} bossHasTarget={} between={} farIsNotBetween={} fromLine={:.2f}->{:.2f}m clear={:.2f}m errors={} consoleErrors={}{}",
+						minionCalled, hasTarget, between, farIsNotBetween, before, after, clear, minionLines.size(), consoleErrors,
+						minionFailure.empty() ? "" : " " + minionFailure));
+
+				for (const auto& object : mGame.GetObjectManager().GetObjectsOfOwner(boss->GetId())) {
+					object->MarkForDeletion();
+				}
+				for (const auto& object : { boss, minion, target }) {
+					object->MarkForDeletion();
+				}
+				Wait(60);
+			}
+
+			// Script functions that only read or set one thing, each as the client's does:
+			// nGameObject.CompareIDs (0xa03d70), GetAssetID (0xa08070), IsVaporized (0xa02ac0),
+			// Set/ResetOverrideMoveAnimationState (0xa01f00, 0xa02210), SetOverlayAnimationState (0xa01810),
+			// SetGravityForce (0xa03670), TriggerFalseCollision (0xa03700), GetTriggerOwner (0xa03ea0),
+			// nObjectManager.GetObjectsOfType (0xa10060), nTuning.CriticalRatingPerCritPercent (0xa06f40) and
+			// CrystalBonus (0xa06fa0), nPhysics.DistanceToTerrain (0xa09830), ForceClientUpdate (0xa00360) and
+			// ApplyImpulse (0xa096a0), nMathUtil.GetQuaternionFromFacingAndPosition (0xa0c3a0).
+			void CheckSmallScriptFunctions() {
+				auto first = Spawn();
+				auto second = Spawn();
+				auto shot = mGame.GetObjectManager().Create(utils::hash_id("Ability_Fireball.Noun"));
+				if (!first || !second || !shot) {
+					Report("script-functions-compare-and-read", false, std::format("first={} second={} shot={}", first != nullptr, second != nullptr, shot != nullptr));
+					return;
+				}
+				first->SetPosition(glm::vec3(640.f, 700.f, 0.f));
+				second->SetPosition(glm::vec3(644.f, 700.f, 0.f));
+				shot->SetPosition(glm::vec3(642.f, 702.f, 0.f));
+				Wait(60);
+				const auto run = [this](const std::string& script) {
+					sol::protected_function_result result = mState.safe_script(script, sol::script_pass_on_error);
+					if (!result.valid()) {
+						sol::error error = result;
+						mReport << "  script failed: " << error.what() << "\n";
+					}
+					return result;
+				};
+
+				{
+					auto result = run(std::format(R"lua(
+						return nGameObject.CompareIDs(5, 3) == 1 and nGameObject.CompareIDs(3, 5) == -1 and nGameObject.CompareIDs(4, 4) == 0,
+							nGameObject.CompareIDs({1}, {0}) == 1 and nGameObject.CompareIDs({0}, {1}) == -1,
+							nGameObject.GetAssetID({0}), nGameObject.GetAssetID(0), nGameObject.IsVaporized({0}), nGameObject.IsVaporized(0)
+					)lua", std::min(first->GetId(), second->GetId()), std::max(first->GetId(), second->GetId())));
+					const bool valid = result.valid();
+					const bool compare = valid && result.get<bool>(0) && result.get<bool>(1);
+					const auto& low = first->GetId() < second->GetId() ? first : second;
+					const bool asset = valid && result.get<std::string>(2) == std::to_string(low->GetAssetId()) && result.get<std::string>(3) == "0";
+					const bool vaporized = valid && !result.get<bool>(4) && !result.get<bool>(5);
+					Report("script-functions-compare-and-read", compare && asset && vaporized,
+						std::format("valid={} compareIds={} assetId={} notVaporized={}", valid, compare, asset, vaporized));
+				}
+
+				{
+					const uint32_t state = utils::hash_id("gen_dragged");
+					const uint32_t flinch = utils::hash_id("gen_hitreact");
+					std::vector<std::string> lines;
+					bool valid = false;
+					uint32_t whileSet = 0;
+					lines = TraceWith({ "ANIM" }, [&] {
+						auto result = run(std::format(R"lua(
+							nGameObject.SetOverrideMoveAnimationState({0}, "gen_dragged")
+							local set = nObjectManager.GetObject({0}):GetOverrideMoveAnimationState()
+							nGameObject.SetOverrideMoveAnimationState(0, "gen_dragged")
+							nGameObject.SetOverlayAnimationState({0}, "gen_hitreact")
+							nGameObject.SetOverlayAnimationState(0, "gen_hitreact")
+							nGameObject.SetOverlayAnimationState({0}, nil)
+							return set
+						)lua", first->GetId()));
+						valid = result.valid();
+						whileSet = valid ? result.get<uint32_t>(0) : 0;
+						Wait(60);
+					});
+					const bool set = whileSet == state && first->GetOverrideMoveAnimationState() == state && second->GetOverrideMoveAnimationState() == 0;
+					auto reset = run(std::format("nGameObject.ResetOverrideMoveAnimationState({0}) nGameObject.ResetOverrideMoveAnimationState(0)", first->GetId()));
+					const bool cleared = reset.valid() && first->GetOverrideMoveAnimationState() == 0;
+					const auto overlays = std::count_if(lines.begin(), lines.end(), [&](const std::string& line) {
+						return line.find(std::format("state={} overlay=1", flinch)) != std::string::npos;
+					});
+					Report("script-functions-move-and-overlay-animation", valid && set && cleared && overlays == 1,
+						std::format("valid={} overrideSet={} overrideReset={} overlaySends={}", valid, set, cleared, overlays));
+				}
+
+				{
+					auto result = run(std::format(R"lua(
+						nGameObject.SetGravityForce({0}, 1.5, -2, 3)
+						nGameObject.SetGravityForce(0, 1, 1, 1)
+						local creatureCollides = nGameObject.TriggerFalseCollision({0})
+						local shotCollides = nGameObject.TriggerFalseCollision({1})
+						nGameObject.TriggerFalseCollision(0)
+						-- Two volumes as scripts make them: one that stays put, one that follows the first mob.
+						local loose = nObjectManager.CreateTriggerVolume(600, 600, 0, 2)
+						local owned = nObjectManager.AttachTriggerVolume({0}, 2)
+						local noOwner, owner = nGameObject.GetTriggerOwner(loose), nGameObject.GetTriggerOwner(owned)
+						nObjectManager.DestroyTriggerVolume(loose)
+						nObjectManager.DestroyTriggerVolume(owned)
+						return creatureCollides, shotCollides, noOwner, owner, nGameObject.GetTriggerOwner(owned), nGameObject.GetTriggerOwner(nil),
+							loose ~= nil and owned ~= nil
+					)lua", first->GetId(), shot->GetId()));
+					const bool valid = result.valid();
+					const bool gravity = first->GetGravityForce() == glm::vec3(1.5f, -2.f, 3.f) && second->GetGravityForce() == glm::vec3(0.f);
+					const bool collision = valid && !result.get<bool>(0) && result.get<bool>(1) && shot->HasLocomotionData() &&
+						shot->GetLocomotionData()->HasCollided() && !(first->HasLocomotionData() && first->GetLocomotionData()->HasCollided());
+					const bool owner = valid && result.get<uint32_t>(2) == 0 && result.get<uint32_t>(3) == first->GetId() && result.get<uint32_t>(4) == 0 &&
+						result.get<uint32_t>(5) == 0 && result.get<bool>(6);
+					Report("script-functions-gravity-collision-trigger-owner", valid && gravity && collision && owner,
+						std::format("valid={} gravityKept={} falseCollision={} triggerOwner={}", valid, gravity, collision, owner));
+				}
+
+				{
+					auto result = run(std::format(R"lua(
+						local has = function(list, id)
+							for _, found in ipairs(list) do
+								if found == id then
+									return true
+								end
+							end
+							return false
+						end
+						local creatures = nObjectManager.GetObjectsOfType(kType_Creature)
+						local both = nObjectManager.GetObjectsOfType({{ kType_Creature, kType_Projectile }})
+						local none = nObjectManager.GetObjectsOfType({{}})
+						return has(creatures, {0}) and has(creatures, {1}), not has(creatures, {2}), has(both, {0}) and has(both, {2}), #none, #creatures
+					)lua", first->GetId(), second->GetId(), shot->GetId()));
+					const bool valid = result.valid();
+					const bool good = valid && result.get<bool>(0) && result.get<bool>(1) && result.get<bool>(2) && result.get<int>(3) == 0;
+					Report("script-functions-objects-of-type", good, std::format("valid={} creatures={} listsBothTypes={} emptyList={} count={}", valid,
+						valid && result.get<bool>(0) && result.get<bool>(1), valid && result.get<bool>(2), valid ? result.get<int>(3) : -1,
+						valid ? result.get<int>(4) : -1));
+				}
+
+				{
+					const auto tables = Game::LootTables::Get();
+					const float bonus = tables ? tables->crystals.threeInARowBonusPercent : 0.f;
+					const auto facing = Game::OrientationFromDirection(glm::vec3(1.f, 1.f, 0.f)).value_or(glm::quat(1.f, 0.f, 0.f, 0.f));
+					auto result = run(R"lua(
+						nPhysics.ApplyImpulse(0, 1, 2, 3)
+						nPhysics.ForceClientUpdate(0)
+						local x, y, z, w = nMathUtil.GetQuaternionFromFacingAndPosition(1, 1, 0, 10, 20, 30)
+						local ux, uy, uz, uw = nMathUtil.GetQuaternionFromFacingAndPosition(0, 0, 1, 10, 20, 30)
+						return nTuning.CriticalRatingPerCritPercent(), nTuning.DefenseRatingPerPercent(), nTuning.CrystalBonus(),
+							nPhysics.DistanceToTerrain(1, 2, 3, 0, 0, -1, 55), select("#", nPhysics.DistanceToTerrain(1, 2, 3, 0, 0)),
+							x, y, z, w, ux == 0 and uy == 0 and uz == 0 and uw == 1
+					)lua");
+					const bool valid = result.valid();
+					const bool crit = valid && result.get<float>(0) == result.get<float>(1) && result.get<float>(0) > 0.f;
+					const bool crystal = valid && result.get<float>(2) == bonus && bonus > 0.f;
+					const bool terrain = valid && result.get<float>(3) == 55.f && result.get<int>(4) == 0;
+					const bool turned = valid && std::abs(result.get<float>(5) - facing.x) < 0.0001f && std::abs(result.get<float>(6) - facing.y) < 0.0001f &&
+						std::abs(result.get<float>(7) - facing.z) < 0.0001f && std::abs(result.get<float>(8) - facing.w) < 0.0001f && result.get<bool>(9);
+					Report("script-functions-tuning-terrain-facing", crit && crystal && terrain && turned,
+						std::format("valid={} critRating={} crystalBonus={} ({}) terrainMiss={} facingQuaternion={}", valid, crit, crystal, bonus, terrain, turned));
+				}
+
+				{
+					// HasAbilityWithDescriptor (0xa03930): the ranged Zelem's shot is energy damage, a missing object
+					// has none, and no ability has no descriptor. GetDanceEmoteAnimationState (0xa02060): the noun's
+					// own dance state. DNAPickup (0xa03fa0) of things that are no DNA drop does nothing.
+					auto ranged = SpawnNoun("ZelemBasicRanged.Noun");
+					const auto noun = ranged ? ranged->GetNoun() : nullptr;
+					const auto animations = noun ? noun->GetCharacterAnimation() : nullptr;
+					const uint32_t dance = animations ? std::get<0>(animations->GetAnimationData(Game::CharacterAnimationType::Dance)) : 0u;
+					uint32_t every = 0;
+					if (const auto definition = noun ? noun->GetAIDefinition() : nullptr) {
+						for (const auto& node : definition->GetNodes()) {
+							for (const auto& gambit : node.GetPhaseData() ? node.GetPhaseData()->GetGambit() : std::vector<Game::GambitDefinition> {}) {
+								if (const auto ability = gambit.GetAbility() != 0 ? mLua.GetAbility(gambit.GetAbility()) : nullptr) {
+									every |= static_cast<uint32_t>(ability->GetDescriptors());
+								}
+							}
+						}
+					}
+					// A bit its abilities have, and one they do not.
+					uint32_t has = 0;
+					uint32_t lacks = 0;
+					for (uint32_t bit = 1; bit != 0; bit <<= 1) {
+						has = has == 0 && (every & bit) ? bit : has;
+						lacks = lacks == 0 && !(every & bit) ? bit : lacks;
+					}
+					auto result = run(std::format(R"lua(
+						nGameObject.DNAPickup({0}, {0})
+						nGameObject.DNAPickup(0, 0)
+						return nGameObject.HasAbilityWithDescriptor({0}, {1}), nGameObject.HasAbilityWithDescriptor({0}, {2}),
+							nGameObject.HasAbilityWithDescriptor({0}, 0), nGameObject.HasAbilityWithDescriptor(0, {1}),
+							nGameObject.GetDanceEmoteAnimationState({0}), nGameObject.GetDanceEmoteAnimationState(0) or 0
+					)lua", ranged ? ranged->GetId() : 0, has, lacks));
+					const bool valid = result.valid();
+					const bool descriptors = valid && has != 0 && result.get<bool>(0) && !result.get<bool>(1) && !result.get<bool>(2) && !result.get<bool>(3);
+					const bool danced = valid && result.get<uint32_t>(4) == dance && result.get<uint32_t>(5) == 0;
+					Report("script-functions-ability-descriptor-and-dance", ranged != nullptr && descriptors && danced && ranged->GetHealth() > 0,
+						std::format("valid={} mob={} abilityDescriptors={:#x} has={:#x} lacks={:#x} descriptor={} danceState={} dance={}", valid,
+							ranged != nullptr, every, has, lacks, descriptors, dance, danced));
+					if (ranged) {
+						ranged->MarkForDeletion();
+					}
+				}
+
+				for (const auto& object : { first, second, shot }) {
+					object->MarkForDeletion();
+				}
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// nGameObject.IsChanneling (0xa03200): true while the agent runs a channelled cast that still holds
+			// it, false for a plain cast, for a channel that let its agent go and when the cast is over.
+			// nThread.GetCurrentThreadID (0xa00120): one number for a cast for as long as it runs, another for
+			// another cast.
+			void CheckChannelingAndThreadId() {
+				constexpr const char* name = "is-channeling-follows-the-cast";
+				auto channeler = Spawn();
+				auto plain = Spawn();
+				auto target = Spawn();
+				if (!channeler || !plain || !target) {
+					Report(name, false, "no mob");
+					return;
+				}
+				channeler->SetPosition(glm::vec3(620.f, 700.f, 0.f));
+				plain->SetPosition(glm::vec3(624.f, 700.f, 0.f));
+				target->SetPosition(glm::vec3(622.f, 703.f, 0.f));
+				Wait(60);
+				const auto ask = [this](uint32_t id) {
+					sol::protected_function_result result = mState.safe_script(std::format("return nGameObject.IsChanneling({})", id), sol::script_pass_on_error);
+					return result.valid() && result.get<bool>(0);
+				};
+				const bool before = ask(channeler->GetId());
+				mState.safe_script("ModifierCheckChannel = {}", sol::script_pass_on_error);
+				const auto channels = mLua.GetAbility(utils::hash_id("ModifierCheckChannels"));
+				const auto plainWait = mLua.GetAbility(utils::hash_id("ModifierCheckPlainWait"));
+				if (!channels || !plainWait) {
+					Report(name, false, "no test ability");
+					return;
+				}
+				channels->FindNumberedTick();
+				plainWait->FindNumberedTick();
+				channels->Tick(channeler, target, target->GetPosition(), 1);
+				plainWait->Tick(plain, target, target->GetPosition(), 1);
+				Wait(200);
+				const bool during = ask(channeler->GetId());
+				const bool plainDuring = ask(plain->GetId());
+				const bool missing = ask(0);
+				Wait(900);
+				const bool after = ask(channeler->GetId());
+				sol::protected_function_result ids = mState.safe_script(
+					"return ModifierCheckChannel.channelId or 0, ModifierCheckChannel.channelIdAgain or 0, ModifierCheckChannel.plainId or 0",
+					sol::script_pass_on_error);
+				const uint32_t channelId = ids.valid() ? ids.get<uint32_t>(0) : 0;
+				const uint32_t channelIdAgain = ids.valid() ? ids.get<uint32_t>(1) : 0;
+				const uint32_t plainId = ids.valid() ? ids.get<uint32_t>(2) : 0;
+				const bool threadIds = channelId != 0 && channelId == channelIdAgain && plainId != 0 && plainId != channelId;
+				Report(name, !before && during && !plainDuring && !missing && !after && threadIds,
+					std::format("before={} during={} plainCast={} missing={} after={} threadIds={}/{}/{}", before, during, plainDuring, missing, after,
+						channelId, channelIdAgain, plainId));
+				for (const auto& object : { channeler, plain, target }) {
+					object->MarkForDeletion();
+				}
+				mGame.GetObjectManager().Update(0.05f);
+			}
+
+			// The player functions: nPlayer.GetHealthOfCreatureAtDeckIndex and Max (0xa05280, 0xa05310) give the
+			// deployed hero's health from its object and 0 past the third place; nPlayer.UnlockSecondCreature
+			// (0xa050c0) opens one more squad place while 1 or less are open; nGameSimulator.IsGameSidekicking
+			// (0xa05d30) is false with one player.
+			void CheckSquadScriptFunctions() {
+				constexpr const char* name = "player-functions-deck-health-unlock-sidekick";
+				const auto player = mGame.GetPlayerByIndex(0);
+				const auto hero = player ? player->GetDeployedCharacterObject() : nullptr;
+				sol::protected_function_result result = mState.safe_script(R"lua(
+					local deck = nPlayer.GetCurrentDeckIndex(0)
+					return nPlayer.GetHealthOfCreatureAtDeckIndex(0, deck), nPlayer.GetMaxHealthOfCreatureAtDeckIndex(0, deck),
+						nPlayer.GetHealthOfCreatureAtDeckIndex(0, 3), nPlayer.GetMaxHealthOfCreatureAtDeckIndex(0, 7),
+						nPlayer.GetHealthOfCreatureAtDeckIndex(3, 0) + nPlayer.GetMaxHealthOfCreatureAtDeckIndex(3),
+						nGameSimulator.IsGameSidekicking(0), nGameSimulator.IsGameSidekicking(3)
+				)lua", sol::script_pass_on_error);
+				const bool valid = result.valid();
+				if (!valid) {
+					sol::error error = result;
+					mReport << "  script failed: " << error.what() << "\n";
+				}
+				// With no deployed hero object the squad's stored numbers answer (0 in this run's empty squad).
+				const int expected = hero ? static_cast<int>(hero->GetHealth()) : (player ? static_cast<int>(player->GetCharacter(player->GetCurrentDeckIndex()).GetHealth()) : 0);
+				const int expectedMost = hero ? static_cast<int>(hero->GetMaxHealth()) : (player ? static_cast<int>(player->GetCharacter(player->GetCurrentDeckIndex()).GetMaxHealth()) : 0);
+				const bool health = valid && result.get<int>(0) == expected && result.get<int>(1) == expectedMost;
+				const bool pastSquad = valid && result.get<int>(2) == 0 && result.get<int>(3) == 0 && result.get<int>(4) == 0;
+				const bool alone = valid && !result.get<bool>(5) && !result.get<bool>(6);
+
+				bool unlock = player != nullptr;
+				std::string steps;
+				if (player) {
+					const uint32_t kept = player->GetLockedDeckIndexMin();
+					const auto call = [this] {
+						return mState.safe_script("nPlayer.UnlockSecondCreature(0) nPlayer.UnlockSecondCreature(3)", sol::script_pass_on_error).valid();
+					};
+					// All places open, as the server starts a player: nothing changes.
+					unlock = unlock && call() && player->GetLockedDeckIndexMin() == kept;
+					steps += std::format("{}", player->GetLockedDeckIndexMin());
+					for (const uint32_t expectedCount : { 1u, 2u, 2u }) {
+						if (expectedCount == 1u) {
+							player->SetLockedDeckIndexMin(0);
+						}
+						unlock = unlock && call() && player->GetLockedDeckIndexMin() == expectedCount;
+						steps += std::format(",{}", player->GetLockedDeckIndexMin());
+					}
+					player->SetLockedDeckIndexMin(kept);
+				}
+				Report(name, health && pastSquad && alone && unlock,
+					std::format("valid={} player={} hero={} health={}/{} pastSquad={} sidekickWhenAlone={} unlockSteps={}", valid, player != nullptr,
+						hero != nullptr, valid ? result.get<int>(0) : -1, valid ? result.get<int>(1) : -1, pastSquad, !alone, steps));
 			}
 
 			// A death state that cannot interrupt another animation (game/animstates.h) is sent again for 2.1 s

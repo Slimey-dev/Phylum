@@ -8,6 +8,7 @@
 namespace Game {
 	CrystalTuning CrystalTuning::FromXml(const pugi::xml_node& root) {
 		CrystalTuning tuning;
+		tuning.threeInARowBonusPercent = root.child("threeInARowBonusPercent").text().as_float();
 		for (const auto& entry : root.child("CrystalLevel").children("entry")) {
 			tuning.levels.push_back({ entry.child("offset").text().as_int(), entry.child("probability").text().as_float() });
 		}

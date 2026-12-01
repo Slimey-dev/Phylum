@@ -118,6 +118,8 @@ namespace Game {
 				mConfig[CONFIG_HORDE_EVERY_LEVEL] = value;
 			} else if (name == "LEVEL_TUNNELS") {
 				mConfig[CONFIG_LEVEL_TUNNELS] = value;
+			} else if (name == "LATE_SCRIPT_FUNCTIONS") {
+				mConfig[CONFIG_LATE_SCRIPT_FUNCTIONS] = value;
 			} else if (name == "DIRECTOR_FORCE_MARKERSETS") {
 				mConfig[CONFIG_DIRECTOR_FORCE_MARKERSETS] = value;
 			} else if (name == "ABILITY_UNLOCKS") {
@@ -253,6 +255,7 @@ namespace Game {
 		mConfig[CONFIG_HORDE_EVERY_LEVEL] = "true";
 		// false: a tunnel's trigger does nothing, as before.
 		mConfig[CONFIG_LEVEL_TUNNELS] = "true";
+		mConfig[CONFIG_LATE_SCRIPT_FUNCTIONS] = "true";
 		// false: a quit after a won level loses that level's progression, as before; only a Game Over keeps it.
 		mConfig[CONFIG_SAVE_PROGRESSION_AT_LEAVE] = "true";
 
@@ -379,6 +382,7 @@ namespace Game {
 				case CONFIG_DEATH_ANIMATION_RESEND: return "DEATH_ANIMATION_RESEND";
 				case CONFIG_HORDE_EVERY_LEVEL: return "HORDE_EVERY_LEVEL";
 				case CONFIG_LEVEL_TUNNELS: return "LEVEL_TUNNELS";
+				case CONFIG_LATE_SCRIPT_FUNCTIONS: return "LATE_SCRIPT_FUNCTIONS";
 				case CONFIG_SAVE_PROGRESSION_AT_LEAVE: return "SAVE_PROGRESSION_AT_LEAVE";
 				default: return "UNKNOWN";
 			}

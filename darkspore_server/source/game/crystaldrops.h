@@ -40,6 +40,8 @@ namespace Game {
 			// against the cumulative share). nullptr when none.
 			const Crystal* RollCrystal(int32_t level, LootRandom& random) const;
 
+			// The file's first field, which nTuning.CrystalBonus gives (0xa06fa0).
+			float threeInARowBonusPercent = 0;
 			std::vector<Level> levels;
 			std::vector<Crystal> crystals;
 	};

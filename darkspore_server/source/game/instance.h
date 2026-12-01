@@ -440,6 +440,12 @@ namespace Game {
 			// radius 2, onStay DNA_Pickup, which the client leaves to the server) takes its DNA into its
 			// player's ledger, with a dna_pickup event. Each update.
 			void UpdateDnaPickups();
+			// One DNA drop taken by a hero now: nGameObject.DNAPickup (the game's DNA_Follow flies the DNA to a
+			// hero and then calls it). The client's is empty (0xa03fa0 -> 0x9c98b0), so what the original
+			// server did is INFERRED to be the pickup the server already makes when a hero stands on the DNA.
+			// False when the object is no DNA drop still lying, or the other no player's hero.
+			bool PickUpDna(uint32_t dnaId, uint32_t heroId);
+			void GiveDna(const PlayerPtr& picker, const ObjectPtr& pickerHero, const ObjectPtr& dna, int32_t amount);
 			// The in-level item a dropped container holds (LOOT_DROPS), or nothing.
 			const LootItem* GetDroppedItem(uint32_t objectId) const;
 			// Why the last cash-out did not come wholly from the game's rules; empty when it did.

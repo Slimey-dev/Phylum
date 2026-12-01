@@ -1615,6 +1615,34 @@ namespace Game {
 		return mAssetId;
 	}
 
+	bool Object::TriggerFalseCollision() {
+		if (!IsProjectile() || !HasLocomotionData()) {
+			return false;
+		}
+		GetLocomotionData()->SetHasCollided(true);
+		return true;
+	}
+
+	void Object::ForceClientUpdate() {
+		mDataBits.set(ObjectDataBits::Position);
+		mDataBits.set(ObjectDataBits::Orientation);
+		mDataBits.set(ObjectDataBits::LinearVelocity);
+		mDataBits.set(ObjectDataBits::AngularVelocity);
+	}
+
+	void Object::SetOverlayAnimationState(uint32_t state) {
+		GetGame().SendAnimationState(shared_from_this(), state, true);
+	}
+
+	bool Object::IsVaporized() const {
+		return HasCombatantData() && mCombatantData->mCorpseState == CorpseState::Vaporized;
+	}
+
+	void Object::SetOverrideMoveAnimationState(uint32_t state) {
+		mOverrideMoveIdleAnimationState = state;
+		mDataBits.set(ObjectDataBits::OverrideMoveIdleAnimationState);
+	}
+
 	void Object::SetAssetId(uint64_t assetId) {
 		mAssetId = assetId;
 	}

@@ -117,6 +117,107 @@ Still approximate:
   `nAbilityFns.GetWarmupData` is the slot number 5 from GlobalDefinitions.lua; the contract lists it
   as missing by mistake.
 
+## Functions the later levels and heroes call
+
+Found by a static scan of every server script against the functions the server binds, then read in the client
+one by one. Each line gives the client address, what the client does, and what the server does. "Kept" means
+the server stores the value and nothing reads it yet. Checked by the self-checks named at the end.
+
+Off switch: `LATE_SCRIPT_FUNCTIONS` false (true by default) takes every function of this section away from
+the scripts again (the C++ members they use stay, reachable by names no game script uses).
+The `nGameObject` ones then give nothing and write a line to the gap file, as any name the server lacks
+does, and the others are nil, so a script that calls one fails as it did before.
+
+The Shadow boss (1-4):
+- `nGameObject.MarkNotWorthXP(id)` (0xa03f70) clears the byte after the can-drop-loot one (object +0x9a; both
+  are set to 1 when the object is made, 0x9d1fd6). Nothing in the client reads it. Kept
+  (`Object::IsWorthXP`). INFERRED: that the original server gave no XP for a marked kill; here XP comes per
+  finished level, so there is nothing to withhold. The boss's duplicates are marked.
+- `nMathUtil.DistanceToLine` (0xa0c490) and `nMathUtil.ClosestPointOnLine` (0xa0c570) take nine numbers: the
+  point, then a segment's start and end. The "line" is a segment (helpers 0x7b2010 and 0x7b0ed0): past an end
+  the nearest point is that end, and a segment of no length is its start (`game/linepoint.h`). The boss's
+  minions place themselves off the line from the boss to its target with them.
+
+Tuning:
+- `nTuning.CriticalRatingPerCritPercent()` is the same client function as `DefenseRatingPerPercent`
+  (0xa06f40, registered under both names at 0xa07040), so the server binds it to the same answer.
+- `nTuning.CrystalBonus()` (0xa06fa0) gives the first number of `CrystalTuning.CrystalTuning`, which the game
+  file names `threeInARowBonusPercent` (INFERRED: that the record's first field is the file's first). Only
+  the crystal scripts' tooltips read it.
+
+Objects:
+- `nGameObject.CompareIDs(a, b)` (0xa03d70): 1, -1 or 0 as the first id is greater, smaller or the same,
+  compared unsigned. Two Scaldron copters use it to decide which helps the other.
+- `nGameObject.GetAssetID(id)` (0xa08070): the object's 64-bit asset id as a decimal string, "0" for none.
+- `nGameObject.IsVaporized(id)` (0xa02ac0): the combatant data's corpse state is 2. The server never sets
+  that state, so it is false.
+- `nGameObject.IsChanneling(id)` (0xa03200): the agent's current ability instance still holds its agent
+  (instance +0x2c, which `ReleaseAgent` clears) and its definition is channelled (+0x154). The Citadel silence
+  asks it and then binds the agent for a frame. Approximate: the server's `BindAgent` stops no cast, so the
+  silence does not cut a channel short here; and a channel's own child thread counts as the cast while it lives.
+- `nGameObject.SetOverrideMoveAnimationState(id, state)` and `ResetOverrideMoveAnimationState(id)` (0xa01f00,
+  0xa02210) write the object's +0xc0, the animation it moves and idles with, which goes to clients as object
+  field 12. `modifier_pull` sets it on what it drags.
+- `nGameObject.SetOverlayAnimationState(id, state)` (0xa01810) sends the state as an overlay at rate 1
+  (0xa1fdd0). The server sends nothing for state 0.
+- `nGameObject.SetGravityForce(id, x, y, z)` (0xa03670) writes the object's +0x2ec part. Kept: the pull is
+  the client's physics, which the server does not have (the Zelem gravity orb, the Scaldron sinkhole).
+- `nGameObject.TriggerFalseCollision(id)` (0xa03700) tells a projectile it hit something that is no object,
+  where it is now (its +0x298 part). The server ends the shot's flight as a hit on the ground and stops it.
+  The Missile Tempest's support ability stops enemy shots with it. Approximate: a lobbed shot
+  (`WaitForLobbedProjectile`) does not look at the flag and flies on.
+- `nGameObject.GetTriggerOwner(volume)` (0xa03ea0): the object a script's trigger volume follows
+  (`AttachTriggerVolume`), 0 for one that stays put. Only DNA_Follow asks, which the server does not run.
+- `nGameObject.HasAbilityWithDescriptor(id, descriptors)` (0xa03930): whether any ability in the object's AI
+  definition (each gambit of each phase) shares a bit with the descriptors (0x9ddd00). False for a hero.
+- `nGameObject.GetDanceEmoteAnimationState(id)` (0xa02060): the noun's `danceEmoteAnimState`, 0 for none.
+- `nGameObject.DNAPickup(dna, hero)` (0xa03fa0): empty in the client. INFERRED: the pickup the server
+  already makes when a hero stands on DNA (`Instance::PickUpDna`), for a living hero. DNA_Follow is the DNA
+  noun's own trigger script, which the server does not run, so nothing calls it in play yet.
+- `nObjectManager.GetObjectsOfType(type or list)` (0xa10060): the ids of every object whose noun has one of
+  the types, 516 at most. A hero waiting in the squad is left out, as for the server's other queries.
+
+Physics and math (the server has no physics bodies and no ground):
+- `nPhysics.ApplyImpulse` (0xa096a0) does nothing.
+- `nPhysics.ForceClientUpdate(id)` (0xa00360) marks position, orientation and velocity to be sent again.
+- `nPhysics.DistanceToTerrain(x, y, z, dx, dy, dz, most)` (0xa09830): the client gives the distance to the
+  ground along the ray, and on a miss its last argument. The server always gives the miss. Approximate: the
+  Citadel boss turret's beam does not stop at walls.
+- `nMathUtil.GetQuaternionFromFacingAndPosition(fx, fy, fz, x, y, z)` (0xa0c3a0): the orientation that looks
+  along the facing with the ground's normal as up. The server takes +Z as up. Approximate on slopes.
+
+Players and threads:
+- `nPlayer.GetHealthOfCreatureAtDeckIndex(player, place)` and `GetMaxHealthOfCreatureAtDeckIndex` (0xa05280,
+  0xa05310): whole numbers; the deployed hero's from its object, another's from the squad data, 0 past the
+  third place. A missing argument counts as 0, as in the client.
+- `nPlayer.UnlockSecondCreature(player)` (0xa050c0) raises the player's count of open squad places
+  (the client's mLockedDeckIndexMin) by one while it is 1 or less. The server opens every place from the
+  start, so in play nothing changes; only the tutorial calls it.
+- `nGameSimulator.IsGameSidekicking(player)` (0xa05d30 -> 0x9bf410): with more than one player in a chain
+  game, a player at least 4 levels ahead of the game's level (the client's default at 0x1164b6c) is a
+  sidekick. INFERRED: that the game's number counts levels as the progression does.
+- `nThread.GetCurrentThreadID()` (0xa00120): a number for the calling cast. The server numbers a cast the
+  first time it asks.
+- `nBehaviorTree.GetTargetObjectID()` (0xa003d0): the behavior's target. INFERRED: the agent's best target,
+  as the server's behaviors carry none. Only `Behavior_MoveToRange` asks, which the server does not run.
+
+Not bound, with the reason:
+- `nGameDirector.ActivateMinionSpawn` and `ActivateLieutenantSpawn` (0xa059b0, 0xa05a30, both into 0x9febc0):
+  the enemy portals of the Scaldron boss (6-4) ask the director for a creature from a level config. Needs
+  the director's pool by rank; not made yet.
+- `nPlayer.PlayersRollForLoot`, `nGameSimulator.SetFirstLootPickedUp` (PickUpLoot), `nGameObject.PressSwitch`,
+  `ToggleDoor`, `PickupObject`, `nGameSimulator.SendActionCancelMessage`: their scripts are not run by the
+  server (it has its own loot pickup and its own walk into range), and no creature or level names them.
+- `nGameObject.IntersectsLine` is only in the client's own script.
+
+Self-checks: `mark-not-worth-xp-marks-one-object`, `line-functions-treat-the-line-as-a-segment`,
+`shadow-boss-duplicate-is-marked`, `shadow-boss-minion-finds-its-place`, `script-functions-compare-and-read`,
+`script-functions-move-and-overlay-animation`, `script-functions-gravity-collision-trigger-owner`,
+`script-functions-objects-of-type`, `script-functions-tuning-terrain-facing`,
+`script-functions-ability-descriptor-and-dance`, `is-channeling-follows-the-cast`,
+`player-functions-deck-health-unlock-sidekick`, and `late-script-functions-follow-the-switch` for the switch;
+doctests `linepoint_test.cpp`. The deck health check runs with the check's empty squad, so it compares 0 with 0.
+
 ## Creatures from scripts
 
 Pets, drones, summons, clones and boss adds come from `nObjectManager.CreateCreature`. It reads its

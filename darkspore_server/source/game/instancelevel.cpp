@@ -776,6 +776,39 @@ namespace Game {
 		return made;
 	}
 
+	void Instance::GiveDna(const PlayerPtr& picker, const ObjectPtr& pickerHero, const ObjectPtr& dna, int32_t amount) {
+		// INFERRED: the picker's player gets it.
+		mRewardLedger.AddDna(picker->GetId(), amount);
+		ServerEvent event;
+		event.mServerEventDef = utils::hash_id("dna_pickup.ServerEventDef");
+		event.mObjectId = pickerHero->GetId();
+		event.mTargetPoint = dna->GetPosition();
+		event.mTextValue = amount;
+		SendServerEvent(event);
+		if (mLua) {
+			mLua->Trace(std::format("LOOT dna pickup player={} object={} amount={} total={}", picker->GetId(), dna->GetId(), amount,
+				mRewardLedger.Dna(picker->GetId())));
+		}
+	}
+
+	bool Instance::PickUpDna(uint32_t dnaId, uint32_t heroId) {
+		const auto it = mDnaDrops.find(dnaId);
+		const auto dna = mObjectManager->Get(dnaId);
+		const auto hero = mObjectManager->Get(heroId);
+		if (it == mDnaDrops.end() || !dna || dna->IsMarkedForDeletion() || !hero || !hero->IsPlayerControlled() || hero->GetHealth() <= 0 ||
+			hero->IsMarkedForDeletion()) {
+			return false;
+		}
+		const auto picker = GetPlayerByIndex(hero->GetPlayerIndex());
+		if (!picker) {
+			return false;
+		}
+		GiveDna(picker, hero, dna, it->second);
+		dna->MarkForDeletion();
+		mDnaDrops.erase(it);
+		return true;
+	}
+
 	void Instance::UpdateDnaPickups() {
 		if (mDnaDrops.empty()) {
 			return;
@@ -805,18 +838,7 @@ namespace Game {
 				++it;
 				continue;
 			}
-			// INFERRED: the picker's player gets it.
-			mRewardLedger.AddDna(picker->GetId(), it->second);
-			ServerEvent event;
-			event.mServerEventDef = utils::hash_id("dna_pickup.ServerEventDef");
-			event.mObjectId = pickerHero->GetId();
-			event.mTargetPoint = dna->GetPosition();
-			event.mTextValue = it->second;
-			SendServerEvent(event);
-			if (mLua) {
-				mLua->Trace(std::format("LOOT dna pickup player={} object={} amount={} total={}", picker->GetId(), dna->GetId(), it->second,
-					mRewardLedger.Dna(picker->GetId())));
-			}
+			GiveDna(picker, pickerHero, dna, it->second);
 			dna->MarkForDeletion();
 			it = mDnaDrops.erase(it);
 		}

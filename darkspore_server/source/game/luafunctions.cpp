@@ -17,6 +17,8 @@
 #include "finitevector.h"
 #include "hitdescriptors.h"
 #include "rangepoint.h"
+#include "linepoint.h"
+#include "facing.h"
 #include "projectilerange.h"
 #include "navigation.h"
 
@@ -1257,6 +1259,16 @@ namespace LuaFunction {
 			return duration;
 		}
 
+		// 0xa02060: the dance state of the object's noun (its CharacterAnimation's danceEmoteAnimState, the
+		// record's +0x144), 0 when it has none. ability_dance plays it.
+		uint32_t GetDanceEmoteAnimationState(sol::this_state L, sol::object objectValue) {
+			auto& game = LuaGetGame(L);
+			const auto object = LuaGetObject(game.GetObjectManager(), objectValue);
+			const auto& noun = object ? object->GetNoun() : nullptr;
+			const auto& animations = noun ? noun->GetCharacterAnimation() : nullptr;
+			return animations ? std::get<0>(animations->GetAnimationData(Game::CharacterAnimationType::Dance)) : 0u;
+		}
+
 		// Repair bots shut down with it as their passive idle starts (nBehavior_IdleWithIntro): the
 		// enterPassiveIdle animation, and its duration, else 0 (0xa01cd0).
 		auto SetAnimationStateToEnterPassiveIdle(sol::this_state L, sol::object objectValue) {
@@ -1964,6 +1976,19 @@ namespace Game {
 		mathUtil["TransformVector"] = &LuaFunction::nMathUtil::TransformVector;
 		mathUtil["RotateVectorByAxisAngle"] = &LuaFunction::nMathUtil::RotateVectorByAxisAngle;
 		mathUtil["CircleIntersectsArc"] = &LuaFunction::nMathUtil::CircleIntersectsArc;
+		// 0xa0c490 and 0xa0c570 (game/linepoint.h): nine numbers, the point, then the segment's start and end.
+		// For nMathUtil.GetQuaternionFromFacingAndPosition: a facing with no length across the ground keeps
+		// the plain orientation.
+		mathUtil["OrientationFromFacing"] = [](const glm::vec3& facing) {
+			return Game::OrientationFromDirection(facing).value_or(glm::quat(1.f, 0.f, 0.f, 0.f));
+		};
+		mathUtil["DistanceToLine"] = [](float x, float y, float z, float startX, float startY, float startZ, float endX, float endY, float endZ) {
+			return Game::LinePoint::Distance({ x, y, z }, { startX, startY, startZ }, { endX, endY, endZ });
+		};
+		mathUtil["ClosestPointOnLine"] = [](float x, float y, float z, float startX, float startY, float startZ, float endX, float endY, float endZ) {
+			const glm::vec3 closest = Game::LinePoint::Closest({ x, y, z }, { startX, startY, startZ }, { endX, endY, endZ });
+			return std::make_tuple(closest.x, closest.y, closest.z);
+		};
 	}
 
 	void LuaBase::RegisterUtil() {
@@ -2716,6 +2741,8 @@ namespace Game {
 					}
 
 					if (locomotionData->HasCollided()) {
+						// Only nGameObject.TriggerFalseCollision sets it: the shot stops where it is.
+						object->SetLinearVelocity(glm::zero<glm::vec3>());
 						return finish(0, true, object->GetPosition(), remaining);
 					}
 
@@ -2853,6 +2880,26 @@ namespace Game {
 		objectManager["GetObjectsOfOwner"] = [this](sol::this_state L, uint32_t ownerId) {
 			auto ids = sol::state_view(L).create_table();
 			for (const auto& object : mGame.GetObjectManager().GetObjectsOfOwner(ownerId)) {
+				ids.add(object->GetId());
+			}
+			return ids;
+		};
+		// 0xa10060 (a type, or a table of types): the ids of every object whose noun is of one of the types,
+		// 516 at most (the client's buffer, 0xa10187). The enemy affix scripts go through every creature with
+		// it, the Scaldron boss through the level's markers of a type.
+		objectManager["GetObjectsOfType"] = [this](sol::this_state L, sol::object typeValue) {
+			std::vector<uint32_t> types;
+			if (typeValue.is<sol::table>()) {
+				for (const auto& [_, value] : typeValue.as<sol::table>()) {
+					if (value.is<uint32_t>()) {
+						types.push_back(value.as<uint32_t>());
+					}
+				}
+			} else if (typeValue.is<uint32_t>()) {
+				types.push_back(typeValue.as<uint32_t>());
+			}
+			auto ids = sol::state_view(L).create_table();
+			for (const auto& object : mGame.GetObjectManager().GetObjectsOfType(types)) {
 				ids.add(object->GetId());
 			}
 			return ids;
@@ -3014,6 +3061,42 @@ namespace Game {
 		nPlayer["LockCamera"] = [lockCamera](uint32_t playerId) { lockCamera(playerId, true); };
 		nPlayer["UnlockCamera"] = [lockCamera](uint32_t playerId) { lockCamera(playerId, false); };
 
+		// 0xa05280 and 0xa05310 (player, place in the squad from 0): the hero's health and its most, as whole
+		// numbers. The deployed hero's are its object's (0x9c2470, 0x9c24c0), another's those kept with the
+		// squad; 0 past the third place. The Lightspeed Tempest passive's tooltip reads them.
+		const auto deckHealth = [this](uint32_t playerId, uint32_t deckIndex, bool most) -> int32_t {
+			const auto player = playerId < playerSlots ? mGame.GetPlayerByIndex(static_cast<uint8_t>(playerId)) : nullptr;
+			if (!player || deckIndex > 2) {
+				return 0;
+			}
+			if (deckIndex == player->GetCurrentDeckIndex()) {
+				if (const auto object = player->GetDeployedCharacterObject()) {
+					return static_cast<int32_t>(most ? object->GetMaxHealth() : object->GetHealth());
+				}
+			}
+			const auto& character = player->GetCharacter(deckIndex);
+			return static_cast<int32_t>(most ? character.GetMaxHealth() : character.GetHealth());
+		};
+		// An argument that is missing or no number counts as 0, as the client's number read gives.
+		// A missing argument or one that is no number counts as 0, as the client's number read gives.
+		static const auto number = [](const sol::variadic_args& arguments, int index) {
+			return static_cast<int>(arguments.size()) > index && arguments[index].is<uint32_t>() ? arguments[index].as<uint32_t>() : 0u;
+		};
+		nPlayer["GetHealthOfCreatureAtDeckIndex"] = [deckHealth](sol::variadic_args arguments) {
+			return deckHealth(number(arguments, 0), number(arguments, 1), false);
+		};
+		nPlayer["GetMaxHealthOfCreatureAtDeckIndex"] = [deckHealth](sol::variadic_args arguments) {
+			return deckHealth(number(arguments, 0), number(arguments, 1), true);
+		};
+		// 0xa050c0: the player's count of squad places open (cPlayer +0x1378, the client's mLockedDeckIndexMin)
+		// goes up by one while it is 1 or less. The tutorial's second-hero script calls it for every player.
+		nPlayer["UnlockSecondCreature"] = [this](sol::variadic_args arguments) {
+			const uint32_t playerId = arguments.size() > 0 && arguments[0].is<uint32_t>() ? arguments[0].as<uint32_t>() : 0xFFu;
+			if (const auto player = playerId < playerSlots ? mGame.GetPlayerByIndex(static_cast<uint8_t>(playerId)) : nullptr) {
+				player->UnlockSecondCreature();
+			}
+		};
+
 		// Overdrive starts by itself once the bar is full, so charged is active.
 		nPlayer["IsOverdriveActive"] = [this](uint32_t playerId) {
 			const auto player = playerId < playerSlots ? mGame.GetPlayerByIndex(static_cast<uint8_t>(playerId)) : nullptr;
@@ -3090,6 +3173,7 @@ namespace Game {
 		};
 
 		object["SetAnimationState"] = &LuaFunction::Object::SetAnimationState;
+		object["GetDanceEmoteAnimationState"] = &LuaFunction::Object::GetDanceEmoteAnimationState;
 		object["PlayCastAnimation"] = &LuaFunction::Object::PlayCastAnimation;
 		object["ResetAnimationState"] = &LuaFunction::Object::ResetAnimationState;
 		object["SetAnimationStateToDeath"] = &LuaFunction::Object::SetAnimationStateToDeath;
@@ -3147,6 +3231,19 @@ namespace Game {
 		// nGameObject.MarkCantDropLoot(id) reaches this through nGameObject's by-name lookup.
 		object["MarkCantDropLoot"] = &Object::MarkCantDropLoot;
 		object["CanDropLoot"] = &Object::CanDropLoot;
+		// By nGameObject's by-name lookup: SetGravityForce(id, x, y, z), TriggerFalseCollision(id).
+		object["SetGravityForce"] = &Object::SetGravityForce;
+		object["GetGravityForce"] = &Object::GetGravityForce;
+		object["TriggerFalseCollision"] = &Object::TriggerFalseCollision;
+		object["ForceClientUpdate"] = &Object::ForceClientUpdate;
+		object["SetOverlayAnimationState"] = &Object::SetOverlayAnimationState;
+		object["GetAssetIdText"] = &Object::GetAssetIdText;
+		object["IsVaporized"] = &Object::IsVaporized;
+		object["SetOverrideMoveAnimationState"] = &Object::SetOverrideMoveAnimationState;
+		object["GetOverrideMoveAnimationState"] = &Object::GetOverrideMoveAnimationState;
+		// nGameObject.MarkNotWorthXP(id), by the same lookup.
+		object["MarkNotWorthXP"] = &Object::MarkNotWorthXP;
+		object["IsWorthXP"] = &Object::IsWorthXP;
 		object["MarkForDeletion"] = &Object::MarkForDeletion;
 
 		object["GetHitDescriptors"] = &LuaFunction::Object::GetHitDescriptors;

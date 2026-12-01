@@ -144,6 +144,19 @@ namespace Game {
 		return { before, mLockedAbilityMin };
 	}
 
+	void Player::SetLockedDeckIndexMin(uint32_t count) {
+		mLockedDeckIndexMin = count;
+		mDataBits.set(PlayerDataBits::LockDeckIndexMin);
+		SetUpdateBits(PlayerUpdateBits::PlayerBits);
+	}
+
+	void Player::UnlockSecondCreature() {
+		// Compared signed, as the client does (0xa05107).
+		if (static_cast<int32_t>(mLockedDeckIndexMin) <= 1) {
+			SetLockedDeckIndexMin(mLockedDeckIndexMin + 1);
+		}
+	}
+
 	bool Player::HasUnlockedCountUpdate() const {
 		return mDataBits.test(PlayerDataBits::LockAbilityMin);
 	}
